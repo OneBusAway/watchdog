@@ -5,7 +5,6 @@ import (
 	"time"
 
 	remoteGtfs "github.com/OneBusAway/go-gtfs"
-	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/models"
@@ -132,21 +131,9 @@ func resetTrackedAgenciesMetrics() {
 
 func trackedAgencySeries(t *testing.T) []map[string]string {
 	t.Helper()
-	c := make(chan prometheus.Metric, 32)
-	AgenciesTrackedInfo.Collect(c)
-	close(c)
-
 	var series []map[string]string
-	for metric := range c {
-		pb := &dto.Metric{}
-		if err := metric.Write(pb); err != nil {
-			t.Fatalf("failed to write metric: %v", err)
-		}
-		labels := make(map[string]string)
-		for _, label := range pb.Label {
-			labels[label.GetName()] = label.GetValue()
-		}
-		series = append(series, labels)
+	for _, pb := range seriesMatching(AgenciesTrackedInfo, nil) {
+		series = append(series, labelsOf(pb))
 	}
 	return series
 }
