@@ -688,13 +688,151 @@ func TestRecordVehiclePositions_PrunesOldSightings(t *testing.T) {
 	later := vehicleT0.Add(sightingRetention + time.Minute)
 	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(later, testVehicle("bus-2", later)))
 
-	entry := h.vehicles.forServer(utils.SanitizeServerURL(vehicleServer.ObaBaseURL))
+	entry := h.vehicles.forServer(utils.SanitizeServerURL(vehicleServer.ObaBaseURL), vehicleServer)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
-	if _, ok := entry.sightings[vehicleSightingKey{feedURL: vehicleFeedURL, vehicleID: "bus-1"}]; ok {
+	if _, ok := entry.sightings[vehicleSightingKey{source: models.FeedSourceKey(vehicleFeedURL), vehicleID: "bus-1"}]; ok {
 		t.Fatal("kept a sighting older than sightingRetention with no open episode")
 	}
-	if _, ok := entry.sightings[vehicleSightingKey{feedURL: vehicleFeedURL, vehicleID: "bus-2"}]; !ok {
+	if _, ok := entry.sightings[vehicleSightingKey{source: models.FeedSourceKey(vehicleFeedURL), vehicleID: "bus-2"}]; !ok {
 		t.Fatal("dropped a current sighting")
+	}
+}
+
+// Under D11 a legacy key cannot match a configured feed: the endpoint's old
+// identity was replaced by a source key. Its episode must close rather than
+// sit open beside the episode the source-keyed endpoint opens.
+func TestCollectVehicleDepartures_LegacySources(t *testing.T) {
+	known := models.FeedSourceKey(vehicleFeedURL)
+	other := models.FeedSourceKey(vehicleFeedURL + "?agency=other")
+	legacy := legacySource(42)
+	open := map[vehicleEpisodeKey]*openVehicleEpisode{
+		{source: known, vehicleID: "kept", anomaly: anomalyInvalidCoordinate}:    {episodeID: 1},
+		{source: other, vehicleID: "removed", anomaly: anomalyInvalidCoordinate}: {episodeID: 2},
+		{source: legacy, vehicleID: "legacy", anomaly: anomalyInvalidCoordinate}: {episodeID: 3},
+		{source: "", vehicleID: "unknown", anomaly: anomalyInvalidCoordinate}:    {episodeID: 4},
+	}
+
+	departures := collectVehicleDepartures(open, map[string]struct{}{known: {}}, true)
+	if len(departures) != 3 {
+		t.Fatalf("configured server departures = %+v, want the removed, legacy and unknown episodes", departures)
+	}
+	for _, departure := range departures {
+		if departure.episodeID == 1 {
+			t.Fatal("closed an episode from a configured source")
+		}
+	}
+	all := collectVehicleDepartures(open, map[string]struct{}{known: {}}, false)
+	if len(all) != len(open) {
+		t.Fatalf("removed server departures = %+v, want all %d episodes", all, len(open))
+	}
+}
+
+// seedLegacyVehicleEpisode inserts the state an upgrade leaves behind: one
+// server, an endpoint with no feed_source_key, and an open episode on it.
+func seedLegacyVehicleEpisode(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	var serverID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO onebusaway_server (normalized_base_url, display_name) VALUES ($1, $1)
+		RETURNING server_id`, utils.SanitizeServerURL(vehicleServer.ObaBaseURL)).Scan(&serverID); err != nil {
+		t.Fatalf("insert server: %v", err)
+	}
+	var endpointID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO vehicle_position_endpoint (server_id, normalized_vehicle_position_url)
+		VALUES ($1, $2) RETURNING endpoint_id`, serverID, vehicleFeedURL).Scan(&endpointID); err != nil {
+		t.Fatalf("insert legacy endpoint: %v", err)
+	}
+	var vehicleEntityID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO vehicle_entity (endpoint_id, external_vehicle_id) VALUES ($1, 'bus-1')
+		RETURNING vehicle_entity_id`, endpointID).Scan(&vehicleEntityID); err != nil {
+		t.Fatalf("insert vehicle: %v", err)
+	}
+	var typeID int16
+	if err := pool.QueryRow(ctx, `SELECT anomaly_type_id FROM vehicle_anomaly_type WHERE anomaly_code = 'invalid_coordinate'`).Scan(&typeID); err != nil {
+		t.Fatalf("find anomaly type: %v", err)
+	}
+	var ruleID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO vehicle_anomaly_rule_version
+			(anomaly_type_id, rule_logic_version, version_name, effective_at)
+		VALUES ($1, 1, 'legacy', $2) RETURNING rule_version_id`, typeID, vehicleT0).Scan(&ruleID); err != nil {
+		t.Fatalf("insert rule version: %v", err)
+	}
+	var responseID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO vehicle_position_response (endpoint_id, observed_at, incrementality)
+		VALUES ($1, $2, 'FULL_DATASET') RETURNING vehicle_position_response_id`,
+		endpointID, vehicleT0).Scan(&responseID); err != nil {
+		t.Fatalf("insert response: %v", err)
+	}
+	var episodeID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO vehicle_anomaly_episode
+			(vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id)
+		VALUES ($1, $2, $3, $4) RETURNING vehicle_anomaly_episode_id`,
+		vehicleEntityID, typeID, ruleID, responseID).Scan(&episodeID); err != nil {
+		t.Fatalf("insert episode: %v", err)
+	}
+	var evidenceID int64
+	if err := pool.QueryRow(ctx, `
+		INSERT INTO vehicle_position_evidence
+			(vehicle_position_response_id, vehicle_entity_id, position_valid)
+		VALUES ($1, $2, TRUE) RETURNING vehicle_position_evidence_id`,
+		responseID, vehicleEntityID).Scan(&evidenceID); err != nil {
+		t.Fatalf("insert evidence: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `
+		INSERT INTO vehicle_anomaly_episode_evidence
+			(vehicle_anomaly_episode_id, vehicle_position_evidence_id, evidence_role)
+		VALUES ($1, $2, 'opening')`, episodeID, evidenceID); err != nil {
+		t.Fatalf("link opening evidence: %v", err)
+	}
+}
+
+// An empty configuration is a failed remote-config fetch at boot, not a
+// departure of every server. No episode may close in that case.
+func TestCloseOpenVehicleEpisodes_EmptyConfigClosesNothing(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	seedLegacyVehicleEpisode(t, pool)
+
+	if h.CloseOpenVehicleEpisodes(ctx, nil) {
+		t.Fatal("an empty configuration closed an episode")
+	}
+	if episode := onlyVehicleEpisode(t, pool); episode.closeReason != nil {
+		t.Fatalf("empty configuration closed an episode with %q", *episode.closeReason)
+	}
+}
+
+// After an upgrade, a legacy episode cannot be reached by a tick of the new
+// source-keyed feed. It must close as superseded instead of staying open next
+// to the new episode the same feed opens.
+func TestCloseOpenVehicleEpisodes_LegacyEpisodeSupersededBySourceKey(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	seedLegacyVehicleEpisode(t, pool)
+	later := vehicleT0.Add(30 * time.Second)
+	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(later, zeroCoordinates(testVehicle("bus-1", later))))
+
+	if !h.CloseOpenVehicleEpisodes(ctx, []models.ObaServer{vehicleServer}) {
+		t.Fatal("did not close the superseded legacy episode")
+	}
+	episodes := storedVehicleEpisodes(t, pool)
+	if len(episodes) != 2 {
+		t.Fatalf("got %d episodes, want the legacy and the source-keyed one: %+v", len(episodes), episodes)
+	}
+	closed := 0
+	for _, episode := range episodes {
+		if episode.closeReason == nil {
+			continue
+		}
+		if *episode.closeReason != string(closeFeedRemoved) {
+			t.Errorf("legacy episode closed with %q, want feed_removed", *episode.closeReason)
+		}
+		closed++
+	}
+	if closed != 1 {
+		t.Fatalf("closed %d episodes, want only the legacy one: %+v", closed, episodes)
 	}
 }
