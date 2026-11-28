@@ -140,6 +140,9 @@ func TestVehicle_ClosesEachReason(t *testing.T) {
 	moving := healthyVehicle("bus-1")
 	moving.stoppedAtStop = false
 
+	fastClockVehicle := healthyVehicle("bus-1")
+	fastClockVehicle.sourceTime = timePtr(planObservedAt.Add(2 * time.Second))
+
 	tests := []struct {
 		name    string
 		anomaly vehicleAnomalyType
@@ -147,6 +150,7 @@ func TestVehicle_ClosesEachReason(t *testing.T) {
 		want    vehicleCloseReason
 	}{
 		{"fresh source timestamp", anomalyStaleSourceTimestamp, healthyVehicle("bus-1"), closeFreshSourceTimestamp},
+		{"fresh source timestamp slightly fast clock", anomalyStaleSourceTimestamp, fastClockVehicle, closeFreshSourceTimestamp},
 		{"coordinates valid again", anomalyInvalidCoordinate, healthyVehicle("bus-1"), closeCoordinatesValidAgain},
 		{"inside bounding box", anomalyStoppedOutOfBounds, healthyVehicle("bus-1"), closeInsideBoundingBox},
 		{"no longer stopped at stop", anomalyStoppedOutOfBounds, moving, closeNoLongerStoppedAtStop},
@@ -217,6 +221,12 @@ func TestVehicle_UnjudgedVehicleKeepsEpisodeOpen(t *testing.T) {
 	noTimestamp := healthyVehicle("bus-1")
 	noTimestamp.sourceTime = nil
 
+	futureTimestamp := healthyVehicle("bus-1")
+	futureTimestamp.sourceTime = timePtr(planObservedAt.Add(15 * time.Minute))
+
+	negativeAgeTimestamp := healthyVehicle("bus-1")
+	negativeAgeTimestamp.sourceTime = timePtr(time.Unix(1732750000000, 0))
+
 	invalidCoords := healthyVehicle("bus-1")
 	invalidCoords.positionReason = geo.PositionNonFiniteCoordinate
 
@@ -229,6 +239,8 @@ func TestVehicle_UnjudgedVehicleKeepsEpisodeOpen(t *testing.T) {
 		obs     vehicleObservation
 	}{
 		{"stale without a timestamp", anomalyStaleSourceTimestamp, noTimestamp},
+		{"stale with a future timestamp", anomalyStaleSourceTimestamp, futureTimestamp},
+		{"stale with a millisecond timestamp", anomalyStaleSourceTimestamp, negativeAgeTimestamp},
 		{"out of bounds with invalid coordinates", anomalyStoppedOutOfBounds, invalidCoords},
 		{"out of bounds without a bounding box", anomalyStoppedOutOfBounds, noBox},
 	}
@@ -242,6 +254,14 @@ func TestVehicle_UnjudgedVehicleKeepsEpisodeOpen(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestVehicle_FutureTimestampOpensNothing(t *testing.T) {
+	future := healthyVehicle("bus-1")
+	future.sourceTime = timePtr(planObservedAt.Add(15 * time.Minute))
+	if plan := planVehicleAnomalies(nil, nil, fullFeed(), []vehicleObservation{future}, planThreshold); !plan.empty() {
+		t.Fatalf("future timestamp produced %+v, want empty", plan)
 	}
 }
 

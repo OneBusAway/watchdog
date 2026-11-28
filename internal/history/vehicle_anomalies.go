@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"watchdog.onebusaway.org/internal/geo"
+	"watchdog.onebusaway.org/internal/metrics"
 )
 
 // vehicleAnomalyType is a vehicle_anomaly_type.anomaly_code.
@@ -179,6 +180,10 @@ func evaluateRule(anomaly vehicleAnomalyType, obs vehicleObservation, observedAt
 	switch anomaly {
 	case anomalyStaleSourceTimestamp:
 		if obs.sourceTime == nil {
+			return ruleOutcome{}
+		}
+		if obs.sourceTime.After(observedAt.Add(metrics.MaxFutureVehicleTimestampSkew)) ||
+			obs.sourceTime.Unix() >= metrics.MillisecondTimestampThreshold {
 			return ruleOutcome{}
 		}
 		if observedAt.Sub(*obs.sourceTime) > threshold {
