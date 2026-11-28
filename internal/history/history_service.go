@@ -48,6 +48,10 @@ type HistoryService struct {
 	feedSources *feedSourceIndex
 	// rules holds the vehicle anomaly rule versions in effect.
 	rules *vehicleRuleVersions
+	// ruleLogicVersion returns the logic version for an anomaly type. Nil
+	// uses defaultRuleLogicVersion. Tests substitute an override to simulate
+	// bumping a rule version.
+	ruleLogicVersion func(anomaly vehicleAnomalyType) int32
 	// fetchInterval is the collection interval the stale threshold is
 	// derived from.
 	fetchInterval time.Duration
