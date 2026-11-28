@@ -32,9 +32,37 @@ const (
 	evidenceResolution       = "resolution"
 )
 
-// vehicleAnomalyRuleLogicVersion is bumped whenever a rule's detection logic
-// changes, so a new vehicle_anomaly_rule_version row is recorded.
-const vehicleAnomalyRuleLogicVersion int32 = 1
+// Rule logic versions are bumped per anomaly type whenever a rule's detection
+// logic changes, so a new vehicle_anomaly_rule_version row is recorded.
+const (
+	staleSourceTimestampRuleLogicVersion int32 = 2
+	invalidCoordinateRuleLogicVersion    int32 = 1
+	stoppedOutOfBoundsRuleLogicVersion   int32 = 1
+)
+
+// defaultRuleLogicVersion returns the compiled-in rule logic version for an
+// anomaly type.
+func defaultRuleLogicVersion(anomaly vehicleAnomalyType) int32 {
+	switch anomaly {
+	case anomalyStaleSourceTimestamp:
+		return staleSourceTimestampRuleLogicVersion
+	case anomalyInvalidCoordinate:
+		return invalidCoordinateRuleLogicVersion
+	case anomalyStoppedOutOfBounds:
+		return stoppedOutOfBoundsRuleLogicVersion
+	default:
+		return 1
+	}
+}
+
+// logicVersion returns the logic version for an anomaly type, using ruleLogicVersion
+// when set, or defaultRuleLogicVersion otherwise.
+func (h *HistoryService) logicVersion(anomaly vehicleAnomalyType) int32 {
+	if h != nil && h.ruleLogicVersion != nil {
+		return h.ruleLogicVersion(anomaly)
+	}
+	return defaultRuleLogicVersion(anomaly)
+}
 
 // gtfsDateLayout is a GTFS date (YYYYMMDD), the form trip start dates are
 // compared and classified in.
@@ -120,12 +148,13 @@ type vehicleRuleSettings struct {
 }
 
 // ruleSettings returns the rule each type is applied with.
-func ruleSettings(anomaly vehicleAnomalyType, threshold time.Duration) vehicleRuleSettings {
-	settings := vehicleRuleSettings{logicVersion: vehicleAnomalyRuleLogicVersion, versionName: fmt.Sprintf("logic %d", vehicleAnomalyRuleLogicVersion)}
+func (h *HistoryService) ruleSettings(anomaly vehicleAnomalyType, threshold time.Duration) vehicleRuleSettings {
+	version := h.logicVersion(anomaly)
+	settings := vehicleRuleSettings{logicVersion: version, versionName: fmt.Sprintf("logic %d", version)}
 	if anomaly == anomalyStaleSourceTimestamp {
 		seconds := int32(threshold / time.Second)
 		settings.staleAgeThresholdSeconds = &seconds
-		settings.versionName = fmt.Sprintf("logic %d, stale > %ds", vehicleAnomalyRuleLogicVersion, seconds)
+		settings.versionName = fmt.Sprintf("logic %d, stale > %ds", version, seconds)
 	}
 	return settings
 }
@@ -399,7 +428,7 @@ func (h *HistoryService) ensureRuleVersions(ctx context.Context, server models.O
 			if !ok {
 				return fmt.Errorf("vehicle anomaly type %q is not in the database", anomaly)
 			}
-			settings := ruleSettings(anomaly, threshold)
+			settings := h.ruleSettings(anomaly, threshold)
 			if row, ok := newestByType[typeID]; ok && sameRule(row, settings) {
 				versionIDs[anomaly] = row.RuleVersionID
 				continue

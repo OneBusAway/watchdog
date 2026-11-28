@@ -367,7 +367,7 @@ func TestRuleVersion_CreatedOnceAndOnChange(t *testing.T) {
 		WHERE t.anomaly_code = 'stale_source_timestamp'`).Scan(&name, &seconds); err != nil {
 		t.Fatalf("read stale rule: %v", err)
 	}
-	if name != "logic 1, stale > 150s" || seconds == nil || *seconds != 150 {
+	if name != "logic 2, stale > 150s" || seconds == nil || *seconds != 150 {
 		t.Fatalf("stale rule = %q, %v", name, seconds)
 	}
 
@@ -386,6 +386,52 @@ func TestRuleVersion_CreatedOnceAndOnChange(t *testing.T) {
 	recordVehicles(changed, ctx, vehicleServer, vehicleSnapshot(vehicleT0.Add(2*time.Minute), zeroCoordinates(testVehicle("bus-3", vehicleT0))))
 	if n := count(t, pool, "vehicle_anomaly_rule_version"); n != len(vehicleAnomalyTypes)+1 {
 		t.Fatalf("got %d rule versions, want one more for the stale type", n)
+	}
+}
+
+// Bumping one anomaly type's rule logic version records a new rule version for
+// that type only, leaving the other types' rule version rows unchanged.
+func TestRuleVersion_BumpOneTypeLeavesOthersAlone(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	h.SetFetchInterval(30 * time.Second)
+	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0, zeroCoordinates(testVehicle("bus-1", vehicleT0))))
+	if n := count(t, pool, "vehicle_anomaly_rule_version"); n != len(vehicleAnomalyTypes) {
+		t.Fatalf("initial rule versions = %d, want %d", n, len(vehicleAnomalyTypes))
+	}
+
+	// Bump only invalid_coordinate from 1 to 2.
+	bumped := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	bumped.startedAt = vehicleT0.Add(time.Hour)
+	bumped.SetFetchInterval(30 * time.Second)
+	bumped.ruleLogicVersion = func(anomaly vehicleAnomalyType) int32 {
+		if anomaly == anomalyInvalidCoordinate {
+			return 2
+		}
+		return defaultRuleLogicVersion(anomaly)
+	}
+	recordVehicles(bumped, ctx, vehicleServer, vehicleSnapshot(vehicleT0.Add(time.Minute), zeroCoordinates(testVehicle("bus-2", vehicleT0))))
+
+	// Exactly one new rule version row should be added.
+	if n := count(t, pool, "vehicle_anomaly_rule_version"); n != len(vehicleAnomalyTypes)+1 {
+		t.Fatalf("got %d rule versions, want %d after bumping one type", n, len(vehicleAnomalyTypes)+1)
+	}
+
+	// Verify that invalid_coordinate has 2 rows and the other types still have 1.
+	for _, anomaly := range vehicleAnomalyTypes {
+		var cnt int
+		if err := pool.QueryRow(ctx, `
+			SELECT count(*) FROM vehicle_anomaly_rule_version r
+			JOIN vehicle_anomaly_type t ON t.anomaly_type_id = r.anomaly_type_id
+			WHERE t.anomaly_code = $1`, string(anomaly)).Scan(&cnt); err != nil {
+			t.Fatalf("count rule versions for %s: %v", anomaly, err)
+		}
+		want := 1
+		if anomaly == anomalyInvalidCoordinate {
+			want = 2
+		}
+		if cnt != want {
+			t.Errorf("type %s has %d rule versions, want %d", anomaly, cnt, want)
+		}
 	}
 }
 
