@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"watchdog.onebusaway.org/internal/geo"
+	"watchdog.onebusaway.org/internal/metrics"
 )
 
 // vehicleAnomalyType is a vehicle_anomaly_type.anomaly_code.
@@ -181,10 +182,8 @@ func evaluateRule(anomaly vehicleAnomalyType, obs vehicleObservation, observedAt
 		if obs.sourceTime == nil {
 			return ruleOutcome{}
 		}
-		if obs.sourceTime.After(observedAt) {
-			// A timestamp in the future (negative age, e.g. from clock skew or
-			// millisecond encoding) cannot be judged as fresh and must not close
-			// an open stale episode.
+		if obs.sourceTime.After(observedAt.Add(metrics.MaxFutureVehicleTimestampSkew)) ||
+			obs.sourceTime.Unix() >= metrics.MillisecondTimestampThreshold {
 			return ruleOutcome{}
 		}
 		if observedAt.Sub(*obs.sourceTime) > threshold {

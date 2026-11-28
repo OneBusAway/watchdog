@@ -205,7 +205,8 @@ func TestRecordVehiclePositions_OpensAndCloses(t *testing.T) {
 	}
 }
 
-// A vehicle with a future timestamp does not close an open stale episode.
+// A vehicle with a future timestamp beyond skew does not close an open stale episode,
+// while a vehicle with a slightly fast clock (within skew) does close it.
 func TestRecordVehiclePositions_FutureTimestampDoesNotCloseStaleEpisode(t *testing.T) {
 	h, pool, _ := newCountedHistory(t)
 
@@ -220,10 +221,10 @@ func TestRecordVehiclePositions_FutureTimestampDoesNotCloseStaleEpisode(t *testi
 		t.Fatalf("after open: %+v", episode)
 	}
 
-	// Tick 2: observation with a future timestamp (negative age). Episode stays open.
+	// Tick 2: observation with a future timestamp beyond skew. Episode stays open.
 	later := vehicleT0.Add(30 * time.Second)
 	vFuture := testVehicle("bus-1", later)
-	future := later.Add(5 * time.Minute)
+	future := later.Add(15 * time.Minute)
 	vFuture.Timestamp = &future
 	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(later, vFuture))
 
@@ -232,13 +233,16 @@ func TestRecordVehiclePositions_FutureTimestampDoesNotCloseStaleEpisode(t *testi
 		t.Fatalf("future timestamp closed episode: %+v", episode)
 	}
 
-	// Tick 3: fresh timestamp legitimately closes the episode.
+	// Tick 3: slightly fast clock (2s ahead, within skew) legitimately closes the episode.
 	evenLater := later.Add(30 * time.Second)
-	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(evenLater, testVehicle("bus-1", evenLater)))
+	vSlightlyFast := testVehicle("bus-1", evenLater)
+	slightlyFast := evenLater.Add(2 * time.Second)
+	vSlightlyFast.Timestamp = &slightlyFast
+	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(evenLater, vSlightlyFast))
 
 	episode = onlyVehicleEpisode(t, pool)
 	if episode.closeReason == nil || *episode.closeReason != string(closeFreshSourceTimestamp) {
-		t.Fatalf("after genuine fresh observation: %+v", episode)
+		t.Fatalf("after slightly fast fresh observation: %+v", episode)
 	}
 }
 
