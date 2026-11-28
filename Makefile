@@ -1,7 +1,7 @@
 VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev")
 LDFLAGS := -ldflags="-X main.version=$(VERSION)"
 
-.PHONY: compile docker fmt fmt-check sqlc sqlc-check test test-db vet promtool-test
+.PHONY: compile docker fmt fmt-check sqlc sqlc-check test test-db vet promtool-test e2e e2e-up e2e-down e2e-logs
 
 # sqlc is run through `go run` at a pinned version so every developer and CI
 # generate identical code without a separate install. It needs cgo (the
@@ -79,3 +79,21 @@ sqlc-check:
 # add one and this stops covering it.
 vet:
 	go vet -tags=integration ./...
+
+# End-to-end tests: Watchdog, PostgreSQL and the feedsim feed simulator in
+# Docker. feedsim serves scenarios that inject incidents on demand, and the
+# cases in test/e2e/cases check what the investigation API returns. See
+# test/e2e/README.md.
+E2E_COMPOSE = docker compose -f test/e2e/docker-compose.yml
+
+e2e-up:
+	$(E2E_COMPOSE) up -d --build --wait
+
+e2e: e2e-up
+	cd test/e2e && go test -tags=e2e -count=1 .
+
+e2e-logs:
+	$(E2E_COMPOSE) logs -f watchdog feedsim
+
+e2e-down:
+	$(E2E_COMPOSE) down
