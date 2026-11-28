@@ -1,0 +1,31 @@
+name: Unmatched-trip episodes follow what OBA reports
+scenario: unmatched
+# Watchdog does not record unmatched trips yet, so these endpoints only
+# return empty lists. Remove this line when #157 lands.
+pending: "OneBusAway/watchdog#157"
+steps:
+  - name: reporting
+    phase: reporting
+    checks:
+      - name: T2 is open
+        get: /v1/unmatched-trip-episodes?server_id={server_id}&status=open
+        within: 20s
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.trip_id, equals: T2}
+      - name: reported trip lookup
+        get: /v1/reported-trips?agency_id={agency_id}&trip_id=T2
+        within: 5s
+        expect:
+          body:
+            - {path: items, count: 1}
+  - name: cleared
+    phase: cleared
+    checks:
+      - name: T2 closes as not reported
+        get: /v1/unmatched-trip-episodes?server_id={server_id}&status=closed&opened_from={case_start}&opened_to={hour_ahead}
+        within: 20s
+        expect:
+          body:
+            - {path: items, contains: {trip_id: T2, close_reason: not_reported}}
