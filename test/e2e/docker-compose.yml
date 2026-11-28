@@ -1,0 +1,65 @@
+# End-to-end test stack: Watchdog reads simulated feeds from feedsim and
+# records incidents in a throwaway PostgreSQL. Start it with `make e2e-up`;
+# `make e2e` starts it, runs the tests and leaves it running for inspection.
+name: watchdog-e2e
+
+services:
+  feedsim:
+    build:
+      context: ../..
+      dockerfile: tools/feedsim/Dockerfile
+    ports:
+      - "127.0.0.1:8090:8080"
+    volumes:
+      - ../../tools/feedsim/scenarios:/scenarios:ro
+    networks:
+      e2e:
+        # Each scenario is its own OBA server to Watchdog, chosen by hostname.
+        aliases:
+          - baseline.sim
+          - vehicle-anomalies.sim
+          - unmatched.sim
+          - feed-outage.sim
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: watchdog
+      POSTGRES_PASSWORD: watchdog
+      POSTGRES_DB: watchdog
+    # No volume: every `up` after `down` starts from an empty database.
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U watchdog -d watchdog"]
+      interval: 2s
+      timeout: 5s
+      retries: 20
+    networks: [e2e]
+
+  watchdog:
+    build:
+      context: ../..
+    environment:
+      DATABASE_URL: postgres://watchdog:watchdog@postgres:5432/watchdog?sslmode=disable
+      INVESTIGATION_API_TOKEN: e2e-test-token
+    command: ["--config-file", "/app/config.json", "--port", "4000", "--fetch-interval", "5"]
+    volumes:
+      - ./watchdog-config.json:/app/config.json:ro
+    ports:
+      - "127.0.0.1:4100:4000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      feedsim:
+        condition: service_started
+    healthcheck:
+      # GET, not --spider: /v1/healthcheck answers HEAD with 405.
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:4000/v1/healthcheck"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    networks: [e2e]
+
+networks:
+  e2e: {}
