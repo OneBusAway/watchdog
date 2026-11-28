@@ -74,8 +74,11 @@ type RealtimeFeed struct {
 }
 
 // FeedSourceKey identifies a realtime feed by its full configured URL, query
-// string included. It is a hash because the query can carry a credential:
-// hold it in memory only, and never log or store it.
+// string included. It is a hash because the query can carry a credential: raw
+// URLs are never logged or stored. The unsalted hash is stored as an endpoint
+// identity (vehicle_position_endpoint.feed_source_key): it is a one-way
+// fingerprint, not a secret, and exposing it does not reveal the credential.
+// It must still never be logged as a URL or sent to an error reporter.
 func FeedSourceKey(rawURL string) string {
 	sum := sha256.Sum256([]byte(rawURL))
 	return hex.EncodeToString(sum[:])

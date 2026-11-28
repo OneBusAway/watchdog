@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 
@@ -44,18 +43,13 @@ const vehicleAnomalyRuleLogicVersion int32 = 1
 const gtfsDateLayout = "20060102"
 
 // legacySourcePrefix marks an endpoint that predates source-keyed endpoints.
-// Its stored URL has no query string, so its feed source is unknown. Keeping
-// the endpoint ID in the key keeps episodes of different legacy endpoints
-// apart, while sourceIsKnown keeps them from being closed as a departed feed
-// while their server is still configured.
+// Its stored URL has no query string, so its source cannot be reconstructed;
+// the endpoint ID keeps episodes of different legacy endpoints apart until
+// they are closed as superseded under D11.
 const legacySourcePrefix = "legacy:"
 
 func legacySource(endpointID int64) string {
 	return fmt.Sprintf("%s%d", legacySourcePrefix, endpointID)
-}
-
-func sourceIsKnown(source string) bool {
-	return source != "" && !strings.HasPrefix(source, legacySourcePrefix)
 }
 
 // vehicleFacts is what a vehicle's evidence row records beyond the rule
@@ -933,12 +927,20 @@ type vehicleDeparture struct {
 // reconcile alike: both close feeds that left, and the startup pass also finds
 // servers that left while Watchdog was down by reading the open episodes from
 // the database. A failed close stays pending there and is retried by the next
-// call. Episodes of legacy endpoints with no known source are only closed when
-// their whole server is gone: a still-configured feed cannot be identified
-// from the stored URL, so it must not be blamed for their removal.
+// call. Episodes of legacy endpoints are closed as superseded once their
+// server has source-keyed feeds: the old identity cannot be matched to a
+// current feed, so leaving them open would keep an episode open forever beside
+// the new one. An empty server list is never treated as a mass departure — it
+// means the remote config failed or has not loaded yet.
 // It returns whether any episode was closed.
 func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers []models.ObaServer) bool {
 	if h == nil || h.pool == nil || h.vehicles == nil {
+		return false
+	}
+	// main boots with servers=nil when a remote config is empty or
+	// unreachable. Every stored base URL would look departed then, so this
+	// must be a no-op until there is a configuration to compare against.
+	if len(servers) == 0 {
 		return false
 	}
 	// base URL → the feed sources the current configuration still fetches.
@@ -1048,16 +1050,14 @@ func (h *HistoryService) closeOpenVehicleEpisodes(ctx context.Context, entry *se
 
 // collectVehicleDepartures gathers the open episodes whose source is not in
 // keep, sorted for a deterministic write. A server that is no longer
-// configured departs whole, so every episode counts. On a configured server
-// an unknown source is kept: it belongs to a pre-upgrade endpoint whose query
-// string was never stored, and closing it would blame the wrong feed.
+// configured departs whole, so every episode counts. A legacy key cannot match
+// a configured source: under D11 the old identity was replaced by the source
+// key, so its episode is a departure too rather than an episode that can never
+// close beside the source-keyed one.
 func collectVehicleDepartures(open map[vehicleEpisodeKey]*openVehicleEpisode, keep map[string]struct{}, stillConfigured bool) []vehicleDeparture {
 	var departures []vehicleDeparture
 	for key, episode := range open {
 		if stillConfigured {
-			if !sourceIsKnown(key.source) {
-				continue
-			}
 			if _, ok := keep[key.source]; ok {
 				continue
 			}
