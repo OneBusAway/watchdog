@@ -5,9 +5,6 @@ import (
 	"sort"
 	"testing"
 	"time"
-
-	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 )
 
 func TestUnmatchedStopTrackerTracksByAgency(t *testing.T) {
@@ -41,21 +38,9 @@ func TestUnmatchedStopTrackerClearRoutineCancels(t *testing.T) {
 // ObaUnmatchedStopInfo, sorted for stable comparison.
 func collectStopSeries(t *testing.T) []map[string]string {
 	t.Helper()
-	c := make(chan prometheus.Metric, 32)
-	ObaUnmatchedStopInfo.Collect(c)
-	close(c)
-
 	var series []map[string]string
-	for m := range c {
-		pb := &dto.Metric{}
-		if err := m.Write(pb); err != nil {
-			t.Fatalf("failed to write metric: %v", err)
-		}
-		labels := make(map[string]string)
-		for _, lp := range pb.Label {
-			labels[lp.GetName()] = lp.GetValue()
-		}
-		series = append(series, labels)
+	for _, pb := range seriesMatching(ObaUnmatchedStopInfo, nil) {
+		series = append(series, labelsOf(pb))
 	}
 
 	sort.Slice(series, func(i, j int) bool {

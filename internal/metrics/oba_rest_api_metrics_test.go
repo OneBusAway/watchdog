@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -18,8 +19,6 @@ import (
 	"github.com/getsentry/sentry-go"
 	"gopkg.in/dnaeon/go-vcr.v4/pkg/recorder"
 
-	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/models"
 	"watchdog.onebusaway.org/internal/report"
@@ -402,35 +401,31 @@ func TestFetchObaAPIMetrics_SanitizesServerURLLabel(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	c := make(chan prometheus.Metric, 8)
-	ObaUnmatchedStopUnresolved.Collect(c)
-	close(c)
-
-	gotURL := ""
-	for m := range c {
-		pb := &dto.Metric{}
-		if err := m.Write(pb); err != nil {
-			t.Fatalf("failed to write metric: %v", err)
-		}
-		labels := make(map[string]string)
-		for _, lp := range pb.Label {
-			labels[lp.GetName()] = lp.GetValue()
-		}
-		if labels["agency_id"] == "42" {
-			gotURL = labels["server_url"]
-		}
-	}
-
 	// The caller-provided base URL carried userinfo, and the query string carries the
 	// API key; the label must reduce to the clean scheme://host of the httptest
 	// server (the metric's server_url label is the bare server URL — no endpoint
 	// path — to keep cardinality down across the per-agency metric family).
 	wantURL := utils.SanitizeServerURL(server.URL)
-	if gotURL != wantURL {
-		t.Fatalf("expected server_url label %q, got %q", wantURL, gotURL)
+
+	// ObaUnmatchedStopUnresolved is global, and other tests also write agency
+	// "42" series to it, so look only at the series written with this test's
+	// agency name. A repeated run (-count) leaves one behind from an earlier
+	// httptest server, so require a series with this server's URL rather than
+	// exactly one series, and check every one of them for credentials.
+	series := seriesMatching(ObaUnmatchedStopUnresolved, map[string]string{
+		"agency_id":   "42",
+		"agency_name": "Sanitize Server",
+	})
+	var gotURLs []string
+	for _, pb := range series {
+		gotURL := labelsOf(pb)["server_url"]
+		if strings.Contains(gotURL, apiKey) || strings.Contains(gotURL, "key=") || strings.Contains(gotURL, "user:pass") {
+			t.Fatalf("credential leaked in server_url label %q", gotURL)
+		}
+		gotURLs = append(gotURLs, gotURL)
 	}
-	if strings.Contains(gotURL, apiKey) || strings.Contains(gotURL, "key=") || strings.Contains(gotURL, "user:pass") {
-		t.Fatalf("credential leaked in server_url label %q", gotURL)
+	if !slices.Contains(gotURLs, wantURL) {
+		t.Fatalf("expected a series with server_url label %q, got %q", wantURL, gotURLs)
 	}
 }
 
@@ -512,19 +507,8 @@ func TestFetchObaAPIMetrics_AgencyNotListedInResponse(t *testing.T) {
 		t.Errorf("agency_name tag = %q, want %q", got, "Requested Server")
 	}
 
-	c := make(chan prometheus.Metric, 8)
-	ObaRealtimeRecords.Collect(c)
-	close(c)
-	for m := range c {
-		pb := &dto.Metric{}
-		if err := m.Write(pb); err != nil {
-			t.Fatalf("failed to write metric: %v", err)
-		}
-		for _, lp := range pb.Label {
-			if lp.GetName() == "agency_id" && lp.GetValue() == "requested" {
-				t.Fatalf("expected no oba_realtime_records series for agency %q, got one", "requested")
-			}
-		}
+	if got := seriesMatching(ObaRealtimeRecords, map[string]string{"agency_id": "requested"}); len(got) != 0 {
+		t.Fatalf("expected no oba_realtime_records series for agency %q, got %d", "requested", len(got))
 	}
 }
 

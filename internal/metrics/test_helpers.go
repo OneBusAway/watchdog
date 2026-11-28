@@ -125,10 +125,7 @@ func seriesMatching(collector prometheus.Collector, want map[string]string) []*d
 		if err := m.Write(pb); err != nil {
 			continue
 		}
-		labels := make(map[string]string, len(pb.Label))
-		for _, l := range pb.Label {
-			labels[l.GetName()] = l.GetValue()
-		}
+		labels := labelsOf(pb)
 		hit := true
 		for name, value := range want {
 			if labels[name] != value {
@@ -141,6 +138,15 @@ func seriesMatching(collector prometheus.Collector, want map[string]string) []*d
 		}
 	}
 	return matched
+}
+
+// labelsOf returns a series' labels as a name -> value map.
+func labelsOf(pb *dto.Metric) map[string]string {
+	labels := make(map[string]string, len(pb.Label))
+	for _, l := range pb.Label {
+		labels[l.GetName()] = l.GetValue()
+	}
+	return labels
 }
 
 // countSeries returns the number of series a collector currently exposes.
