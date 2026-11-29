@@ -61,6 +61,22 @@ func (app *Application) recordVehicleHistory(ctx context.Context, server models.
 	app.vehicleHistory.RecordVehiclePositions(ctx, server, snapshot, attributor, app.MetricsService.BoundingBoxStore, app.MetricsService.VehicleLastSeen)
 }
 
+// refreshHistory waits for ticks using the previous config to finish writing.
+// The loader has already published servers, so subsequent ticks use the new
+// config. Keep database work outside the static store's refresh lock.
+func (app *Application) refreshHistory(ctx context.Context, servers []models.ObaServer) {
+	if app.HistoryService == nil || app.InvestigationDB == nil {
+		return
+	}
+	app.collectMu.Lock()
+	defer app.collectMu.Unlock()
+	if app.historyStartupPending {
+		app.reconcileUnmatchedStopsAtStartup(ctx, servers)
+		app.historyStartupPending = false
+	}
+	app.flushRemovedServerHistory(servers)
+}
+
 // flushRemovedServerHistory saves the last-reported times of open
 // unmatched-stop episodes that no configured entry records any more, and
 // drops them from history's memory: a whole server when its base URL is gone,
@@ -111,18 +127,25 @@ func (app *Application) flushRemovedServerHistory(servers []models.ObaServer) {
 	cancel()
 }
 
-// ReconcileHistoryAtStartup closes persisted unmatched-stop episodes whose
-// agency left the configuration while Watchdog was down. A remote-config
-// deployment gets the same reconciliation from the first refresh's
-// OnConfigUpdated; a --config-file deployment has no refresh loop, so without
-// this the episodes would stay open — and be reported open by the
-// investigation API — until the agency returns (#438). Server-scoped entries
-// record every agency OBA reports, so only agency-mode entries constrain
-// which agencies are kept.
+// ReconcileHistoryAtStartup closes persisted episodes that left the
+// configuration while Watchdog was down. If remote config is unavailable at
+// startup, the first valid refresh reconciles history instead.
 func (app *Application) ReconcileHistoryAtStartup(ctx context.Context, servers []models.ObaServer) {
 	if app.HistoryService == nil {
 		return
 	}
+	if len(servers) == 0 {
+		app.historyStartupPending = true
+		return
+	}
+	app.reconcileUnmatchedStopsAtStartup(ctx, servers)
+
+	ctx, cancel := context.WithTimeout(ctx, historyFlushTimeout)
+	defer cancel()
+	app.HistoryService.CloseOpenVehicleEpisodes(ctx, servers)
+}
+
+func (app *Application) reconcileUnmatchedStopsAtStartup(ctx context.Context, servers []models.ObaServer) {
 	configuredAgencies := make(map[string]map[string]bool)
 	serverByURL := make(map[string]models.ObaServer)
 	serverScopedURLs := make(map[string]bool)
@@ -152,13 +175,9 @@ func (app *Application) ReconcileHistoryAtStartup(ctx context.Context, servers [
 		cancel()
 	}
 
-	// Close the vehicle-anomaly episodes of feeds that left the configuration
-	// while Watchdog was down, so a restart does not leave them open until
-	// retention. A server-scoped entry records every agency OBA reports, so its
-	// base URL keeps all of them.
 	ctx, cancel := context.WithTimeout(ctx, historyFlushTimeout)
-	app.HistoryService.CloseOpenVehicleEpisodes(ctx, servers)
-	cancel()
+	defer cancel()
+	app.HistoryService.ReconcileRemovedServers(ctx, servers)
 }
 
 // FlushHistory waits for an in-flight collection cycle to finish, then saves

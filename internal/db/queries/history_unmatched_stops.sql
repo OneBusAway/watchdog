@@ -38,6 +38,15 @@ JOIN reported_stop s ON s.reported_stop_id = e.reported_stop_id
 WHERE srv.normalized_base_url = @normalized_base_url
   AND e.closing_response_agency_id IS NULL;
 
+-- name: ListRemovedServersWithOpenUnmatchedStops :many
+SELECT DISTINCT srv.normalized_base_url, srv.display_name
+FROM unmatched_stop_episode e
+JOIN agency a ON a.agency_id = e.agency_id
+JOIN onebusaway_server srv ON srv.server_id = a.server_id
+WHERE e.closing_response_agency_id IS NULL
+  AND srv.normalized_base_url <> ALL(@configured_urls::text[])
+ORDER BY srv.normalized_base_url;
+
 -- name: InsertUnmatchedStopEpisode :one
 INSERT INTO unmatched_stop_episode (
     reported_stop_id, agency_id, first_response_agency_id, last_reported_at

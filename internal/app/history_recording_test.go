@@ -18,6 +18,7 @@ import (
 	"watchdog.onebusaway.org/internal/history"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
+	"watchdog.onebusaway.org/internal/report"
 )
 
 // fakeOBAMetricsRecorder stands in for HistoryService and records each call.
@@ -189,6 +190,131 @@ func TestFlushHistory_NoStorageReturnsImmediately(t *testing.T) {
 	}
 }
 
+type pausedOBAMetricsRecorder struct {
+	*history.HistoryService
+	agencyID string
+	entered  chan time.Time
+	resume   chan struct{}
+}
+
+func (r *pausedOBAMetricsRecorder) RecordOBAMetrics(ctx context.Context, server models.ObaServer, agencies []models.ObaServer, response *metrics.OBAMetrics, observedAt time.Time) {
+	if server.AgencyID == r.agencyID {
+		r.entered <- observedAt
+		<-r.resume
+	}
+	r.HistoryService.RecordOBAMetrics(ctx, server, agencies, response, observedAt)
+}
+
+func TestConfigRefreshFlushWaitsForHistoryRecording(t *testing.T) {
+	for _, removeServer := range []bool{false, true} {
+		name := "agency"
+		if removeServer {
+			name = "server"
+		}
+		t.Run(name, func(t *testing.T) {
+			pool := dbtest.NewMigratedPool(t)
+			sentry := report.CaptureSentry(t)
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			ts := agencyModeOBA(t, http.StatusOK, `{"code":200,"version":2,"data":{"entry":{"agencyIDs":["removed","kept"],"stopIDsUnmatched":{"removed":["s1"]}}}}`)
+			removed := models.ObaServer{ObaBaseURL: ts.URL, ServerName: "Removed", ObaApiKey: "test-key", AgencyID: "removed", AgencyName: "Removed"}
+			kept := models.ObaServer{ObaBaseURL: ts.URL, ServerName: "Kept", ObaApiKey: "test-key", AgencyID: "kept", AgencyName: "Kept"}
+			if removeServer {
+				kept.ObaBaseURL = agencyModeOBA(t, http.StatusOK, `{"code":200,"version":2,"data":{"entry":{"agencyIDs":["kept"]}}}`).URL
+			}
+			cfg := config.NewConfig(4000, "testing", []models.ObaServer{removed, kept})
+			app := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ts.Client(), "test", nil, pool, nil)
+			initial := &metrics.OBAMetrics{}
+			initial.Data.Entry.AgencyIDs = []string{"removed"}
+			initial.Data.Entry.StopIDsUnmatched = map[string][]string{"removed": {"s1"}}
+			app.HistoryService.RecordOBAMetrics(ctx, removed, []models.ObaServer{removed}, initial, time.Now().Add(-time.Second).UTC())
+
+			recorder := &pausedOBAMetricsRecorder{
+				HistoryService: app.HistoryService,
+				agencyID:       removed.AgencyID,
+				entered:        make(chan time.Time, 1),
+				resume:         make(chan struct{}),
+			}
+			app.obaMetricsHistory = recorder
+			release := sync.OnceFunc(func() { close(recorder.resume) })
+			defer release()
+			tickDone := make(chan struct{})
+			go func() {
+				defer close(tickDone)
+				app.collectOnce(ctx)
+			}()
+			var observedAt time.Time
+			select {
+			case observedAt = <-recorder.entered:
+			case <-ctx.Done():
+				t.Fatal("old tick did not reach RecordOBAMetrics")
+			}
+
+			updated := []models.ObaServer{kept}
+			cfg.UpdateConfig(updated)
+			refreshStarted, refreshDone := make(chan struct{}), make(chan struct{})
+			go func() {
+				defer close(refreshDone)
+				close(refreshStarted)
+				app.OnConfigUpdated(ctx, updated)
+			}()
+			<-refreshStarted
+			select {
+			case <-refreshDone:
+				t.Error("refresh finished while the old tick was paused in RecordOBAMetrics")
+			case <-time.After(100 * time.Millisecond):
+			}
+			release()
+			select {
+			case <-refreshDone:
+			case <-ctx.Done():
+				t.Fatal("refresh did not finish after the tick was released")
+			}
+			select {
+			case <-tickDone:
+			case <-ctx.Done():
+				t.Fatal("collection tick did not finish")
+			}
+
+			rows, err := pool.Query(ctx, `SELECT close_reason, last_reported_at FROM unmatched_stop_episode`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var reason *string
+			var lastReported time.Time
+			if !rows.Next() {
+				t.Fatalf("expected one episode, query error = %v", rows.Err())
+			}
+			if err := rows.Scan(&reason, &lastReported); err != nil {
+				t.Fatal(err)
+			}
+			if rows.Next() || rows.Err() != nil {
+				t.Fatalf("expected exactly one episode, query error = %v", rows.Err())
+			}
+			if want := observedAt.Truncate(time.Microsecond); !lastReported.Equal(want) {
+				t.Errorf("last_reported_at = %v, want final observation %v", lastReported, want)
+			}
+			if removeServer {
+				for _, url := range app.HistoryService.TrackedServerURLs() {
+					if url == removed.ObaBaseURL {
+						t.Error("old tick recreated the removed server's history entry")
+					}
+				}
+			} else if reason == nil || *reason != "agency_removed" {
+				t.Errorf("removed agency's close_reason = %v, want agency_removed", reason)
+			}
+			for _, event := range sentry.Events() {
+				for _, exception := range event.Exception {
+					if strings.Contains(exception.Value, "write investigation history") {
+						t.Errorf("unexpected Sentry history failure: %s", exception.Value)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestReconcileHistoryAtStartup_MixedAndAgencyOnlyBaseURLs(t *testing.T) {
 	pool := dbtest.NewMigratedPool(t)
 	ctx := context.Background()
@@ -199,6 +325,7 @@ func TestReconcileHistoryAtStartup_MixedAndAgencyOnlyBaseURLs(t *testing.T) {
 	mixedB := models.ObaServer{ObaBaseURL: "https://mixed.example.org", ServerName: "Mixed", AgencyID: "b", AgencyName: "Agency b"}
 	only := models.ObaServer{ObaBaseURL: "https://only.example.org", ServerName: "Only", AgencyID: "c", AgencyName: "Agency c"}
 	removed := models.ObaServer{ObaBaseURL: "https://only.example.org", ServerName: "Only", AgencyID: "d", AgencyName: "Agency d"}
+	departed := models.ObaServer{ObaBaseURL: "https://departed.example.org", ServerName: "Departed", AgencyID: "e", AgencyName: "Agency e"}
 
 	response := func(agencyIDs []string, unmatched map[string][]string) *metrics.OBAMetrics {
 		r := &metrics.OBAMetrics{CurrentTime: t0.UnixMilli(), Version: 2}
@@ -215,6 +342,7 @@ func TestReconcileHistoryAtStartup_MixedAndAgencyOnlyBaseURLs(t *testing.T) {
 	hs.RecordOBAMetrics(ctx, mixedB, []models.ObaServer{mixedB}, response([]string{"b"}, map[string][]string{"b": {"2"}}), t0)
 	hs.RecordOBAMetrics(ctx, only, []models.ObaServer{only}, response([]string{"c"}, map[string][]string{"c": {"3"}}), t0)
 	hs.RecordOBAMetrics(ctx, removed, []models.ObaServer{removed}, response([]string{"d"}, map[string][]string{"d": {"4"}}), t0)
+	hs.RecordOBAMetrics(ctx, departed, []models.ObaServer{departed}, response([]string{"e"}, map[string][]string{"e": {"5"}}), t0)
 
 	// A fresh service over the same database reconciles the startup
 	// configuration: the mixed base URL keeps a server-scoped entry plus
@@ -244,16 +372,47 @@ func TestReconcileHistoryAtStartup_MixedAndAgencyOnlyBaseURLs(t *testing.T) {
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if len(reasonByStop) != 4 {
-		t.Fatalf("got %d episodes, want 4", len(reasonByStop))
+	if len(reasonByStop) != 5 {
+		t.Fatalf("got %d episodes, want 5", len(reasonByStop))
 	}
 	for _, stopID := range []string{"1", "2", "3"} {
 		if reason := reasonByStop[stopID]; reason != nil {
 			t.Errorf("stop %s close_reason = %q, want still open", stopID, *reason)
 		}
 	}
-	if reason := reasonByStop["4"]; reason == nil || *reason != "agency_removed" {
-		t.Errorf("removed agency's close_reason = %v, want agency_removed", reason)
+	for _, stopID := range []string{"4", "5"} {
+		if reason := reasonByStop[stopID]; reason == nil || *reason != "agency_removed" {
+			t.Errorf("stop %s close_reason = %v, want agency_removed", stopID, reason)
+		}
+	}
+}
+
+func TestReconcileHistoryAtStartup_WaitsForValidConfig(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	removed := models.ObaServer{ObaBaseURL: "https://removed.example.org", ServerName: "Removed", AgencyID: "removed", AgencyName: "Removed"}
+	kept := models.ObaServer{ObaBaseURL: "https://kept.example.org", ServerName: "Kept"}
+	response := &metrics.OBAMetrics{}
+	response.Data.Entry.AgencyIDs = []string{removed.AgencyID}
+	response.Data.Entry.StopIDsUnmatched = map[string][]string{removed.AgencyID: {"s1"}}
+	history.NewHistoryService(pool, logger, "test", nil).RecordOBAMetrics(ctx, removed, []models.ObaServer{removed}, response, time.Now().UTC())
+
+	cfg := config.NewConfig(4000, "testing", nil)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil)
+	app.ReconcileHistoryAtStartup(ctx, nil)
+	app.OnConfigUpdated(ctx, nil)
+	const openEpisodes = `SELECT count(*) FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL`
+	if got := dbtest.ID(t, pool, openEpisodes); got != 1 {
+		t.Fatalf("open episodes after empty config = %d, want 1", got)
+	}
+
+	updated := []models.ObaServer{kept}
+	cfg.UpdateConfig(updated)
+	app.OnConfigUpdated(ctx, updated)
+	if got := dbtest.ID(t, pool, `SELECT count(*) FROM unmatched_stop_episode WHERE close_reason = 'agency_removed'`); got != 1 {
+		t.Errorf("episodes closed after first valid refresh = %d, want 1", got)
 	}
 }
 
