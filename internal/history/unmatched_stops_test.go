@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -1072,5 +1073,87 @@ func TestReconcileConfiguredAgencies_ClosesRemovedBeforeFirstPoll(t *testing.T) 
 	}
 	if memoryEpisode(t, h2, "b", "2") == nil {
 		t.Error("kept agency's episode was not loaded by reconciliation")
+	}
+}
+
+func TestFlushAgencies_Batching(t *testing.T) {
+	h, pool, counter := newCountedHistory(t)
+	agencies := stopAgencies("a")
+
+	// Create unmatchedStopCloseBatchSize + 2 episodes (e.g. 52 stops) to cross a batch boundary.
+	totalStops := unmatchedStopCloseBatchSize + 2
+	stopIDs := make([]string, totalStops)
+	for i := 0; i < totalStops; i++ {
+		stopIDs[i] = fmt.Sprintf("stop-%03d", i)
+	}
+
+	reported := stopsResponse([]string{"a"}, map[string][]string{"a": stopIDs})
+	h.RecordOBAMetrics(ctx, stopServer, agencies, reported, stopT0)
+
+	if n := count(t, pool, "unmatched_stop_episode"); n != totalStops {
+		t.Fatalf("opened %d episodes, want %d", n, totalStops)
+	}
+
+	counter.reset()
+
+	// Agency "a" is removed.
+	h.FlushAgencies(ctx, stopServer.ObaBaseURL, map[string]bool{})
+
+	// 52 episodes with batch size 50 must commit across 2 separate transactions.
+	if n := counter.count("GetLastCompleteResponseAgency"); n != 2 {
+		t.Errorf("got %d closing batches, want 2", n)
+	}
+
+	// Verify all episodes leave memory.
+	for _, stopID := range stopIDs {
+		if memoryEpisode(t, h, "a", stopID) != nil {
+			t.Errorf("episode for stop %s is still in memory", stopID)
+		}
+	}
+
+	// Verify all episodes are closed in the database with agency_removed.
+	episodes := storedEpisodes(t, pool)
+	if len(episodes) != totalStops {
+		t.Fatalf("got %d stored episodes, want %d", len(episodes), totalStops)
+	}
+	for _, ep := range episodes {
+		if ep.closeReason == nil || *ep.closeReason != "agency_removed" {
+			t.Errorf("episode %s closeReason = %v, want agency_removed", ep.stopID, ep.closeReason)
+		}
+	}
+}
+
+func TestFlushAgencies_ReloadsWhenNotLoaded(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	agencies := stopAgencies("a")
+	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}}), stopT0)
+
+	// Simulate an entry marked unloaded from a prior failure.
+	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry.mu.Lock()
+	entry.loaded = false
+	entry.mu.Unlock()
+
+	// FlushAgencies should reload open episodes from the database and close them.
+	h.FlushAgencies(ctx, stopServer.ObaBaseURL, map[string]bool{})
+
+	if memoryEpisode(t, h, "a", "1") != nil {
+		t.Error("episode is still in memory after flush")
+	}
+	if episode := onlyEpisode(t, pool); episode.closeReason == nil || *episode.closeReason != "agency_removed" {
+		t.Fatalf("close_reason = %v, want agency_removed", episode.closeReason)
+	}
+}
+
+func TestFlushAgencies_NoDepartures(t *testing.T) {
+	h, _, _ := newCountedHistory(t)
+	agencies := stopAgencies("a")
+	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}}), stopT0)
+
+	// Keep agency "a", so departures slice is empty.
+	h.FlushAgencies(ctx, stopServer.ObaBaseURL, map[string]bool{"a": true})
+
+	if memoryEpisode(t, h, "a", "1") == nil {
+		t.Error("kept episode was dropped from memory")
 	}
 }
