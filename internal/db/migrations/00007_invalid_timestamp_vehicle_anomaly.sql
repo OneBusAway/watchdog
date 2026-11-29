@@ -19,10 +19,6 @@ VALUES ('invalid_timestamp', 'The vehicle''s GTFS-Realtime source timestamp fail
 ON CONFLICT (anomaly_code) DO NOTHING;
 
 -- +goose Down
-UPDATE vehicle_anomaly_episode
-SET close_reason = 'not_present_in_full_dataset'
-WHERE close_reason = 'timestamp_valid_again';
-
 DELETE FROM vehicle_anomaly_episode_evidence
 WHERE vehicle_anomaly_episode_id IN (
     SELECT vehicle_anomaly_episode_id FROM vehicle_anomaly_episode
@@ -54,4 +50,3 @@ ALTER TABLE vehicle_anomaly_episode
             'no_longer_stopped_at_stop',
             'feed_removed'
         ));
-        

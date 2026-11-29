@@ -782,6 +782,7 @@ These endpoints are computed from stored rows on request. They are read-only que
 | `opened_hour`, `opened_day` | all | The UTC hour or day the episode opened |
 
 "vehicle" means the four vehicle anomaly codes. A grouped response has at most 200 groups, ordered by `opened` descending, or by time for `opened_hour` and `opened_day`. A response with more groups has `groups_truncated: true`.
+
 ---
 
 ## 5. Example representations
