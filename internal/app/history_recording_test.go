@@ -301,8 +301,11 @@ func TestConfigRefreshFlushWaitsForHistoryRecording(t *testing.T) {
 						t.Error("old tick recreated the removed server's history entry")
 					}
 				}
-			} else if reason == nil || *reason != "agency_removed" {
-				t.Errorf("removed agency's close_reason = %v, want agency_removed", reason)
+			}
+			// A removed server closes its episodes like a removed agency,
+			// so the investigation API does not report them open (#475).
+			if reason == nil || *reason != "agency_removed" {
+				t.Errorf("removed %s's close_reason = %v, want agency_removed", name, reason)
 			}
 			for _, event := range sentry.Events() {
 				for _, exception := range event.Exception {
@@ -413,6 +416,37 @@ func TestReconcileHistoryAtStartup_WaitsForValidConfig(t *testing.T) {
 	app.OnConfigUpdated(ctx, updated)
 	if got := dbtest.ID(t, pool, `SELECT count(*) FROM unmatched_stop_episode WHERE close_reason = 'agency_removed'`); got != 1 {
 		t.Errorf("episodes closed after first valid refresh = %d, want 1", got)
+	}
+}
+
+func TestReconcileHistoryAtStartup_RetriesAfterDatabaseFailure(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	departed := models.ObaServer{ObaBaseURL: "https://departed.example.org", ServerName: "Departed", AgencyID: "d", AgencyName: "Departed"}
+	kept := models.ObaServer{ObaBaseURL: "https://kept.example.org", ServerName: "Kept"}
+	response := &metrics.OBAMetrics{}
+	response.Data.Entry.AgencyIDs = []string{departed.AgencyID}
+	response.Data.Entry.StopIDsUnmatched = map[string][]string{departed.AgencyID: {"s1"}}
+	history.NewHistoryService(pool, logger, "test", nil).RecordOBAMetrics(ctx, departed, []models.ObaServer{departed}, response, time.Now().UTC())
+
+	servers := []models.ObaServer{kept}
+	cfg := config.NewConfig(4000, "testing", servers)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil)
+
+	// The startup pass fails on the database, so the departed server's
+	// episode is still open and the pass stays pending (#475).
+	failed, cancel := context.WithCancel(ctx)
+	cancel()
+	app.ReconcileHistoryAtStartup(failed, servers)
+	const openEpisodes = `SELECT count(*) FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL`
+	if got := dbtest.ID(t, pool, openEpisodes); got != 1 {
+		t.Fatalf("open episodes after the failed startup pass = %d, want 1", got)
+	}
+
+	app.OnConfigUpdated(ctx, servers)
+	if got := dbtest.ID(t, pool, `SELECT count(*) FROM unmatched_stop_episode WHERE close_reason = 'agency_removed'`); got != 1 {
+		t.Errorf("episodes closed after the next refresh = %d, want 1", got)
 	}
 }
 

@@ -223,7 +223,9 @@ func TestRecordOBAMetrics_NilPoolNoop(t *testing.T) {
 	h := NewHistoryService(nil, discardLogger(), "test-build", nil)
 	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}}), stopT0)
 	h.Flush(ctx)
-	h.FlushServer(ctx, stopServer.ObaBaseURL)
+	if !h.CloseServer(ctx, stopServer.ObaBaseURL) {
+		t.Error("CloseServer without storage reported a failure")
+	}
 }
 
 func TestRecordOBAMetrics_Opens(t *testing.T) {
@@ -402,20 +404,57 @@ func TestLastReported_SavedOnClose(t *testing.T) {
 	}
 }
 
-func TestLastReported_SavedOnServerRemoval(t *testing.T) {
+func TestCloseServer_ClosesAsAgencyRemoved(t *testing.T) {
 	h, pool, _ := newCountedHistory(t)
 	reported := stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}})
 	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), reported, stopT0)
 	lastSeen := stopT0.Add(time.Minute)
 	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), reported, lastSeen)
 
-	h.FlushServer(ctx, stopServer.ObaBaseURL)
+	// A live removal closes the episode the way the startup pass does for a
+	// server removed while Watchdog was down (#475).
+	if !h.CloseServer(ctx, stopServer.ObaBaseURL) {
+		t.Fatal("CloseServer reported a failure")
+	}
 
-	if got := onlyEpisode(t, pool).lastReportedAt; !got.Equal(lastSeen) {
-		t.Errorf("stored last_reported_at = %v, want %v", got, lastSeen)
+	episode := onlyEpisode(t, pool)
+	if episode.closeReason == nil || *episode.closeReason != "agency_removed" {
+		t.Errorf("close_reason = %v, want agency_removed", episode.closeReason)
+	}
+	if !episode.lastReportedAt.Equal(lastSeen) {
+		t.Errorf("stored last_reported_at = %v, want %v", episode.lastReportedAt, lastSeen)
 	}
 	if urls := h.TrackedServerURLs(); len(urls) != 0 {
 		t.Errorf("removed server still tracked: %v", urls)
+	}
+}
+
+func TestCloseServer_RetriesAfterFailedWrite(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}}), stopT0)
+
+	// The close write fails: the server stays tracked and the episode open,
+	// so the next config update retries.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if h.CloseServer(canceled, stopServer.ObaBaseURL) {
+		t.Fatal("CloseServer reported success although its write failed")
+	}
+	if urls := h.TrackedServerURLs(); len(urls) != 1 {
+		t.Fatalf("tracked servers after a failed close = %v, want the removed server", urls)
+	}
+	if episode := onlyEpisode(t, pool); episode.closeReason != nil {
+		t.Fatalf("close_reason = %q, want still open after the failed write", *episode.closeReason)
+	}
+
+	if !h.CloseServer(ctx, stopServer.ObaBaseURL) {
+		t.Fatal("CloseServer retry reported a failure")
+	}
+	if episode := onlyEpisode(t, pool); episode.closeReason == nil || *episode.closeReason != "agency_removed" {
+		t.Fatalf("close_reason = %v, want agency_removed after the retry", episode.closeReason)
+	}
+	if urls := h.TrackedServerURLs(); len(urls) != 0 {
+		t.Errorf("removed server still tracked after the retry: %v", urls)
 	}
 }
 
@@ -813,14 +852,20 @@ func TestLastReported_FlushAfterFailedWrite(t *testing.T) {
 	}
 }
 
-func TestLastReported_FlushServerAfterFailedWrite(t *testing.T) {
+func TestLastReported_CloseServerAfterFailedWrite(t *testing.T) {
 	h, pool, _ := newCountedHistory(t)
 	lastSeen := failWriteAfterStillReported(t, h)
 
-	h.FlushServer(ctx, stopServer.ObaBaseURL)
+	if !h.CloseServer(ctx, stopServer.ObaBaseURL) {
+		t.Fatal("CloseServer reported a failure")
+	}
 
-	if got := onlyEpisode(t, pool).lastReportedAt; !got.Equal(lastSeen) {
-		t.Errorf("stored last_reported_at = %v, want %v", got, lastSeen)
+	episode := onlyEpisode(t, pool)
+	if !episode.lastReportedAt.Equal(lastSeen) {
+		t.Errorf("stored last_reported_at = %v, want %v", episode.lastReportedAt, lastSeen)
+	}
+	if episode.closeReason == nil || *episode.closeReason != "agency_removed" {
+		t.Errorf("close_reason = %v, want agency_removed", episode.closeReason)
 	}
 }
 

@@ -70,16 +70,18 @@ func (app *Application) refreshHistory(ctx context.Context, servers []models.Oba
 	}
 	app.collectMu.Lock()
 	defer app.collectMu.Unlock()
-	if app.historyStartupPending {
-		app.reconcileUnmatchedStopsAtStartup(ctx, servers)
+	// A pass that a database failure cut short stays pending, so the next
+	// refresh retries it instead of leaving departed servers open (#475).
+	if app.historyStartupPending && app.reconcileUnmatchedStopsAtStartup(ctx, servers) {
 		app.historyStartupPending = false
 	}
 	app.flushRemovedServerHistory(servers)
 }
 
-// flushRemovedServerHistory saves the last-reported times of open
-// unmatched-stop episodes that no configured entry records any more, and
-// drops them from history's memory: a whole server when its base URL is gone,
+// flushRemovedServerHistory closes the open unmatched-stop episodes that no
+// configured entry records any more as agency_removed, and drops them from
+// history's memory: a whole server when its base URL is gone, the same way
+// the startup pass closes a server removed while Watchdog was down (#475),
 // and the removed agencies of a base URL that only agency-mode entries still
 // configure. A server-scoped entry records every agency OBA reports, so its
 // base URL keeps all of them.
@@ -114,7 +116,7 @@ func (app *Application) flushRemovedServerHistory(servers []models.ObaServer) {
 		if configuredURLs[baseURL] {
 			app.HistoryService.FlushAgencies(ctx, baseURL, configuredAgencies[baseURL])
 		} else {
-			app.HistoryService.FlushServer(ctx, baseURL)
+			app.HistoryService.CloseServer(ctx, baseURL)
 		}
 		cancel()
 	}
@@ -127,7 +129,8 @@ func (app *Application) flushRemovedServerHistory(servers []models.ObaServer) {
 
 // ReconcileHistoryAtStartup closes persisted episodes that left the
 // configuration while Watchdog was down. If remote config is unavailable at
-// startup, the first valid refresh reconciles history instead.
+// startup, or the pass fails on a database error, the next valid refresh
+// reconciles history instead.
 func (app *Application) ReconcileHistoryAtStartup(ctx context.Context, servers []models.ObaServer) {
 	if app.HistoryService == nil {
 		return
@@ -136,12 +139,16 @@ func (app *Application) ReconcileHistoryAtStartup(ctx context.Context, servers [
 		app.historyStartupPending = true
 		return
 	}
-	app.reconcileUnmatchedStopsAtStartup(ctx, servers)
+	if !app.reconcileUnmatchedStopsAtStartup(ctx, servers) {
+		app.historyStartupPending = true
+	}
 
 	app.HistoryService.CloseOpenVehicleEpisodes(ctx, servers)
 }
 
-func (app *Application) reconcileUnmatchedStopsAtStartup(ctx context.Context, servers []models.ObaServer) {
+// reconcileUnmatchedStopsAtStartup reports whether every load and close
+// succeeded.
+func (app *Application) reconcileUnmatchedStopsAtStartup(ctx context.Context, servers []models.ObaServer) bool {
 	configuredAgencies := make(map[string]map[string]bool)
 	serverByURL := make(map[string]models.ObaServer)
 	serverScopedURLs := make(map[string]bool)
@@ -165,15 +172,21 @@ func (app *Application) reconcileUnmatchedStopsAtStartup(ctx context.Context, se
 		configuredAgencies[baseURL][server.AgencyID] = true
 		serverByURL[baseURL] = server
 	}
+	ok := true
 	for baseURL, keep := range configuredAgencies {
 		ctx, cancel := context.WithTimeout(ctx, historyFlushTimeout)
-		app.HistoryService.ReconcileConfiguredAgencies(ctx, serverByURL[baseURL], keep)
+		if !app.HistoryService.ReconcileConfiguredAgencies(ctx, serverByURL[baseURL], keep) {
+			ok = false
+		}
 		cancel()
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, historyFlushTimeout)
 	defer cancel()
-	app.HistoryService.ReconcileRemovedServers(ctx, servers)
+	if !app.HistoryService.ReconcileRemovedServers(ctx, servers) {
+		ok = false
+	}
+	return ok
 }
 
 // FlushHistory waits for an in-flight collection cycle to finish, then saves

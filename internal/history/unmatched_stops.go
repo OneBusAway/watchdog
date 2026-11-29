@@ -100,13 +100,13 @@ func (o *openStopEpisodes) lookup(baseURL string) (*serverStopEpisodes, bool) {
 	return entry, ok
 }
 
-// remove drops the server's entry and returns it, if there was one.
-func (o *openStopEpisodes) remove(baseURL string) (*serverStopEpisodes, bool) {
+// removeEntry drops the server's entry if it is still entry.
+func (o *openStopEpisodes) removeEntry(baseURL string, entry *serverStopEpisodes) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	entry, ok := o.servers[baseURL]
-	delete(o.servers, baseURL)
-	return entry, ok
+	if o.servers[baseURL] == entry {
+		delete(o.servers, baseURL)
+	}
 }
 
 func (o *openStopEpisodes) all() []*serverStopEpisodes {
@@ -555,18 +555,39 @@ func saveLastReported(ctx context.Context, q *dbgen.Queries, episodes []*openSto
 	return nil
 }
 
-// FlushServer saves the last_reported_at of a removed server's open episodes,
-// then drops the server from memory. app.OnConfigUpdated calls it before
-// the server's other state is removed.
-func (h *HistoryService) FlushServer(ctx context.Context, baseURL string) {
+// CloseServer closes the open episodes of a server that left the
+// configuration as agency_removed, each against its agency's last complete
+// observation, then drops the server from memory. app.OnConfigUpdated calls
+// it before the server's other state is removed. It is the live counterpart
+// of ReconcileRemovedServers, so a server removed while Watchdog runs ends up
+// the same as one removed while it was down (#475). It reports whether the
+// server is gone from memory: when the load or the close write fails the
+// entry stays, open in the database too, so the next config update retries.
+func (h *HistoryService) CloseServer(ctx context.Context, baseURL string) bool {
 	if h == nil || h.pool == nil || h.stops == nil {
-		return
+		return true
 	}
-	entry, ok := h.stops.remove(utils.SanitizeServerURL(baseURL))
+	baseURL = utils.SanitizeServerURL(baseURL)
+	entry, ok := h.stops.lookup(baseURL)
 	if !ok {
-		return
+		return true
 	}
-	h.flushEntry(ctx, entry)
+	if !h.closeServerEntry(ctx, baseURL, entry) {
+		return false
+	}
+	h.stops.removeEntry(baseURL, entry)
+	return true
+}
+
+func (h *HistoryService) closeServerEntry(ctx context.Context, baseURL string, entry *serverStopEpisodes) bool {
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	// An entry left unloaded by a failed write may hold episodes the
+	// database already closed; reload before closing.
+	if !entry.loaded && !h.loadOpenEpisodes(ctx, entry.server, baseURL, entry, time.Now().UTC()) {
+		return false
+	}
+	return h.closeRemovedAgenciesLocked(ctx, entry, nil)
 }
 
 // FlushAgencies closes the open episodes of a server's agencies that are no
@@ -596,30 +617,33 @@ func (h *HistoryService) FlushAgencies(ctx context.Context, baseURL string, keep
 // been polled yet: it loads the server's open episodes from the database
 // first. main calls it at startup, because an agency removed while Watchdog
 // was down leaves its episodes open in the database, and a --config-file
-// deployment has no refresh loop to close them later (#438).
-func (h *HistoryService) ReconcileConfiguredAgencies(ctx context.Context, server models.ObaServer, keep map[string]bool) {
+// deployment has no refresh loop to close them later (#438). It reports
+// whether the load and every close succeeded.
+func (h *HistoryService) ReconcileConfiguredAgencies(ctx context.Context, server models.ObaServer, keep map[string]bool) bool {
 	if h == nil || h.pool == nil || h.stops == nil {
-		return
+		return true
 	}
 	baseURL := utils.SanitizeServerURL(server.ObaBaseURL)
 	if baseURL == "" {
-		return
+		return true
 	}
 	entry := h.stops.forServer(baseURL, server)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	entry.server = server
 	if !entry.loaded && !h.loadOpenEpisodes(ctx, server, baseURL, entry, time.Now().UTC()) {
-		return
+		return false
 	}
-	h.closeRemovedAgenciesLocked(ctx, entry, keep)
+	return h.closeRemovedAgenciesLocked(ctx, entry, keep)
 }
 
 // ReconcileRemovedServers closes persisted episodes for servers that were
-// removed while Watchdog was down and so have no in-memory history entry.
-func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []models.ObaServer) {
+// removed while Watchdog was down and so have no in-memory history entry. It
+// reports whether every removed server was listed and closed, so the caller
+// can retry a pass that a database failure cut short (#475).
+func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []models.ObaServer) bool {
 	if h == nil || h.pool == nil || len(servers) == 0 {
-		return
+		return true
 	}
 	configuredURLs := make([]string, 0, len(servers))
 	for _, server := range servers {
@@ -628,26 +652,30 @@ func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []
 		}
 	}
 	if len(configuredURLs) == 0 {
-		return
+		return true
 	}
 	removed, err := dbgen.New(h.pool).ListRemovedServersWithOpenUnmatchedStops(ctx, configuredURLs)
 	if err != nil {
 		reportWriteFailure(h.logger, unmatchedStopLoadStep, writeTags{}, fmt.Errorf("list removed servers with open unmatched-stop episodes: %w", err))
-		return
+		return false
 	}
+	ok := true
 	for _, server := range removed {
-		h.ReconcileConfiguredAgencies(ctx, models.ObaServer{
+		if !h.ReconcileConfiguredAgencies(ctx, models.ObaServer{
 			ObaBaseURL: server.NormalizedBaseUrl,
 			ServerName: server.DisplayName,
-		}, nil)
+		}, nil) {
+			ok = false
+		}
 	}
+	return ok
 }
 
 // closeRemovedAgenciesLocked closes entry's open episodes whose agency is not
 // in keep, each against its agency's last complete observation. Entry must be
 // locked and loaded. Episodes whose close write fails stay in memory so the
-// next call retries them.
-func (h *HistoryService) closeRemovedAgenciesLocked(ctx context.Context, entry *serverStopEpisodes, keep map[string]bool) {
+// next call retries them. It reports whether nothing was left to close.
+func (h *HistoryService) closeRemovedAgenciesLocked(ctx context.Context, entry *serverStopEpisodes, keep map[string]bool) bool {
 	var removed []unmatchedStopKey
 	var episodes []*openStopEpisode
 	for key, episode := range entry.open {
@@ -657,7 +685,7 @@ func (h *HistoryService) closeRemovedAgenciesLocked(ctx context.Context, entry *
 		}
 	}
 	if len(removed) == 0 {
-		return
+		return true
 	}
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
@@ -673,6 +701,7 @@ func (h *HistoryService) closeRemovedAgenciesLocked(ctx context.Context, entry *
 			delete(entry.open, key)
 		}
 	}
+	return committed
 }
 
 // ptr returns a pointer to v, for nullable query parameters.

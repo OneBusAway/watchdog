@@ -60,7 +60,9 @@ type Application struct {
 	Version        string
 	// collectMu serializes collection cycles so a new tick never overlaps
 	// unfinished work from the previous tick. collectOnce takes it with
-	// TryLock and skips the tick when it is already held.
+	// TryLock and skips the tick when it is already held. refreshHistory
+	// and FlushHistory take it too, so a config refresh still writing
+	// history can make a tick skip with "previous cycle still running".
 	collectMu sync.Mutex
 	// historyStartupPending is set before collection starts if remote config
 	// is unavailable. The first valid refresh handles it under collectMu.
