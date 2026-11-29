@@ -23,6 +23,7 @@ const (
 	episodeTypeStaleSource        = "stale_source_timestamp"
 	episodeTypeInvalidCoordinate  = "invalid_coordinate"
 	episodeTypeStoppedOutOfBounds = "stopped_out_of_bounds"
+	episodeTypeInvalidTimestamp   = "invalid_timestamp"
 )
 
 var allowedEpisodeTypes = []string{
@@ -31,6 +32,7 @@ var allowedEpisodeTypes = []string{
 	episodeTypeStaleSource,
 	episodeTypeInvalidCoordinate,
 	episodeTypeStoppedOutOfBounds,
+	episodeTypeInvalidTimestamp,
 }
 
 var allowedGroupBys = []string{
@@ -71,6 +73,8 @@ var vehicleCloseReasons = []string{
 	"coordinates_valid_again",
 	"inside_bounding_box",
 	"no_longer_stopped_at_stop",
+	"feed_removed",
+	"timestamp_valid_again",
 }
 
 func includableForGroupBy(groupBy *string, episodeType *string) map[string]resourceKind {
@@ -152,7 +156,10 @@ func initialCloseReasons(reasons []string) map[string]int64 {
 
 // isVehicleType checks if t is one of the vehicle anomaly codes.
 func isVehicleType(t string) bool {
-	return t == episodeTypeStaleSource || t == episodeTypeInvalidCoordinate || t == episodeTypeStoppedOutOfBounds
+	return t == episodeTypeStaleSource ||
+		t == episodeTypeInvalidCoordinate ||
+		t == episodeTypeStoppedOutOfBounds ||
+		t == episodeTypeInvalidTimestamp
 }
 
 // validateDimensionType checks whether groupBy is compatible with episodeType.
@@ -253,6 +260,10 @@ func buildEpisodeCountsItems(
 			EpisodeType: episodeTypeStoppedOutOfBounds,
 			Closed:      initialCloseReasons(vehicleCloseReasons),
 		},
+		episodeTypeInvalidTimestamp: {
+			EpisodeType: episodeTypeInvalidTimestamp,
+			Closed:      initialCloseReasons(vehicleCloseReasons),
+		},
 	}
 
 	for _, r := range vehicleRows {
@@ -271,6 +282,7 @@ func buildEpisodeCountsItems(
 		*vehicleItems[episodeTypeStaleSource],
 		*vehicleItems[episodeTypeInvalidCoordinate],
 		*vehicleItems[episodeTypeStoppedOutOfBounds],
+		*vehicleItems[episodeTypeInvalidTimestamp],
 	}
 
 	if filterType != nil {

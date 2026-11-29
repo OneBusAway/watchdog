@@ -105,14 +105,15 @@ steps:
 
   - name: anomaly types and clustering rules
     checks:
-      - name: the three anomaly types
+      - name: the four anomaly types
         get: /v1/vehicle-anomaly-types
         expect:
           body:
-            - {path: items, count: 3}
+            - {path: items, count: 4}
             - {path: items, contains: {anomaly_code: stale_source_timestamp}}
             - {path: items, contains: {anomaly_code: invalid_coordinate}}
             - {path: items, contains: {anomaly_code: stopped_out_of_bounds}}
+            - {path: items, contains: {anomaly_code: invalid_timestamp}}
       - name: one anomaly type
         get: /v1/vehicle-anomaly-types/invalid_coordinate
         expect:
@@ -145,7 +146,7 @@ steps:
         get: /v1/episode-counts?server_id={server_id}&from={case_start}&to={hour_ahead}
         expect:
           body:
-            - {path: items, count: 5}
+            - {path: items, count: 6}
             - {path: "items[episode_type=invalid_coordinate].opened", equals: 0}
             - {path: "items[episode_type=unmatched_stop].opened", equals: 0}
       - name: from and to are required

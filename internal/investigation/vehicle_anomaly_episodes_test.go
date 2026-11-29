@@ -445,9 +445,11 @@ func TestListVehicleAnomalyEpisodes_Filter_anomaly_type(t *testing.T) {
 	vc := newAnomalyVehicle(t, pool)
 	stale := openAnomalyEpisode(t, vc, episodesNow.Add(-2*time.Hour))
 	invalid := vc.episode(t, "invalid_coordinate", episodesNow.Add(-time.Hour), time.Time{}, nil, nil)
+	invalidTs := vc.episode(t, "invalid_timestamp", episodesNow.Add(-30*time.Minute), time.Time{}, nil, nil)
 	router, _ := newVehicleAnomalyEpisodesRouter(t, pool)
 	wantVehicleEpisodeIDs(t, router, vehicleAnomalyEpisodesPath+"?anomaly_type=stale_source_timestamp", stale)
 	wantVehicleEpisodeIDs(t, router, vehicleAnomalyEpisodesPath+"?anomaly_type=invalid_coordinate", invalid)
+	wantVehicleEpisodeIDs(t, router, vehicleAnomalyEpisodesPath+"?anomaly_type=invalid_timestamp", invalidTs)
 }
 
 func TestListVehicleAnomalyEpisodes_Filter_status(t *testing.T) {
@@ -467,9 +469,12 @@ func TestListVehicleAnomalyEpisodes_Filter_close_reason(t *testing.T) {
 	fresh := closedAnomalyEpisode(t, vc, episodesNow.Add(-3*time.Hour), episodesNow.Add(-2*time.Hour), nil)
 	gone := "not_present_in_full_dataset"
 	notPresent := vc.episode(t, "stale_source_timestamp", episodesNow.Add(-2*time.Hour), episodesNow.Add(-time.Hour), &gone, nil)
+	validAgain := "timestamp_valid_again"
+	tsValid := vc.episode(t, "invalid_timestamp", episodesNow.Add(-time.Hour), episodesNow.Add(-30*time.Minute), &validAgain, nil)
 	router, _ := newVehicleAnomalyEpisodesRouter(t, pool)
 	wantVehicleEpisodeIDs(t, router, vehicleAnomalyEpisodesPath+"?close_reason=fresh_source_timestamp", fresh)
 	wantVehicleEpisodeIDs(t, router, vehicleAnomalyEpisodesPath+"?close_reason=not_present_in_full_dataset", notPresent)
+	wantVehicleEpisodeIDs(t, router, vehicleAnomalyEpisodesPath+"?close_reason=timestamp_valid_again", tsValid)
 	wantInvalidParam(t, doGet(t, router, vehicleAnomalyEpisodesPath+"?close_reason=not_reported", nil), "close_reason")
 }
 

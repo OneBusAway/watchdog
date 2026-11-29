@@ -104,6 +104,9 @@ func TestVehicle_OpensEachType(t *testing.T) {
 	outside := healthyVehicle("bus-1")
 	outside.insideBox = boolPtr(false)
 
+	futureTimestamp := healthyVehicle("bus-1")
+	futureTimestamp.sourceTime = timePtr(planObservedAt.Add(15 * time.Minute))
+
 	tests := []struct {
 		name string
 		obs  vehicleObservation
@@ -112,6 +115,7 @@ func TestVehicle_OpensEachType(t *testing.T) {
 		{"stale source timestamp", stale, anomalyStaleSourceTimestamp},
 		{"invalid coordinate", invalid, anomalyInvalidCoordinate},
 		{"stopped out of bounds", outside, anomalyStoppedOutOfBounds},
+		{"invalid timestamp", futureTimestamp, anomalyInvalidTimestamp},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -153,6 +157,7 @@ func TestVehicle_ClosesEachReason(t *testing.T) {
 		{"coordinates valid again", anomalyInvalidCoordinate, healthyVehicle("bus-1"), closeCoordinatesValidAgain},
 		{"inside bounding box", anomalyStoppedOutOfBounds, healthyVehicle("bus-1"), closeInsideBoundingBox},
 		{"no longer stopped at stop", anomalyStoppedOutOfBounds, moving, closeNoLongerStoppedAtStop},
+		{"timestamp valid again", anomalyInvalidTimestamp, healthyVehicle("bus-1"), closeTimestampValidAgain},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -240,6 +245,7 @@ func TestVehicle_UnjudgedVehicleKeepsEpisodeOpen(t *testing.T) {
 		{"stale without a timestamp", anomalyStaleSourceTimestamp, noTimestamp},
 		{"stale with a future timestamp", anomalyStaleSourceTimestamp, futureTimestamp},
 		{"stale with a millisecond timestamp", anomalyStaleSourceTimestamp, negativeAgeTimestamp},
+		{"invalid timestamp without a timestamp", anomalyInvalidTimestamp, noTimestamp},
 		{"out of bounds with invalid coordinates", anomalyStoppedOutOfBounds, invalidCoords},
 		{"out of bounds without a bounding box", anomalyStoppedOutOfBounds, noBox},
 	}
@@ -256,11 +262,13 @@ func TestVehicle_UnjudgedVehicleKeepsEpisodeOpen(t *testing.T) {
 	}
 }
 
-func TestVehicle_FutureTimestampOpensNothing(t *testing.T) {
+func TestVehicle_FutureTimestampOpensInvalidTimestampNotStale(t *testing.T) {
 	future := healthyVehicle("bus-1")
 	future.sourceTime = timePtr(planObservedAt.Add(15 * time.Minute))
-	if plan := planVehicleAnomalies(nil, nil, fullFeed(), []vehicleObservation{future}, planThreshold); !plan.empty() {
-		t.Fatalf("future timestamp produced %+v, want empty", plan)
+	plan := planVehicleAnomalies(nil, nil, fullFeed(), []vehicleObservation{future}, planThreshold)
+	want := []vehicleEpisodeKey{keyFor("bus-1", anomalyInvalidTimestamp)}
+	if got := openedKeys(plan); !reflect.DeepEqual(got, want) {
+		t.Fatalf("opened %v, want %v", got, want)
 	}
 }
 
@@ -347,5 +355,36 @@ func TestVehicle_StaleResponseIgnored(t *testing.T) {
 	invalid.positionReason = geo.PositionMissing
 	if plan := planVehicleAnomalies(nil, newer, fullFeed(), []vehicleObservation{invalid}, planThreshold); !plan.empty() {
 		t.Fatalf("an older anomalous response opened %+v after a newer one", plan)
+	}
+}
+
+func TestDefaultRuleLogicVersion(t *testing.T) {
+	cases := []struct {
+		anomaly vehicleAnomalyType
+		want    int32
+	}{
+		{anomalyStaleSourceTimestamp, 3},
+		{anomalyInvalidCoordinate, 1},
+		{anomalyStoppedOutOfBounds, 1},
+		{anomalyInvalidTimestamp, 1},
+		{vehicleAnomalyType("unknown"), 1},
+	}
+	for _, tc := range cases {
+		if got := defaultRuleLogicVersion(tc.anomaly); got != tc.want {
+			t.Errorf("defaultRuleLogicVersion(%q) = %d, want %d", tc.anomaly, got, tc.want)
+		}
+	}
+}
+
+func TestHistoryService_LogicVersion(t *testing.T) {
+	h := &HistoryService{}
+	if got := h.logicVersion(anomalyInvalidTimestamp); got != 1 {
+		t.Errorf("h.logicVersion = %d, want 1", got)
+	}
+	h.ruleLogicVersion = func(anomaly vehicleAnomalyType) int32 {
+		return 42
+	}
+	if got := h.logicVersion(anomalyInvalidTimestamp); got != 42 {
+		t.Errorf("h.logicVersion override = %d, want 42", got)
 	}
 }

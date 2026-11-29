@@ -694,10 +694,10 @@ const MaxFutureVehicleTimestampSkew = 10 * time.Minute
 // which is well above 1e11 (100 billion seconds).
 const MillisecondTimestampThreshold = 100_000_000_000
 
-// validateVehicleTimestamp checks whether a vehicle's timestamp is valid according
+// ValidateVehicleTimestamp checks whether a vehicle's timestamp is valid according
 // to the GTFS-RT specification (POSIX seconds) and reasonable observation bounds.
 // If ts is nil, it is considered missing rather than malformed, so it is valid.
-func validateVehicleTimestamp(ts *time.Time, now time.Time) bool {
+func ValidateVehicleTimestamp(ts *time.Time, now time.Time) bool {
 	if ts == nil {
 		return true
 	}
@@ -711,4 +711,8 @@ func validateVehicleTimestamp(ts *time.Time, now time.Time) bool {
 		return false
 	}
 	return true
+}
+
+func validateVehicleTimestamp(ts *time.Time, now time.Time) bool {
+	return ValidateVehicleTimestamp(ts, now)
 }

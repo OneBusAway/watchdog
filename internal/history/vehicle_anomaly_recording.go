@@ -37,9 +37,10 @@ const (
 // Rule logic versions are bumped per anomaly type whenever a rule's detection
 // logic changes, so a new vehicle_anomaly_rule_version row is recorded.
 const (
-	staleSourceTimestampRuleLogicVersion int32 = 2
+	staleSourceTimestampRuleLogicVersion int32 = 3
 	invalidCoordinateRuleLogicVersion    int32 = 1
 	stoppedOutOfBoundsRuleLogicVersion   int32 = 1
+	invalidTimestampRuleLogicVersion     int32 = 1
 )
 
 // defaultRuleLogicVersion returns the compiled-in rule logic version for an
@@ -52,6 +53,8 @@ func defaultRuleLogicVersion(anomaly vehicleAnomalyType) int32 {
 		return invalidCoordinateRuleLogicVersion
 	case anomalyStoppedOutOfBounds:
 		return stoppedOutOfBoundsRuleLogicVersion
+	case anomalyInvalidTimestamp:
+		return invalidTimestampRuleLogicVersion
 	default:
 		return 1
 	}

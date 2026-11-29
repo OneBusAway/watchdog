@@ -177,7 +177,7 @@ func TestMigrateCreatesSchema(t *testing.T) {
 		anomalyCodes = append(anomalyCodes, code)
 	}
 	rows.Close()
-	want := "invalid_coordinate,stale_source_timestamp,stopped_out_of_bounds"
+	want := "invalid_coordinate,invalid_timestamp,stale_source_timestamp,stopped_out_of_bounds"
 	if got := strings.Join(anomalyCodes, ","); got != want {
 		t.Fatalf("seeded anomaly types = %s, want %s", got, want)
 	}

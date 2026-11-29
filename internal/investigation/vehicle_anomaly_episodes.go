@@ -18,7 +18,12 @@ const (
 )
 
 // vehicleAnomalyCodes are the seeded vehicle_anomaly_type codes, the values anomaly_type accepts.
-var vehicleAnomalyCodes = []string{episodeTypeStaleSource, episodeTypeInvalidCoordinate, episodeTypeStoppedOutOfBounds}
+var vehicleAnomalyCodes = []string{
+	episodeTypeStaleSource,
+	episodeTypeInvalidCoordinate,
+	episodeTypeStoppedOutOfBounds,
+	episodeTypeInvalidTimestamp,
+}
 
 // vehicleAnomalyEpisodeIncludable uses kindVehicleResponse for both responses, the kind the vehicle-position-response endpoint registers.
 var vehicleAnomalyEpisodeIncludable = map[string]resourceKind{

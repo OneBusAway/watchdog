@@ -91,6 +91,7 @@ func TestListVehicleAnomalyTypes_Seeded(t *testing.T) {
 	want := map[string]any{
 		"items": []any{
 			item("invalid_coordinate", "The vehicle position has coordinates that fail validation."),
+			item("invalid_timestamp", "The vehicle's GTFS-Realtime source timestamp fails validation (future clock skew, millisecond encoding, or non-positive)."),
 			item("stale_source_timestamp", "The vehicle's GTFS-Realtime source timestamp is older than the stale threshold."),
 			item("stopped_out_of_bounds", "The vehicle is STOPPED_AT a location outside the applicable bounding box."),
 		},
@@ -113,6 +114,25 @@ func TestGetVehicleAnomalyType_Seeded(t *testing.T) {
 		"links": map[string]any{
 			"self":          staleSourceTypePath,
 			"rule_versions": staleSourceTypePath + "/rule-versions",
+		},
+	}
+	if !reflect.DeepEqual(body, want) {
+		t.Errorf("body =\n%v\nwant\n%v", body, want)
+	}
+}
+
+const invalidTimestampTypePath = vehicleAnomalyTypesPath + "/invalid_timestamp"
+
+// TestGetVehicleAnomalyType_InvalidTimestamp checks the seeded invalid_timestamp type by its code.
+func TestGetVehicleAnomalyType_InvalidTimestamp(t *testing.T) {
+	router := newVehicleAnomalyTypesRouter(t, dbtest.NewMigratedPool(t))
+	body := decodeEpisodeBody(t, doGet(t, router, invalidTimestampTypePath, nil))
+	want := map[string]any{
+		"anomaly_code": "invalid_timestamp",
+		"description":  "The vehicle's GTFS-Realtime source timestamp fails validation (future clock skew, millisecond encoding, or non-positive).",
+		"links": map[string]any{
+			"self":          invalidTimestampTypePath,
+			"rule_versions": invalidTimestampTypePath + "/rule-versions",
 		},
 	}
 	if !reflect.DeepEqual(body, want) {
