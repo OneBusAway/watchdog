@@ -86,8 +86,7 @@ func (app *Application) refreshHistory(ctx context.Context, servers []models.Oba
 //
 // It also closes the open vehicle-anomaly episodes that no configured entry
 // keeps any more, so a server that left the configuration, or a feed that did,
-// cannot keep an episode open until retention (#456). A server-scoped entry
-// records every agency OBA reports, so its base URL keeps all of them.
+// cannot keep an episode open until retention (#456).
 func (app *Application) flushRemovedServerHistory(servers []models.ObaServer) {
 	if app.HistoryService == nil {
 		return
@@ -121,10 +120,9 @@ func (app *Application) flushRemovedServerHistory(servers []models.ObaServer) {
 	}
 	// Vehicle-anomaly episodes close the same way, against a synthetic
 	// response of the feed that left, with the explicit reason of a server or
-	// feed that left the configuration.
-	ctx, cancel := context.WithTimeout(context.Background(), historyFlushTimeout)
-	app.HistoryService.CloseOpenVehicleEpisodes(ctx, servers)
-	cancel()
+	// feed that left the configuration. Each server is bounded by its own
+	// write timeout inside CloseOpenVehicleEpisodes (#466).
+	app.HistoryService.CloseOpenVehicleEpisodes(context.Background(), servers)
 }
 
 // ReconcileHistoryAtStartup closes persisted episodes that left the
@@ -140,8 +138,6 @@ func (app *Application) ReconcileHistoryAtStartup(ctx context.Context, servers [
 	}
 	app.reconcileUnmatchedStopsAtStartup(ctx, servers)
 
-	ctx, cancel := context.WithTimeout(ctx, historyFlushTimeout)
-	defer cancel()
 	app.HistoryService.CloseOpenVehicleEpisodes(ctx, servers)
 }
 
