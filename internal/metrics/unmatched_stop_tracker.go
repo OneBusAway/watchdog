@@ -103,9 +103,10 @@ func (t *UnmatchedStopTracker) RecordLastSeen(serverKey, agencyID, agencyName, s
 }
 
 // RecordClusterSeen updates (or creates) the tracked entry for an unmatched-stop
-// cluster that was just reported. serverKey is the outer map key; the
-// agencyID, agencyName, serverName, and serverURL are the label values of the
-// emitted metric series.
+// cluster that was just reported. It retires any previous label set for the
+// same cluster before recording the current one. serverKey is the outer map
+// key; the agencyID, agencyName, serverName, and serverURL are the label
+// values of the emitted metric series.
 func (t *UnmatchedStopTracker) RecordClusterSeen(serverKey, agencyID, agencyName, serverName, serverURL, stationID, clusterID, lat, lon string) {
 	t.Mu.Lock()
 	defer t.Mu.Unlock()
@@ -117,20 +118,24 @@ func (t *UnmatchedStopTracker) RecordClusterSeen(serverKey, agencyID, agencyName
 	}
 
 	cluster := clusterKey{StationID: stationID, ClusterID: clusterID, Lat: lat, Lon: lon}
-	entry, exists := clusters[cluster]
-	if !exists {
-		entry = trackedCluster{
-			AgencyID:   agencyID,
-			AgencyName: agencyName,
-			ServerName: serverName,
-			ServerURL:  serverURL,
-			Key:        cluster,
+	if entry, exists := clusters[cluster]; exists {
+		if entry.AgencyID != agencyID || entry.AgencyName != agencyName || entry.ServerName != serverName || entry.ServerURL != serverURL {
+			// The agency or server was renamed, so the series labeled with the
+			// previous values is now stale. Delete it so it doesn't sit beside
+			// the new series, and so the TTL sweep retires the labels that are
+			// actually exported.
+			UnmatchedStopClusterCount.DeleteLabelValues(entry.AgencyID, entry.AgencyName, entry.ServerName, entry.ServerURL, cluster.StationID, cluster.ClusterID, cluster.Lat, cluster.Lon)
 		}
 	}
 
-	entry.LastSeen = time.Now().UTC()
-
-	clusters[cluster] = entry
+	clusters[cluster] = trackedCluster{
+		AgencyID:   agencyID,
+		AgencyName: agencyName,
+		ServerName: serverName,
+		ServerURL:  serverURL,
+		Key:        cluster,
+		LastSeen:   time.Now().UTC(),
+	}
 }
 
 // ClearRoutine runs a background process that periodically removes tracked

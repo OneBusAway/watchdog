@@ -19,12 +19,13 @@ type StaticRefreshState struct {
 // indexed by server key (oba_base_url + agency_id). It allows concurrent access
 // to GTFS data using read-write locks using a sync.RWMutex.
 type StaticStore struct {
-	mu               sync.RWMutex
-	refreshMu        sync.Mutex
-	data             map[string]*models.StaticData
-	schedules        *ScheduleStore
-	configured       map[string]models.ObaServer
-	configurationSet bool
+	mu                sync.RWMutex
+	refreshMu         sync.Mutex
+	data              map[string]*models.StaticData
+	schedules         *ScheduleStore
+	tripIndexDisabled bool
+	configured        map[string]models.ObaServer
+	configurationSet  bool
 
 	// lastFetched records when Watchdog last downloaded the GTFS static bundle
 	// for each server key. It backs the `gtfs_bundle_last_fetched_timestamp_seconds`
@@ -52,14 +53,36 @@ type StaticStore struct {
 //   - *StaticStore: A new, empty StaticStore instance.
 func NewStaticStore() *StaticStore {
 	s := &StaticStore{}
-	s.schedules = s.newScheduleStore()
+	s.schedules = s.newScheduleStore(true)
 	return s
 }
 
-func (s *StaticStore) newScheduleStore() *ScheduleStore {
+// newScheduleStore builds the ScheduleStore that s owns. It takes
+// tripIndexEnabled instead of reading s.tripIndexDisabled itself, because the
+// lazy branch of ScheduleStore calls it while holding s.mu and sync.RWMutex is
+// not re-entrant. Callers read the flag under whichever lock they already hold.
+func (s *StaticStore) newScheduleStore(tripIndexEnabled bool) *ScheduleStore {
 	schedules := NewScheduleStore()
 	schedules.preserve = s.isConfiguredAgencyEntry
+	schedules.SetTripIndexEnabled(tripIndexEnabled)
 	return schedules
+}
+
+// SetTripIndexEnabled controls whether ScheduleSnapshots retain per-trip
+// lookup/classification data.
+func (s *StaticStore) SetTripIndexEnabled(enabled bool) {
+	s.mu.Lock()
+	s.tripIndexDisabled = !enabled
+	schedules := s.schedules
+	s.mu.Unlock()
+	if schedules != nil {
+		schedules.SetTripIndexEnabled(enabled)
+	}
+}
+
+// TripIndexEnabled reports whether ScheduleSnapshots should retain the per-trip index.
+func (s *StaticStore) TripIndexEnabled() bool {
+	return s.ScheduleStore().TripIndexEnabled()
 }
 
 func (s *StaticStore) ScheduleStore() *ScheduleStore {
@@ -72,7 +95,7 @@ func (s *StaticStore) ScheduleStore() *ScheduleStore {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.schedules == nil {
-		s.schedules = s.newScheduleStore()
+		s.schedules = s.newScheduleStore(!s.tripIndexDisabled)
 	}
 	return s.schedules
 }

@@ -1,0 +1,153 @@
+name: Vehicle anomaly episodes open on a fault and close on recovery
+scenario: vehicle-anomalies
+steps:
+  - name: healthy
+    phase: healthy
+    checks:
+      - name: earlier runs' episodes have closed
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}
+
+  - name: faulty
+    phase: faulty
+    checks:
+      - name: one open episode per anomaly
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 3}
+            - {path: items, contains: {anomaly_type: invalid_coordinate, vehicle_id: V1}}
+            - {path: items, contains: {anomaly_type: stale_source_timestamp, vehicle_id: V2}}
+            - {path: items, contains: {anomaly_type: stopped_out_of_bounds, vehicle_id: V3}}
+        save:
+          invalid_episode: "items[vehicle_id=V1].links.self"
+          stale_episode: "items[vehicle_id=V2].links.self"
+          oob_episode: "items[vehicle_id=V3].links.self"
+      - name: anomaly_type filter
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open&anomaly_type=stale_source_timestamp
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.vehicle_id, equals: V2}
+      - name: invalid-coordinate episode detail
+        get: "{invalid_episode}"
+        expect:
+          body:
+            - {path: status, equals: open}
+            - {path: closed_at, "null": true}
+            - {path: close_reason, "null": true}
+            - {path: links.opening_evidence, exists: true}
+        save:
+          invalid_evidence: links.evidence
+          opening_response: links.opening_response
+          vehicle: links.vehicle
+          rule_version: links.rule_version
+      - name: opening evidence records the 0,0 position
+        get: "{invalid_evidence}"
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.evidence_role, equals: opening}
+            - {path: items.0.position_valid, equals: false}
+            - {path: items.0.position_validation_reason, equals: placeholder_zero_coordinate}
+            - {path: items.0.trip_id, equals: T1}
+            - {path: items.0.incrementality, equals: FULL_DATASET}
+        save:
+          evidence: items.0.links.self
+      - name: evidence detail
+        get: "{evidence}"
+        expect:
+          body:
+            - {path: latitude, equals: 0}
+            - {path: position_validation_reason, equals: placeholder_zero_coordinate}
+      - name: opening response
+        get: "{opening_response}"
+        expect:
+          body:
+            - {path: links.self, equals: "{opening_response}"}
+      - name: rule version
+        get: "{rule_version}"
+        expect:
+          body:
+            - {path: links.self, equals: "{rule_version}"}
+      - name: the vehicle detail
+        get: "{vehicle}"
+        expect:
+          body:
+            - {path: vehicle_id, equals: V1}
+        save:
+          endpoint: links.endpoint
+      - name: vehicle lookup by server
+        get: /v1/vehicles?vehicle_id=V1&server_id={server_id}
+        expect:
+          body:
+            - {path: items, count: 1}
+      - name: the server's vehicle-position endpoint
+        get: /v1/servers/{server_id}/vehicle-position-endpoints
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.links.self, equals: "{endpoint}"}
+      - name: vehicle-position endpoint detail
+        get: "{endpoint}"
+        expect:
+          body:
+            - {path: links.self, equals: "{endpoint}"}
+      - name: the vehicle's episodes
+        get: "{vehicle}/anomaly-episodes"
+        expect:
+          body:
+            - {path: items, contains: {anomaly_type: invalid_coordinate, status: open}}
+      - name: stale episode evidence has the old source time
+        get: "{stale_episode}/evidence"
+        expect:
+          body:
+            - {path: items.0.vehicle_source_time, not_null: true}
+            - {path: items.0.position_valid, equals: true}
+      - name: out-of-bounds evidence points at a bounding box
+        get: "{oob_episode}/evidence"
+        expect:
+          body:
+            - {path: items.0.latitude, equals: 40}
+            - {path: items.0.links.bounding_box_version, exists: true}
+        save:
+          bbox: items.0.links.bounding_box_version
+      - name: bounding box version
+        get: "{bbox}"
+        expect:
+          body:
+            - {path: links.self, equals: "{bbox}"}
+
+  - name: recovered
+    phase: recovered
+    checks:
+      - name: every episode closes with the matching reason
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=closed&opened_from={case_start}&opened_to={hour_ahead}
+        expect:
+          body:
+            - {path: items, count: 3}
+            - {path: items, contains: {vehicle_id: V1, close_reason: coordinates_valid_again}}
+            - {path: items, contains: {vehicle_id: V2, close_reason: fresh_source_timestamp}}
+            - {path: items, contains: {vehicle_id: V3, close_reason: inside_bounding_box}}
+      - name: nothing left open
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}
+      - name: resolution evidence is recorded
+        get: "{invalid_evidence}"
+        expect:
+          body:
+            - {path: items, count: 2}
+            - {path: items, contains: {evidence_role: resolution, position_valid: true}}
+      - name: episode counts
+        get: /v1/episode-counts?server_id={server_id}&from={case_start}&to={hour_ahead}
+        expect:
+          body:
+            - {path: "items[episode_type=invalid_coordinate].opened", equals: 1}
+            - {path: "items[episode_type=invalid_coordinate].closed.coordinates_valid_again", equals: 1}
+            - {path: "items[episode_type=stale_source_timestamp].opened", equals: 1}
+            - {path: "items[episode_type=stopped_out_of_bounds].opened", equals: 1}
+            - {path: "items[episode_type=stopped_out_of_bounds].open_at_to", equals: 0}

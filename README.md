@@ -211,7 +211,24 @@ Both v1 and v2 configurations accept one static feed and one realtime source per
     export DATABASE_URL="postgres://user:password@host:5432/watchdog?sslmode=require"
 ```
 
-When `DATABASE_URL` is set, Watchdog connects to PostgreSQL at startup and applies any pending schema migrations. This database will hold durable investigation history ([ADR 0001](docs/adr/0001-durable-historical-investigation-storage.md), [schema](docs/historical-investigation-schema.md)). It is optional: if `DATABASE_URL` is unset, or the database is unreachable at startup, Watchdog logs it and keeps collecting and exporting Prometheus metrics without it. Docker Compose starts a local PostgreSQL and sets `DATABASE_URL` for you.
+When `DATABASE_URL` is set, Watchdog connects to PostgreSQL at startup and applies any pending schema migrations. It holds durable investigation history ([ADR 0001](docs/adr/0001-durable-historical-investigation-storage.md), [schema](docs/historical-investigation-schema.md)). So far Watchdog records each static GTFS version, with its servers, agencies, sources and bounding boxes; episode recording is still in progress. It is optional: if `DATABASE_URL` is unset, or the database is unreachable at startup, Watchdog logs it and keeps collecting and exporting Prometheus metrics without it. Docker Compose starts a local PostgreSQL and sets `DATABASE_URL` for you.
+
+See the [Investigation Database Operations Guide](docs/investigation-operations.md) for production setup, token rotation, backup, and recovery on Render.
+
+- **Investigation API token (optional)**
+
+```bash
+    export INVESTIGATION_API_TOKEN="$(openssl rand -hex 32)"
+    export INVESTIGATION_API_TOKEN_NEXT=""   # set only while rotating
+```
+
+The [Investigation API](docs/investigation-api.md) shows which stops, trips and vehicles had problems and when, so every request must send `Authorization: Bearer <token>`. A missing or wrong token gets `401`. Watchdog accepts `INVESTIGATION_API_TOKEN` and, when set, `INVESTIGATION_API_TOKEN_NEXT`. When `INVESTIGATION_API_TOKEN` is unset, the API is disabled: its routes return `404` and Watchdog logs that at startup. Setting only `INVESTIGATION_API_TOKEN_NEXT` also leaves the API disabled and logs an error. Watchdog never logs the tokens.
+
+To rotate the token without downtime:
+
+1. Set `INVESTIGATION_API_TOKEN_NEXT` to the new token and restart Watchdog. Both tokens now work.
+2. Update the client to send the new token.
+3. Move the new token to `INVESTIGATION_API_TOKEN`, clear `INVESTIGATION_API_TOKEN_NEXT`, and restart Watchdog. The old token stops working.
 
 ## Running
 
@@ -330,7 +347,15 @@ go test ./...
 
 ### Database Tests
 
-The tests in `internal/db` apply the migrations and check the schema's constraints against a real PostgreSQL. They skip unless `WATCHDOG_TEST_DATABASE_URL` is set; each test creates and drops its own schema in that database.
+The tests in `internal/db`, `internal/history`, and `internal/investigation` run against a real PostgreSQL. They skip unless `WATCHDOG_TEST_DATABASE_URL` is set, so `go test ./...` can pass without running them. Each test creates and drops its own schema in that database.
+
+If you don't have a PostgreSQL to use, start one with Docker:
+
+```bash
+docker run -d --rm --name watchdog-test-db -e POSTGRES_USER=watchdog -e POSTGRES_PASSWORD=watchdog -e POSTGRES_DB=watchdog -p 127.0.0.1:5432:5432 postgres:17
+```
+
+Then run the database tests:
 
 ```bash
 WATCHDOG_TEST_DATABASE_URL="postgres://watchdog:watchdog@localhost:5432/watchdog?sslmode=disable" make test-db

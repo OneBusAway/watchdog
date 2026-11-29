@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"watchdog.onebusaway.org/internal/models"
+	"watchdog.onebusaway.org/internal/report"
 )
 
 func TestLoadConfigFromFile(t *testing.T) {
@@ -165,6 +166,39 @@ func TestLoadConfigFromURL(t *testing.T) {
 	})
 }
 
+func TestLoadConfigFromURLResponseSizeLimit(t *testing.T) {
+	tests := []struct {
+		name      string
+		bodySize  int
+		wantError bool
+	}{
+		{name: "at limit is accepted", bodySize: maxRemoteConfigSize},
+		{name: "over limit is rejected", bodySize: maxRemoteConfigSize + 1, wantError: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := append([]byte("[]"), bytes.Repeat([]byte(" "), tt.bodySize-2)...)
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(body)
+			}))
+			defer ts.Close()
+
+			servers, err := loadConfigFromURL(context.Background(), ts.Client(), ts.URL, "", "", 1, testLogger(), NewDroppedServersStore())
+			if (err != nil) != tt.wantError {
+				t.Fatalf("loadConfigFromURL error = %v, wantError %v", err, tt.wantError)
+			}
+			if !tt.wantError && len(servers) != 0 {
+				t.Fatalf("expected empty config array, got %d servers", len(servers))
+			}
+			if tt.wantError && !strings.Contains(err.Error(), "exceeds maximum size") {
+				t.Fatalf("expected size-limit error, got: %v", err)
+			}
+		})
+	}
+}
+
 func TestValidateConfig(t *testing.T) {
 	tests := []struct {
 		name        string
@@ -265,6 +299,34 @@ func TestValidateConfigFlags(t *testing.T) {
 
 				if !strings.Contains(err.Error(), expected) {
 					t.Errorf("Unexpected error message: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestValidateFetchInterval(t *testing.T) {
+	tests := []struct {
+		name          string
+		fetchInterval int
+		expectError   bool
+	}{
+		{"positive interval", 30, false},
+		{"minimum positive interval", 1, false},
+		{"zero interval", 0, true},
+		{"negative interval", -5, true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := ValidateFetchInterval(tt.fetchInterval)
+			if (err != nil) != tt.expectError {
+				t.Errorf("ValidateFetchInterval(%d) error = %v, expectError = %v", tt.fetchInterval, err, tt.expectError)
+			}
+			if tt.expectError && err != nil {
+				expected := "--fetch-interval must be greater than zero"
+				if !strings.Contains(err.Error(), expected) {
+					t.Errorf("ValidateFetchInterval(%d) error = %q, expected substring %q", tt.fetchInterval, err.Error(), expected)
 				}
 			}
 		})
@@ -441,5 +503,41 @@ func TestRefreshConfigKeepsPreviousConfigWhenResponseIsEmpty(t *testing.T) {
 	case <-callbackFired:
 		t.Fatal("the refresh callback must not fire for an empty configuration; it prunes every store")
 	default:
+	}
+}
+
+func TestLoadConfigFromURLDoesNotExposeURLCredentials(t *testing.T) {
+	rec := report.CaptureSentry(t)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	credentialURL := strings.Replace(ts.URL, "http://", "http://url-user:url-password@", 1) + "/config.json?api_key=query-secret"
+	ts.Close() // Force a url.Error, which includes the requested URL in its message.
+	_, err := loadConfigFromURL(context.Background(), ts.Client(), credentialURL, "", "", 1, testLogger(), NewDroppedServersStore())
+	if err == nil {
+		t.Fatal("expected request to fail")
+	}
+
+	for _, secret := range []string{"url-user", "url-password", "query-secret"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("returned error leaked %q: %v", secret, err)
+		}
+	}
+
+	for _, event := range rec.Events() {
+		if len(event.Exception) > 0 {
+			for _, secret := range []string{"url-user", "url-password", "query-secret"} {
+				if strings.Contains(event.Exception[0].Value, secret) {
+					t.Errorf("Sentry exception leaked %q: %s", secret, event.Exception[0].Value)
+				}
+			}
+		}
+		for _, value := range event.Tags {
+			for _, secret := range []string{"url-user", "url-password", "query-secret"} {
+				if strings.Contains(value, secret) {
+					t.Errorf("Sentry tag leaked %q: %s", secret, value)
+				}
+			}
+		}
 	}
 }

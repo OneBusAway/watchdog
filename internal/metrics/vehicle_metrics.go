@@ -65,6 +65,39 @@ type vehicleAttribution struct {
 
 func (a vehicleAttribution) resolved() bool { return a.reason == "" }
 
+// VehicleAttributor attributes vehicles to agencies exactly as the vehicle
+// passes do, so investigation history files a vehicle under the same agency
+// as its metrics.
+type VehicleAttributor struct {
+	server     models.ObaServer
+	agencyByID map[string]models.ObaServer
+	resolver   gtfs.VehicleAttributionResolver
+}
+
+// LastSeenKey returns the VehicleLastSeen server key the telemetry pass files
+// a vehicle under, given the agency Attribute returned for it: the agency's
+// own key, or the configured entry's key for the entry's agency and for
+// unattributed vehicles.
+func (a VehicleAttributor) LastSeenKey(agency models.ObaServer) string {
+	if agency.AgencyID == a.server.AgencyID {
+		return a.server.ServerKey()
+	}
+	return models.ServerKey(a.server.ObaBaseURL, agency.AgencyID)
+}
+
+// NewVehicleAttributor takes the same server, agencies and resolver as the
+// vehicle passes: agencies is nil in agency-mode.
+func NewVehicleAttributor(server models.ObaServer, agencies []models.ObaServer, resolver gtfs.VehicleAttributionResolver) VehicleAttributor {
+	return VehicleAttributor{server: server, agencyByID: agencyIndex(agencies), resolver: resolver}
+}
+
+// Attribute returns the agency entry a vehicle belongs to, or the reason it
+// could not be attributed. The reason is empty exactly when it was.
+func (a VehicleAttributor) Attribute(vehicle remoteGtfs.Vehicle) (models.ObaServer, gtfs.AttributionFailureReason) {
+	attribution := attributeVehicle(a.server, a.agencyByID, a.resolver, vehicle)
+	return attribution.agency, attribution.reason
+}
+
 func attributeVehicle(server models.ObaServer, agencyByID map[string]models.ObaServer, routeAgencyIndex gtfs.VehicleAttributionResolver, vehicle remoteGtfs.Vehicle) vehicleAttribution {
 	if agencyByID == nil {
 		return vehicleAttribution{agency: server}
@@ -105,7 +138,7 @@ func countVehiclePositions(server models.ObaServer, agencies []models.ObaServer,
 	if realtimeStore == nil {
 		err := fmt.Errorf("realtimeStore is nil for agency %s", server.AgencyID)
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
-			Tags: map[string]string{"agency_id": server.AgencyID, "server_name": server.ServerName},
+			Tags: map[string]string{"agency_id": server.AgencyID, "agency_name": server.AgencyName, "server_name": server.ServerName},
 		})
 		return 0, err
 	}
@@ -116,7 +149,7 @@ func countVehiclePositions(server models.ObaServer, agencies []models.ObaServer,
 		emitAgencyPositions(server, agencies, nil, utils.SanitizeServerURL(server.ObaBaseURL))
 		err := fmt.Errorf("no GTFS-RT data available for agency %s", server.AgencyID)
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
-			Tags: map[string]string{"agency_id": server.AgencyID, "server_name": server.ServerName},
+			Tags: map[string]string{"agency_id": server.AgencyID, "agency_name": server.AgencyName, "server_name": server.ServerName},
 		})
 		return 0, err
 	}
@@ -164,9 +197,11 @@ func countActiveVehiclesForAgency(ctx context.Context, client *onebusaway.Client
 	response, err := client.VehiclesForAgency.List(ctx, server.AgencyID, onebusaway.VehiclesForAgencyListParams{})
 
 	if err != nil {
+		err = utils.SanitizeErrorURL(err, server.ObaBaseURL, server.ObaApiKey)
 		reportUnlessCanceled(ctx, err, report.SentryReportOptions{
 			Tags: map[string]string{
 				"agency_id":   server.AgencyID,
+				"agency_name": server.AgencyName,
 				"server_name": server.ServerName,
 			},
 		})
@@ -183,6 +218,13 @@ func countActiveVehiclesForAgency(ctx context.Context, client *onebusaway.Client
 	// Handle a successful API response containing JSON null.
 	if response == nil {
 		err := fmt.Errorf("OBA API returned a null response for agency %s", server.AgencyID)
+		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
+			Tags: map[string]string{
+				"agency_id":   server.AgencyID,
+				"agency_name": server.AgencyName,
+				"server_name": server.ServerName,
+			},
+		})
 
 		AgencyActiveVehiclesGauge.DeleteLabelValues(
 			server.AgencyID,
@@ -242,7 +284,7 @@ func trackVehicleTelemetry(server models.ObaServer, agencies []models.ObaServer,
 		emitTickSummary(server, agencies, vehicleLastSeen, routeAgencyIndex, tickSummary{feedEmpty: true}, serverURL)
 		err := fmt.Errorf("no GTFS-RT data available for agency %s", server.AgencyID)
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
-			Tags: map[string]string{"agency_id": server.AgencyID, "server_name": serverName},
+			Tags: map[string]string{"agency_id": server.AgencyID, "agency_name": server.AgencyName, "server_name": serverName},
 		})
 		return err
 	}
@@ -317,7 +359,9 @@ func trackVehicleTelemetry(server models.ObaServer, agencies []models.ObaServer,
 		}
 		GtfsRtVehicleStateLastChangedTimestamp.WithLabelValues(labels...).Set(float64(stateLastChanged.Unix()))
 
-		if vehicle.Timestamp != nil {
+		tsValid := validateVehicleTimestamp(vehicle.Timestamp, observedAt)
+
+		if vehicle.Timestamp != nil && tsValid {
 			GtfsRtVehicleSourceTimestamp.WithLabelValues(labels...).Set(float64(vehicle.Timestamp.Unix()))
 			if ok && !prev.SourceTimestamp.IsZero() && vehicle.Timestamp.After(prev.SourceTimestamp) {
 				GtfsRtVehicleSourceTimestampAdvances.WithLabelValues(agency.AgencyID, agency.AgencyName, serverName, serverURL, feedID).Inc()
@@ -347,13 +391,13 @@ func trackVehicleTelemetry(server models.ObaServer, agencies []models.ObaServer,
 
 		// Retain a computed speed only while the source repeats the exact same
 		// valid state and remains inside its cadence-derived grace window.
-		if !positionValid || vehicle.Timestamp == nil {
+		if !positionValid || vehicle.Timestamp == nil || !tsValid {
 			deleteVehicleSpeedSeries(labels)
 			next.Time = time.Time{}
 			next.SourceTimestamp = time.Time{}
 			next.HasPosition = false
 			next.SourceInterval = 0
-			next.SpeedLastComputed = time.Time{}
+			next.clearComputedSpeed()
 		} else {
 			timeDelta := time.Duration(0)
 			if ok && prev.HasPosition && !prev.Time.IsZero() {
@@ -365,9 +409,13 @@ func trackVehicleTelemetry(server models.ObaServer, agencies []models.ObaServer,
 				computedSpeed := distance / timeDelta.Seconds()
 				VehicleSpeedGauge.WithLabelValues(labels...).Set(computedSpeed)
 				VehicleSpeedDiscrepancyRatioGauge.DeleteLabelValues(labels...)
+				next.ComputedSpeedMps = &computedSpeed
+				next.SpeedDiscrepancyRatio = nil
 				if vehicle.Position.Speed != nil && *vehicle.Position.Speed > 0 {
 					reportedSpeed := float64(*vehicle.Position.Speed)
-					VehicleSpeedDiscrepancyRatioGauge.WithLabelValues(labels...).Set(math.Abs(computedSpeed-reportedSpeed) / reportedSpeed)
+					ratio := math.Abs(computedSpeed-reportedSpeed) / reportedSpeed
+					VehicleSpeedDiscrepancyRatioGauge.WithLabelValues(labels...).Set(ratio)
+					next.SpeedDiscrepancyRatio = &ratio
 				}
 				next.SourceInterval = timeDelta
 				next.SpeedLastComputed = observedAt
@@ -375,12 +423,12 @@ func trackVehicleTelemetry(server models.ObaServer, agencies []models.ObaServer,
 			case timeDelta == 0 && ok && prev.HasPosition && prev.StateHash == stateHash && !prev.SpeedLastComputed.IsZero():
 				if observedAt.Sub(prev.SpeedLastComputed) > vehicleSpeedGrace(vehicleLastSeen.CollectionInterval(), prev.SourceInterval) {
 					deleteVehicleSpeedSeries(labels)
-					next.SpeedLastComputed = time.Time{}
+					next.clearComputedSpeed()
 				}
 			default:
 				deleteVehicleSpeedSeries(labels)
 				next.SourceInterval = 0
-				next.SpeedLastComputed = time.Time{}
+				next.clearComputedSpeed()
 			}
 			next.Time = *vehicle.Timestamp
 			next.Lat = lat
@@ -509,16 +557,18 @@ func emitTickSummary(server models.ObaServer, agencies []models.ObaServer, vehic
 const VehicleStatusStoppedAtStop = 1
 
 // trackInvalidVehiclesAndStoppedOutOfBounds collects and reports metrics related
-// to vehicle position validity:
+// to vehicle position and timestamp validity:
 //  1. Invalid coordinate check: vehicles with missing or out-of-range lat/lon.
 //  2. Bounding box check: vehicles that are *stopped at a stop* but located
 //     outside the bounding box derived from the static GTFS stops.
+//  3. Invalid timestamp check: vehicles with malformed timestamps (milliseconds,
+//     future clock skew, or non-positive).
 //
-// Both counts are attributed per agency (see the scope-dispatch comment at the
+// All counts are attributed per agency (see the scope-dispatch comment at the
 // top of this file), and agencies with nothing to report are set to 0.
 //
-// Coordinate validity is judged BEFORE attribution, and vehicles that cannot
-// be attributed are counted under the server-scoped entry (empty agency_id /
+// Coordinate and timestamp validity are judged BEFORE attribution, and vehicles
+// that cannot be attributed are counted under the server-scoped entry (empty agency_id /
 // agency_name in server-mode) rather than dropped. Attributing first would
 // hide the malformed entities these gauges exist to surface — an entity with
 // no TripDescriptor and no position has no route_id to attribute with — and
@@ -530,14 +580,18 @@ func trackInvalidVehiclesAndStoppedOutOfBounds(server models.ObaServer, agencies
 	if realtimeData == nil {
 		err := fmt.Errorf("no GTFS-RT data available for agency %s", server.AgencyID)
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
-			Tags: map[string]string{"agency_id": server.AgencyID, "server_name": server.ServerName},
+			Tags: map[string]string{"agency_id": server.AgencyID, "agency_name": server.AgencyName, "server_name": server.ServerName},
 		})
 		return err
 	}
 
 	serverBox, ok := boundingBoxStore.Get(server.ServerKey())
 	if !ok {
-		return fmt.Errorf("no bounding box found for server key %s", server.ServerKey())
+		err := fmt.Errorf("no bounding box found for server key %s", server.ServerKey())
+		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
+			Tags: map[string]string{"agency_id": server.AgencyID, "agency_name": server.AgencyName, "server_name": server.ServerName},
+		})
+		return err
 	}
 
 	serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
@@ -551,16 +605,24 @@ func trackInvalidVehiclesAndStoppedOutOfBounds(server models.ObaServer, agencies
 
 	invalid := make(map[string]int, len(agencies)+1)
 	outOfBounds := make(map[string]int, len(agencies)+1)
+	invalidTimestamps := make(map[string]int, len(agencies)+1)
+
+	observationAt := realtimeData.ObservationAt
+	if observationAt.IsZero() {
+		observationAt = time.Now().UTC()
+	}
 
 	for _, realtimeVehicle := range realtimeData.Vehicles {
 		v := realtimeVehicle.Vehicle
 
-		// Judge the coordinates BEFORE attribution. The most malformed
+		// Judge the coordinates and timestamp BEFORE attribution. Malformed
 		// entities — no TripDescriptor, so no route_id to resolve, and no
-		// position — are exactly the ones attribution cannot place, and
-		// exactly the ones this gauge exists to catch. Attributing first and
-		// skipping the failures would make the worst feed data invisible.
+		// valid position — are exactly the ones attribution cannot place, and
+		// coordinate gauges exist to catch them; timestamps are evaluated in
+		// the same pass. Attributing first and skipping the failures would make
+		// the worst feed data invisible.
 		lat, lon, coordsValid := vehicleLatLon(v)
+		tsValid := validateVehicleTimestamp(v.Timestamp, observationAt)
 
 		// Vehicles that cannot be placed with an agency fall to the
 		// server-scoped entry, whose agency labels are empty in server-mode.
@@ -573,6 +635,10 @@ func trackInvalidVehiclesAndStoppedOutOfBounds(server models.ObaServer, agencies
 			if agencyBox, ok := agencyBoxes[attribution.agency.AgencyID]; ok {
 				boundingBox = agencyBox
 			}
+		}
+
+		if v.Timestamp != nil && !tsValid {
+			invalidTimestamps[bucket]++
 		}
 
 		if !coordsValid {
@@ -591,6 +657,7 @@ func trackInvalidVehiclesAndStoppedOutOfBounds(server models.ObaServer, agencies
 	emit := func(entry models.ObaServer) {
 		InvalidVehicleCoordinatesGauge.WithLabelValues(entry.AgencyID, entry.AgencyName, entry.ServerName, serverURL).Set(float64(invalid[entry.AgencyID]))
 		StoppedOutOfBoundsVehiclesGauge.WithLabelValues(entry.AgencyID, entry.AgencyName, entry.ServerName, serverURL).Set(float64(outOfBounds[entry.AgencyID]))
+		InvalidVehicleTimestampsGauge.WithLabelValues(entry.AgencyID, entry.AgencyName, entry.ServerName, serverURL).Set(float64(invalidTimestamps[entry.AgencyID]))
 	}
 
 	if agencyByID == nil {
@@ -612,10 +679,40 @@ func trackInvalidVehiclesAndStoppedOutOfBounds(server models.ObaServer, agencies
 // vehicle with no position, a half-populated one, or coordinates outside the
 // WGS-84 range reports false.
 func vehicleLatLon(v remoteGtfs.Vehicle) (lat, lon float64, valid bool) {
-	if v.Position == nil || v.Position.Latitude == nil || v.Position.Longitude == nil {
-		return 0, 0, false
+	lat, lon, reason := geo.VehiclePosition(v)
+	return lat, lon, reason == ""
+}
+
+// MaxFutureVehicleTimestampSkew defines the maximum duration a vehicle's
+// source timestamp can be ahead of the observation time before it is flagged
+// as malformed future clock skew.
+const MaxFutureVehicleTimestampSkew = 10 * time.Minute
+
+// MillisecondTimestampThreshold is a Unix timestamp in seconds (approx. year 5138)
+// above which a timestamp is considered to be formatted in milliseconds instead of seconds.
+// For reference, modern Unix timestamps in milliseconds (e.g., year 2026) are ~1.79e12,
+// which is well above 1e11 (100 billion seconds).
+const MillisecondTimestampThreshold = 100_000_000_000
+
+// ValidateVehicleTimestamp checks whether a vehicle's timestamp is valid according
+// to the GTFS-RT specification (POSIX seconds) and reasonable observation bounds.
+// If ts is nil, it is considered missing rather than malformed, so it is valid.
+func ValidateVehicleTimestamp(ts *time.Time, now time.Time) bool {
+	if ts == nil {
+		return true
 	}
-	lat = float64(*v.Position.Latitude)
-	lon = float64(*v.Position.Longitude)
-	return lat, lon, geo.IsValidLatLon(lat, lon)
+	if ts.IsZero() || ts.Unix() <= 0 {
+		return false
+	}
+	if ts.Unix() >= MillisecondTimestampThreshold {
+		return false
+	}
+	if !now.IsZero() && ts.After(now.Add(MaxFutureVehicleTimestampSkew)) {
+		return false
+	}
+	return true
+}
+
+func validateVehicleTimestamp(ts *time.Time, now time.Time) bool {
+	return ValidateVehicleTimestamp(ts, now)
 }

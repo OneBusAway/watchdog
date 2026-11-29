@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
 	// Embedded zones back time.LoadLocation when the host's tz database lacks
 	// an agency_timezone name, as newer Debian releases do for links like
 	// US/Pacific unless tzdata-legacy is installed.
@@ -22,6 +23,7 @@ import (
 	"watchdog.onebusaway.org/internal/config"
 	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/gtfs"
+	"watchdog.onebusaway.org/internal/investigation"
 	"watchdog.onebusaway.org/internal/models"
 	"watchdog.onebusaway.org/internal/report"
 	"watchdog.onebusaway.org/internal/utils"
@@ -82,6 +84,11 @@ func main() {
 	err := config.ValidateConfigFlags(configFile, configURL)
 	if err != nil {
 		logger.Error("Error validating config flags", "err", err)
+		flag.Usage()
+		os.Exit(1)
+	}
+	if err := config.ValidateFetchInterval(cfg.FetchInterval); err != nil {
+		logger.Error("Error validating config flags", "err", err, "fetch_interval", cfg.FetchInterval)
 		flag.Usage()
 		os.Exit(1)
 	}
@@ -147,10 +154,7 @@ func main() {
 		servers = nil
 	} else if len(servers) == 0 {
 		logger.Error("Remote configuration contained no valid servers; starting with no servers until a refresh succeeds")
-		report.ReportErrorWithSentryOptions(fmt.Errorf("initial remote configuration from %s contained no valid servers", *configURL), report.SentryReportOptions{
-			Tags:  utils.MakeMap("config_url", *configURL),
-			Level: sentry.LevelError,
-		})
+		reportInitialRemoteConfigNoValidServers(*configURL, configAuthPass)
 	}
 
 	cfg.UpdateConfig(servers)
@@ -171,7 +175,24 @@ func main() {
 	// and the required dependencies.
 	// this New() function is critical in understanding how we structure the application take a look at it.
 	// and also take a look at service file in each package to see the dependencies and the exposed methods and function.
-	app := app.New(&cfg, logger, client, version, droppedStore, investigationDB)
+	// The Investigation API is enabled only when INVESTIGATION_API_TOKEN is
+	// set. INVESTIGATION_API_TOKEN_NEXT is accepted too, so the token can be
+	// rotated without downtime. The tokens are never logged.
+	investigationTokens := investigation.AcceptedTokens(
+		os.Getenv("INVESTIGATION_API_TOKEN"),
+		os.Getenv("INVESTIGATION_API_TOKEN_NEXT"),
+		logger,
+	)
+
+	app := app.New(&cfg, logger, client, version, droppedStore, investigationDB, investigationTokens)
+
+	// Insert the stop cluster scheme investigation history assigns stops
+	// under, if it is missing. A no-op without the investigation store.
+	app.HistoryService.EnsureClusterScheme(ctx)
+
+	// Close episodes for agencies and servers removed while Watchdog was down.
+	// If remote config is unavailable, defer to the first valid refresh.
+	app.ReconcileHistoryAtStartup(ctx, servers)
 
 	// Report the agencies Watchdog is tracking (those that passed config
 	// validation). This runs once at startup; it is re-triggered only when the
@@ -191,10 +212,10 @@ func main() {
 	// and collects metrics from all configured OBA servers.
 	app.StartMetricsCollection(ctx)
 
-	// Cron job to download GTFS bundles for all servers every 24 hours
-	// Read the server list on every tick rather than capturing it here: with
-	// --config-url the set of servers changes while we run.
-	go app.GtfsService.RefreshGTFSBundles(ctx, app.ConfigService.Config.GetServers, 24*time.Hour, 5)
+	// Static bundles are kept current inside the collection tick
+	// (app.StaticBundleWatch): it reads the backend metadata hash and downloads
+	// on a change, downloads every feed URL at least once a day whatever the
+	// hash says, and every 2 hours once a bundle has expired.
 
 	// Cron job to delete the data of vehicles that has not sent updates for 1 hour
 	go app.MetricsService.VehicleLastSeen.ClearRoutine(ctx, 15*time.Minute, time.Hour)
@@ -242,6 +263,9 @@ func main() {
 			report.ReportError(err, sentry.LevelError)
 			logger.Error("HTTP server shutdown failed", "error", err)
 		}
+		// Collection stops with ctx; save the last-reported times of open
+		// unmatched-stop episodes before the database pool closes.
+		app.FlushHistory()
 	case err := <-serverErr:
 		if err == nil || errors.Is(err, http.ErrServerClosed) {
 			return
@@ -251,6 +275,15 @@ func main() {
 		logger.Error(err.Error())
 		os.Exit(1)
 	}
+}
+
+func reportInitialRemoteConfigNoValidServers(configURL, configAuthPass string) {
+	err := fmt.Errorf("initial remote configuration from %s contained no valid servers", configURL)
+	err = utils.SanitizeErrorURL(err, configURL, configAuthPass)
+	report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
+		Tags:  utils.MakeMap("config_url", utils.SanitizeServerURL(configURL)),
+		Level: sentry.LevelError,
+	})
 }
 
 // investigationDBStartupTimeout bounds connecting and migrating at startup, so

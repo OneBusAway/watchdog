@@ -1,0 +1,160 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	remoteGtfs "github.com/OneBusAway/go-gtfs"
+)
+
+func newTestSim(t *testing.T) (*Simulator, *httptest.Server) {
+	t.Helper()
+	scenarios, err := LoadScenarios("scenarios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sim := NewSimulator(scenarios, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv := httptest.NewServer(sim)
+	t.Cleanup(srv.Close)
+	return sim, srv
+}
+
+func get(t *testing.T, url string) (int, []byte) {
+	t.Helper()
+	res, err := http.Get(url)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	return res.StatusCode, b
+}
+
+func setPhase(t *testing.T, srv *httptest.Server, scenario, phase string) {
+	t.Helper()
+	res, err := http.Post(srv.URL+"/_sim/scenarios/"+scenario+"/phase", "application/json", strings.NewReader(`{"phase":"`+phase+`"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("set phase %s/%s: status %d", scenario, phase, res.StatusCode)
+	}
+}
+
+func TestStaticGTFSParses(t *testing.T) {
+	_, srv := newTestSim(t)
+	status, body := get(t, srv.URL+"/s/baseline/gtfs.zip")
+	if status != http.StatusOK {
+		t.Fatalf("status %d", status)
+	}
+	static, err := remoteGtfs.ParseStatic(body, remoteGtfs.ParseStaticOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(static.Stops) != 4 || len(static.Trips) != 3 || len(static.Agencies) != 1 {
+		t.Fatalf("got %d stops, %d trips, %d agencies", len(static.Stops), len(static.Trips), len(static.Agencies))
+	}
+	_, again := get(t, srv.URL+"/s/baseline/gtfs.zip")
+	if string(again) != string(body) {
+		t.Fatal("static zip is not stable between requests")
+	}
+}
+
+func TestVehiclePhases(t *testing.T) {
+	_, srv := newTestSim(t)
+	parse := func() map[string]remoteGtfs.Vehicle {
+		_, body := get(t, srv.URL+"/s/vehicle-anomalies/vehicle-positions.pb")
+		rt, err := remoteGtfs.ParseRealtime(body, &remoteGtfs.ParseRealtimeOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]remoteGtfs.Vehicle{}
+		for _, v := range rt.Vehicles {
+			out[v.ID.ID] = v
+		}
+		return out
+	}
+	healthy := parse()
+	if len(healthy) != 3 || *healthy["V1"].Position.Latitude == 0 {
+		t.Fatalf("healthy feed: %+v", healthy)
+	}
+	setPhase(t, srv, "vehicle-anomalies", "faulty")
+	faulty := parse()
+	if *faulty["V1"].Position.Latitude != 0 || *faulty["V1"].Position.Longitude != 0 {
+		t.Error("V1 should be at 0,0")
+	}
+	if age := time.Since(*faulty["V2"].Timestamp); age < 9*time.Minute {
+		t.Errorf("V2 should be ten minutes old, is %s", age)
+	}
+	if *faulty["V3"].Position.Latitude != 40 {
+		t.Error("V3 should be out of bounds")
+	}
+}
+
+func TestMetricsJSONReportsUnmatched(t *testing.T) {
+	_, srv := newTestSim(t)
+	setPhase(t, srv, "unmatched", "reporting")
+	_, body := get(t, srv.URL+"/s/unmatched/api/where/metrics.json?key=x")
+	var resp struct {
+		Data struct {
+			Entry struct {
+				StopIDsUnmatched         map[string][]string `json:"stopIDsUnmatched"`
+				RealtimeTripIDsUnmatched map[string][]string `json:"realtimeTripIDsUnmatched"`
+			} `json:"entry"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if got := resp.Data.Entry.StopIDsUnmatched["sim"]; len(got) != 2 {
+		t.Errorf("unmatched stops: %v", got)
+	}
+	if got := resp.Data.Entry.RealtimeTripIDsUnmatched["sim"]; len(got) != 1 || got[0] != "T2" {
+		t.Errorf("unmatched trips: %v", got)
+	}
+}
+
+func TestHostRoutingAndFaults(t *testing.T) {
+	_, srv := newTestSim(t)
+	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/where/current-time.json", nil)
+	req.Host = "feed-outage.sim:8080"
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("host-routed current-time: status %d", res.StatusCode)
+	}
+	setPhase(t, srv, "feed-outage", "oba-down")
+	if status, _ := get(t, srv.URL+"/s/feed-outage/api/where/current-time.json"); status != http.StatusServiceUnavailable {
+		t.Fatalf("oba-down: status %d", status)
+	}
+	setPhase(t, srv, "feed-outage", "vehicle-positions-500")
+	if status, _ := get(t, srv.URL+"/s/feed-outage/vehicle-positions.pb"); status != http.StatusInternalServerError {
+		t.Fatalf("vehicle-positions-500: status %d", status)
+	}
+}
+
+func TestHoldAdvancesPhase(t *testing.T) {
+	sim, _ := newTestSim(t)
+	s := sim.scenarios["baseline"]
+	s.Phases = []Phase{{Name: "a", Hold: Duration(time.Minute)}, {Name: "b"}}
+	clock := time.Now()
+	sim.now = func() time.Time { return clock }
+	sim.setPhase(s, 0, true)
+	if p := sim.current(s, ""); p.Name != "a" {
+		t.Fatalf("phase %s", p.Name)
+	}
+	clock = clock.Add(61 * time.Second)
+	if p := sim.current(s, ""); p.Name != "b" {
+		t.Fatalf("phase %s after hold", p.Name)
+	}
+}

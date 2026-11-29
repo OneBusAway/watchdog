@@ -23,7 +23,7 @@ func newEmptyApplication(t *testing.T) *Application {
 	cfg := config.NewConfig(4000, "testing", nil)
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	client := &http.Client{Timeout: 5 * time.Second}
-	return New(cfg, logger, client, "test", config.NewDroppedServersStore(), nil)
+	return New(cfg, logger, client, "test", config.NewDroppedServersStore(), nil, nil)
 }
 
 // TestEmptyStartPicksUpFirstServersOnRefresh pins the 0 -> N transition: a
@@ -41,6 +41,9 @@ func TestEmptyStartPicksUpFirstServersOnRefresh(t *testing.T) {
 	defer feed.Close()
 
 	app := newEmptyApplication(t)
+	if app.GtfsService.StaticStore.TripIndexEnabled() {
+		t.Fatal("expected trip index retention to be disabled when InvestigationDB is nil")
+	}
 	server := models.NewObaServer("Late", "Sound Transit", "40", "https://late.example.com", "key", []string{feed.URL}, nil)
 
 	app.ConfigService.Config.UpdateConfig([]models.ObaServer{*server})

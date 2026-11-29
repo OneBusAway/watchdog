@@ -86,7 +86,12 @@ type OBAMetrics struct {
 //     A nil client is treated as a programming error.
 //   - prefetchedMetrics: an already-decoded metrics response to use instead of fetching.
 //     Pass nil to have the function fetch the endpoint itself.
+//   - prefetchedAt: when Watchdog received prefetchedMetrics. Ignored when
+//     prefetchedMetrics is nil.
 // Returns:
+//   - the response used (fetched or prefetched) and the time Watchdog
+//     received it, so the caller can record it in history. Both are zero
+//     when error is non-nil.
 //   - error: any error encountered during request or decoding. Nil when
 //     prefetchedMetrics is supplied and the per-agency metrics are recorded.
 
@@ -100,12 +105,13 @@ func reportUnlessCanceled(ctx context.Context, err error, opts report.SentryRepo
 	report.ReportErrorWithSentryOptions(err, opts)
 }
 
-func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, serverBaseUrl, apiKey string, client *http.Client, staticStore *gtfs.StaticStore, logger *slog.Logger, unmatchedStopTracker *UnmatchedStopTracker, prefetchedMetrics *OBAMetrics) error {
+func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, serverBaseUrl, apiKey string, client *http.Client, staticStore *gtfs.StaticStore, logger *slog.Logger, unmatchedStopTracker *UnmatchedStopTracker, prefetchedMetrics *OBAMetrics, prefetchedAt time.Time, staticWithheld bool) (*OBAMetrics, time.Time, error) {
 	serverKey := models.ServerKey(serverBaseUrl, agencyID)
 	serverURL := utils.SanitizeServerURL(serverBaseUrl)
 
 	url := fmt.Sprintf("%s/api/where/metrics.json?key=%s", serverBaseUrl, apiKey)
 	sanitizedURL := utils.SanitizeServerURL(url)
+	receivedAt := prefetchedAt
 	// If prefetchedMetrics is nil, fetch the metrics from the OBA server. Otherwise, use the provided prefetchedMetrics data.
 	if prefetchedMetrics == nil {
 		if client == nil {
@@ -113,61 +119,73 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 			report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
 				Tags: map[string]string{
 					"agency_id":   agencyID,
+					"agency_name": agencyName,
 					"server_name": serverName,
 				},
 			})
-			return err
+			return nil, time.Time{}, err
 		}
 
 		logger.Info("Fetching metrics from OBA server", "agency_id", agencyID, "server_name", serverName, "url", sanitizedURL)
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
-			return fmt.Errorf("failed to create metrics request: %w", err)
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			err = fmt.Errorf("failed to fetch metrics from %s: %v", sanitizedURL, err)
-			reportUnlessCanceled(ctx, err, report.SentryReportOptions{
-				Tags: map[string]string{"agency_id": agencyID, "server_name": serverName},
+			// The parse error can echo the request URL, which carries the API key.
+			err = utils.SanitizeErrorURL(fmt.Errorf("failed to create metrics request: %w", err), serverBaseUrl, apiKey)
+			report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
+				Tags: map[string]string{"agency_id": agencyID, "agency_name": agencyName, "server_name": serverName},
 				ExtraContext: map[string]interface{}{
 					"url": sanitizedURL,
 				},
 			})
-			return err
+			return nil, time.Time{}, err
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			// The *url.Error from client.Do repeats the raw request URL,
+			// including ?key=, so sanitize the whole message.
+			err = utils.SanitizeErrorURL(fmt.Errorf("failed to fetch metrics from %s: %v", sanitizedURL, err), serverBaseUrl, apiKey)
+			reportUnlessCanceled(ctx, err, report.SentryReportOptions{
+				Tags: map[string]string{"agency_id": agencyID, "agency_name": agencyName, "server_name": serverName},
+				ExtraContext: map[string]interface{}{
+					"url": sanitizedURL,
+				},
+			})
+			return nil, time.Time{}, err
 		}
 		defer resp.Body.Close()
 
 		if resp.StatusCode != http.StatusOK {
 			var wrappedErr error
 			if resp.StatusCode == http.StatusNotFound {
-				wrappedErr = fmt.Errorf("server %s does not support metrics API", serverBaseUrl)
+				wrappedErr = fmt.Errorf("server %s does not support metrics API", serverURL)
 			} else {
 				wrappedErr = fmt.Errorf("unexpected status code from %s: %d", sanitizedURL, resp.StatusCode)
 			}
 			report.ReportErrorWithSentryOptions(wrappedErr, report.SentryReportOptions{
-				Tags: map[string]string{"agency_id": agencyID, "server_name": serverName},
+				Tags: map[string]string{"agency_id": agencyID, "agency_name": agencyName, "server_name": serverName},
 				ExtraContext: map[string]interface{}{
 					"url":         sanitizedURL,
 					"status_code": resp.StatusCode,
 				},
 			})
-			return wrappedErr
+			return nil, time.Time{}, wrappedErr
 		}
 
 		var metrics OBAMetrics
 		if err := json.NewDecoder(resp.Body).Decode(&metrics); err != nil {
-			err = fmt.Errorf("failed to decode metrics from %s: %v", sanitizedURL, err)
+			err = utils.SanitizeErrorURL(fmt.Errorf("failed to decode metrics from %s: %v", sanitizedURL, err), serverBaseUrl, apiKey)
 			reportUnlessCanceled(ctx, err, report.SentryReportOptions{
-				Tags: map[string]string{"agency_id": agencyID, "server_name": serverName},
+				Tags: map[string]string{"agency_id": agencyID, "agency_name": agencyName, "server_name": serverName},
 				ExtraContext: map[string]interface{}{
 					"url": sanitizedURL,
 				},
 			})
-			return err
+			return nil, time.Time{}, err
 		}
 
 		prefetchedMetrics = &metrics
+		receivedAt = time.Now().UTC()
 	}
 
 	if fetchTime, ok := staticStore.GetFetchTime(serverKey); ok {
@@ -192,13 +210,13 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 		logger.Error("Configured agency not found in OBA metrics response",
 			"agency_id", agencyID, "server_name", serverName, "url", sanitizedURL, "reported_agency_ids", entry.AgencyIDs)
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
-			Tags: map[string]string{"agency_id": agencyID, "server_name": serverName},
+			Tags: map[string]string{"agency_id": agencyID, "agency_name": agencyName, "server_name": serverName},
 			ExtraContext: map[string]interface{}{
 				"url":                 sanitizedURL,
 				"reported_agency_ids": entry.AgencyIDs,
 			},
 		})
-		return nil
+		return prefetchedMetrics, receivedAt, nil
 	}
 
 	ObaMetricsLastSuccessfulFetch.WithLabelValues(agencyID, agencyName, serverName, serverURL).
@@ -272,10 +290,18 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 		}
 	}
 
+	// The stop lookup below reads the static bundle. While that bundle is
+	// withheld, resolve nothing against it and report the unresolved count as
+	// unknown. Info and cluster series already recorded age out on their 24h TTL.
+	if staticWithheld {
+		ObaUnmatchedStopUnresolved.DeleteLabelValues(agencyID, agencyName, serverName, serverURL)
+		return prefetchedMetrics, receivedAt, nil
+	}
+
 	unmatchedStopIDs := entry.StopIDsUnmatched[agencyID]
 	if len(unmatchedStopIDs) == 0 {
 		ObaUnmatchedStopUnresolved.WithLabelValues(agencyID, agencyName, serverName, serverURL).Set(0)
-		return nil
+		return prefetchedMetrics, receivedAt, nil
 	}
 
 	uniqueUnmatchedStopIDs := make([]string, 0, len(unmatchedStopIDs))
@@ -294,7 +320,7 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 			Tags:         map[string]string{"agency_id": agencyID, "server_name": serverName},
 			ExtraContext: map[string]interface{}{"reason": "failed to match stop IDs to GTFS"},
 		})
-		return nil
+		return prefetchedMetrics, receivedAt, nil
 	}
 
 	resolved := 0
@@ -327,7 +353,7 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 			"agency_id", agencyID, "server_name", serverName, "requested", len(uniqueUnmatchedStopIDs), "resolved", resolved)
 	}
 	reportUnmatchedStopClusters(serverKey, agencyID, agencyName, serverName, serverURL, stopInfoMap, unmatchedStopTracker)
-	return nil
+	return prefetchedMetrics, receivedAt, nil
 }
 
 func validRealtimeAge(seconds int) bool {

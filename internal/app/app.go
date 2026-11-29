@@ -11,6 +11,7 @@ import (
 	"watchdog.onebusaway.org/internal/config"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/gtfs"
+	"watchdog.onebusaway.org/internal/history"
 	"watchdog.onebusaway.org/internal/investigation"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
@@ -30,20 +31,42 @@ type Application struct {
 	// seen configuration, so a --config-url refresh can tell newcomers (which
 	// need an immediate bundle download) from servers it has already seen.
 	KnownServers *KnownServerSet
+	// StaticBundleWatch decides each tick whether a deployment's static
+	// bundle is kept current by the backend metadata hash or needs a
+	// fallback download.
+	StaticBundleWatch *StaticBundleWatch
+	// BundleExpiry reports each entry's static bundle expiring and recovering once.
+	BundleExpiry *BundleExpiryReporter
 	// InvestigationDB is the PostgreSQL pool for durable investigation
 	// history, already migrated. It is nil when DATABASE_URL is unset or the
 	// database was unreachable at startup: PostgreSQL is optional, and every
 	// user must treat nil as "investigation storage disabled".
 	InvestigationDB *pgxpool.Pool
 	// InvestigationService serves the read-only Investigation API over
-	// InvestigationDB. Its routes are not registered in Routes yet.
+	// InvestigationDB. Routes registers its routes only when it is enabled,
+	// which is when INVESTIGATION_API_TOKEN is set.
 	InvestigationService *investigation.InvestigationService
-	Logger               *slog.Logger
-	Version              string
+	// HistoryService records observations in InvestigationDB. It is always
+	// set, and does nothing when InvestigationDB is nil.
+	HistoryService *history.HistoryService
+	// obaMetricsHistory records each successful OBA metrics response. It is
+	// HistoryService when InvestigationDB is set, and nil otherwise.
+	obaMetricsHistory obaMetricsRecorder
+	// vehicleHistory records the vehicle anomalies of each realtime
+	// snapshot. It is HistoryService when InvestigationDB is set, and nil
+	// otherwise.
+	vehicleHistory vehiclePositionRecorder
+	Logger         *slog.Logger
+	Version        string
 	// collectMu serializes collection cycles so a new tick never overlaps
 	// unfinished work from the previous tick. collectOnce takes it with
-	// TryLock and skips the tick when it is already held.
+	// TryLock and skips the tick when it is already held. refreshHistory
+	// and FlushHistory take it too, so a config refresh still writing
+	// history can make a tick skip with "previous cycle still running".
 	collectMu sync.Mutex
+	// historyStartupPending is set before collection starts if remote config
+	// is unavailable. The first valid refresh handles it under collectMu.
+	historyStartupPending bool
 	// collectStart is the round-robin start offset into the collection
 	// targets. Each cycle admits targets starting from this offset and then
 	// advances it, so a shared cycle deadline cannot persistently starve
@@ -69,10 +92,14 @@ type Application struct {
 // resolve scopes for both agency-mode and server-mode entries. The
 // gtfs-service constructor receives the route index too so it can populate it
 // during static-bundle parse.
-func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version string, droppedStore *config.DroppedServersStore, investigationDB *pgxpool.Pool) *Application {
+//
+// investigationTokens are the bearer tokens the Investigation API accepts,
+// from investigation.AcceptedTokens. When empty, the API is disabled.
+func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version string, droppedStore *config.DroppedServersStore, investigationDB *pgxpool.Pool, investigationTokens []string) *Application {
 
 	staticStore := gtfs.NewStaticStore()
 	staticStore.SetConfiguredServers(cfg.GetServers())
+	staticStore.SetTripIndexEnabled(investigationDB != nil)
 	realtimeStore := gtfs.NewRealtimeStore()
 	boundingBoxStore := geo.NewBoundingBoxStore()
 	routeAgencyIndex := gtfs.NewRouteAgencyIndex()
@@ -85,6 +112,7 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 	gtfsService := gtfs.NewGtfsService(staticStore, realtimeStore, boundingBoxStore, routeAgencyIndex, logger, client)
 	metricsService := metrics.NewMetricsService(staticStore, realtimeStore, boundingBoxStore, routeAgencyIndex, vehicleLastSeen, unmatchedStopTracker, logger, client, obaSDKClientCache.For)
 	metricsService.ReportCollectionInterval(time.Duration(cfg.FetchInterval) * time.Second)
+	gtfsService.SetBackendCheckInterval(time.Duration(cfg.FetchInterval) * time.Second)
 	metricsService.ReportServerInfo(cfg.GetServers())
 
 	// Wire static bundle and backend hash metrics through callbacks so
@@ -102,9 +130,22 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 	gtfsService.SetStaticRefreshObserver(metricsService.StaticRefreshObserver())
 	gtfsService.SetStaticFeedRefreshObserver(metricsService.StaticFeedRefreshObserver())
 
-	// No tokens yet: until the API reads INVESTIGATION_API_TOKEN, every
-	// investigation request is rejected.
-	investigationService := investigation.NewInvestigationService(investigationDB, cfg.GetServers, nil, logger)
+	investigationService := investigation.NewInvestigationService(investigationDB, cfg.GetServers, investigationTokens, logger)
+	investigationService.SetFetchInterval(time.Duration(cfg.FetchInterval) * time.Second)
+
+	// History records each static publication with the bounding boxes the
+	// collector computed for it. The observer returns at once when
+	// investigation storage is disabled.
+	historyService := history.NewHistoryService(investigationDB, logger, version, cfg.GetServers())
+	historyService.SetStaticStore(staticStore)
+	historyService.SetFetchInterval(time.Duration(cfg.FetchInterval) * time.Second)
+	gtfsService.SetStaticVersionObserver(historyService.StaticVersionObserver())
+	var obaMetricsHistory obaMetricsRecorder
+	var vehicleHistory vehiclePositionRecorder
+	if investigationDB != nil {
+		obaMetricsHistory = historyService
+		vehicleHistory = historyService
+	}
 
 	return &Application{
 		ConfigService:  configService,
@@ -115,8 +156,13 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 		// constructor makes it impossible to forget and keeps the first
 		// refresh after start-up from re-downloading every bundle.
 		KnownServers:         NewKnownServerSet(cfg.GetServers()),
+		StaticBundleWatch:    NewStaticBundleWatch(time.Duration(cfg.FetchInterval) * time.Second),
+		BundleExpiry:         NewBundleExpiryReporter(),
 		InvestigationDB:      investigationDB,
 		InvestigationService: investigationService,
+		HistoryService:       historyService,
+		obaMetricsHistory:    obaMetricsHistory,
+		vehicleHistory:       vehicleHistory,
 		Logger:               logger,
 		Version:              version,
 	}

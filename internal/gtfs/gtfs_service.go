@@ -24,6 +24,7 @@ type GtfsService struct {
 	RefreshObserver     StaticRefreshObserver
 	BackendHashObserver func(models.ObaServer, *bool)
 	FeedObserver        StaticFeedRefreshObserver
+	VersionObserver     StaticVersionObserver
 	refreshCoordinator  *staticRefreshCoordinator
 	// staticParseSlot admits one static feed parse or publish at a time. A
 	// production merged feed costs hundreds of MB of heap to parse, so
@@ -68,6 +69,17 @@ func NewGtfsService(staticStore *StaticStore, realtimeStore *RealtimeStore, boun
 		staticParseSlot:    make(chan struct{}, 1),
 		parseStatic:        parseStaticBundleData,
 	}
+}
+
+// SetBackendCheckInterval tells the backend hash check how often collection
+// ticks run, so a missed observation can be told apart from the normal spacing.
+func (gs *GtfsService) SetBackendCheckInterval(interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	gs.refreshCoordinator.mu.Lock()
+	defer gs.refreshCoordinator.mu.Unlock()
+	gs.refreshCoordinator.checkInterval = interval
 }
 
 // SetBackendHashObserver registers deployment-level hash comparison metrics.
@@ -119,6 +131,7 @@ func (gs *GtfsService) DownloadGTFSBundles(ctx context.Context, servers []models
 	for _, result := range downloadGTFSBundles(ctx, gs.Client, servers, gs.Logger, gs.BoundingBoxStore, gs.StaticStore, gs.RouteAgencyIndex, gs.Observer, gs.MappingObserver, maxRetries) {
 		var failure *StaticFeedError
 		if result.Err == nil {
+			gs.reportStaticVersion(result.Publication)
 			gs.reportStaticFeedRefresh(result.Server, result.Server.GtfsStaticFeeds[0], StaticFeedRefreshObservation{
 				AttemptedAt: result.AttemptedAt, Success: true,
 			})
@@ -185,13 +198,6 @@ func (gs *GtfsService) ReconcileRealtimeConfiguration(server models.ObaServer) {
 
 func (gs *GtfsService) DownloadGTFSBundle(ctx context.Context, url, agencyID string, maxRetires int) (*remoteGtfs.Static, error) {
 	return downloadGTFSBundle(ctx, gs.Client, url, agencyID, maxRetires)
-}
-
-// RefreshGTFSBundles re-downloads every configured server's static bundles on
-// a fixed interval. servers is consulted on each tick so the routine follows
-// configuration changes instead of the boot-time server list.
-func (gs *GtfsService) RefreshGTFSBundles(ctx context.Context, servers func() []models.ObaServer, interval time.Duration, maxRetries int) {
-	startDailyStaticRefreshes(ctx, gs, servers, gs.Logger, interval, maxRetries)
 }
 
 // FetchAndStoreGTFSRTFeed stores a consolidated feed in server mode. In

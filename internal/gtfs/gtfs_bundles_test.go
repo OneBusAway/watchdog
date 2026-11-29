@@ -3,10 +3,14 @@ package gtfs
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -16,6 +20,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/models"
+	"watchdog.onebusaway.org/internal/report"
 )
 
 func TestDownloadGTFSBundles(t *testing.T) {
@@ -68,79 +73,6 @@ func TestIncompleteStaticRefreshPreservesPriorCompleteSnapshot(t *testing.T) {
 	if !ok || !gotFetch.Equal(previousFetch) {
 		t.Fatalf("fetch time changed after incomplete refresh: %v", gotFetch)
 	}
-}
-
-func TestStaticRefreshCampaignGivesUpWithinBudget(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "unavailable", http.StatusServiceUnavailable)
-	}))
-	defer ts.Close()
-
-	server := models.ObaServer{ServerName: "OBA", AgencyID: "a", ObaBaseURL: ts.URL, GtfsStaticFeeds: []string{ts.URL + "/gtfs.zip"}}
-	var observations []StaticRefreshObservation
-	runStaticRefreshCampaign(context.Background(), ts.Client(), func() []models.ObaServer { return []models.ObaServer{server} },
-		slog.New(slog.NewTextHandler(io.Discard, nil)), geo.NewBoundingBoxStore(), NewStaticStore(),
-		NewRouteAgencyIndex(), nil, nil, func(_ models.ObaServer, observation StaticRefreshObservation) {
-			observations = append(observations, observation)
-		}, 1, staticRefreshRetryPolicy{initialDelay: 10 * time.Millisecond, maxDelay: 20 * time.Millisecond, budget: 250 * time.Millisecond})
-
-	if len(observations) < 2 {
-		t.Fatalf("expected retry and exhausted observations, got %+v", observations)
-	}
-	if !observations[len(observations)-1].GaveUp || observations[len(observations)-1].Retrying {
-		t.Fatalf("last observation did not exhaust the campaign: %+v", observations[len(observations)-1])
-	}
-}
-
-func TestStaticRefreshCampaignStopsRetryingRemovedServer(t *testing.T) {
-	requests := 0
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		requests++
-		http.Error(w, "unavailable", http.StatusServiceUnavailable)
-	}))
-	defer ts.Close()
-
-	server := models.ObaServer{ServerName: "OBA", AgencyID: "a", ObaBaseURL: ts.URL, GtfsStaticFeeds: []string{ts.URL + "/gtfs.zip"}}
-	supplierCalls := 0
-	servers := func() []models.ObaServer {
-		supplierCalls++
-		if supplierCalls <= 2 {
-			return []models.ObaServer{server}
-		}
-		return nil
-	}
-	runStaticRefreshCampaign(context.Background(), ts.Client(), servers,
-		slog.New(slog.NewTextHandler(io.Discard, nil)), geo.NewBoundingBoxStore(), NewStaticStore(),
-		NewRouteAgencyIndex(), nil, nil, nil, 1,
-		staticRefreshRetryPolicy{initialDelay: time.Millisecond, maxDelay: time.Millisecond, budget: time.Second})
-
-	if requests != 1 {
-		t.Fatalf("requests = %d, want one attempt before removal", requests)
-	}
-}
-
-func TestRefreshGTFSBundles(t *testing.T) {
-	var logBuffer bytes.Buffer
-	logger := slog.New(slog.NewTextHandler(&logBuffer, &slog.HandlerOptions{Level: slog.LevelDebug}))
-
-	servers := []models.ObaServer{{AgencyID: "agency-1", AgencyName: "Test Server", GtfsStaticFeeds: []string{"http://example.com/gtfs.zip"}}}
-	boundingBoxStore := geo.NewBoundingBoxStore()
-	staticStore := NewStaticStore()
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
-	defer func() {
-		cancel()
-		<-done
-	}()
-	client := &http.Client{Timeout: 10 * time.Second}
-	go func() {
-		defer close(done)
-		refreshGTFSBundles(ctx, client, func() []models.ObaServer { return servers }, logger, 10*time.Millisecond, boundingBoxStore, staticStore, NewRouteAgencyIndex(), nil, nil, nil, 1)
-	}()
-
-	time.Sleep(15 * time.Millisecond)
-
-	t.Log("refreshGTFSBundles executed without crashing")
 }
 
 func TestDownloadGTFSBundle(t *testing.T) {
@@ -328,7 +260,7 @@ func TestStoreGTFSBundleRecordsFetchTime(t *testing.T) {
 	boundingBoxStore := geo.NewBoundingBoxStore()
 	routeAgencyIndex := NewRouteAgencyIndex()
 
-	err = storeStaticForServer(server, []*remoteGtfs.Static{staticBundle}, staticStore, boundingBoxStore, routeAgencyIndex, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	err = storeStaticForServer(server, staticBundle, staticStore, boundingBoxStore, routeAgencyIndex, nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -363,7 +295,7 @@ func TestStoreStaticForServerExcludesForeignAgencyData(t *testing.T) {
 	bounds.Set(key, geo.BoundingBox{MinLat: 1, MaxLat: 2, MinLon: 3, MaxLon: 4})
 	index := NewRouteAgencyIndex()
 
-	if err := storeStaticForServer(server, []*remoteGtfs.Static{bundle}, staticStore, bounds, index, nil, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
+	if err := storeStaticForServer(server, bundle, staticStore, bounds, index, nil, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
 		t.Fatalf("store: %v", err)
 	}
 	stored, ok := staticStore.Get(key)
@@ -395,7 +327,7 @@ func TestStoreStaticForServerModeKeysByDeclaredAgency(t *testing.T) {
 	}
 	staticStore := NewStaticStore()
 
-	err = storeStaticForServer(server, []*remoteGtfs.Static{staticBundle}, staticStore, geo.NewBoundingBoxStore(), NewRouteAgencyIndex(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	err = storeStaticForServer(server, staticBundle, staticStore, geo.NewBoundingBoxStore(), NewRouteAgencyIndex(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -617,6 +549,163 @@ func TestFetchAndStoreGTFSRTFeed(t *testing.T) {
 		}
 		if realtimeStore.Get(server.ServerKey()) != nil {
 			t.Error("Canceled fetch published a snapshot; want nil")
+		}
+	})
+}
+
+// redirectRecorder records the value of one header from the requests it serves.
+type redirectRecorder struct {
+	mu    sync.Mutex
+	value string
+}
+
+func (r *redirectRecorder) record(req *http.Request, header string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.value = req.Header.Get(header)
+}
+
+func (r *redirectRecorder) get() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.value
+}
+
+// fetchFeedThroughRedirect runs one realtime fetch against feedURL with the
+// configured API key, following whatever redirects the feed serves.
+func fetchFeedThroughRedirect(t *testing.T, feedURL, key, value string, client *http.Client) (*models.RealtimeData, error) {
+	t.Helper()
+	server := models.ObaServer{
+		AgencyID:    "redirect",
+		GtfsRTFeeds: []models.GtfsRTFeed{{VehiclePositionURL: feedURL, GtfsRTAPIKey: key, GtfsRTAPIValue: value}},
+	}
+	store := NewRealtimeStore()
+	err := fetchAndStoreGTFSRTFeed(context.Background(), server, store, client, nil)
+	return store.Get(server.ServerKey()), err
+}
+
+func TestFetchAndStoreGTFSRTFeedRedirectsDoNotLeakCredentials(t *testing.T) {
+	const (
+		header = "X-Feed-Key"
+		secret = "s3cret"
+	)
+	payload := marshalVehicleFeed(t, "redirected", 1, 2)
+	newFeedServer := func(recorder *redirectRecorder) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			recorder.record(r, header)
+			// Writing to ResponseWriter in tests, error can be safely ignored.
+			// #nosec G104
+			w.Write(payload)
+		}))
+	}
+
+	t.Run("same-origin redirect keeps the credential", func(t *testing.T) {
+		recorder := &redirectRecorder{}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/feed", func(w http.ResponseWriter, r *http.Request) {
+			recorder.record(r, header)
+			// #nosec G104
+			w.Write(payload)
+		})
+		mux.HandleFunc("/redirect", func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/feed", http.StatusFound)
+		})
+		source := httptest.NewServer(mux)
+		defer source.Close()
+
+		data, err := fetchFeedThroughRedirect(t, source.URL+"/redirect", header, secret, source.Client())
+		if err != nil {
+			t.Fatalf("fetch: %v", err)
+		}
+		if data == nil {
+			t.Fatal("redirected fetch published no snapshot")
+		}
+		if got := recorder.get(); got != secret {
+			t.Errorf("same-origin redirect sent %q, want %q", got, secret)
+		}
+	})
+
+	t.Run("cross-origin redirect drops the credential", func(t *testing.T) {
+		recorder := &redirectRecorder{}
+		destination := newFeedServer(recorder)
+		defer destination.Close()
+		source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, destination.URL, http.StatusFound)
+		}))
+		defer source.Close()
+
+		data, err := fetchFeedThroughRedirect(t, source.URL, header, secret, source.Client())
+		if err != nil {
+			t.Fatalf("fetch: %v", err)
+		}
+		if data == nil {
+			t.Fatal("redirected fetch published no snapshot")
+		}
+		if got := recorder.get(); got != "" {
+			t.Errorf("cross-origin redirect sent %q, want no credential", got)
+		}
+	})
+
+	t.Run("cross-origin redirect without authentication still works", func(t *testing.T) {
+		recorder := &redirectRecorder{}
+		destination := newFeedServer(recorder)
+		defer destination.Close()
+		source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, destination.URL, http.StatusFound)
+		}))
+		defer source.Close()
+
+		data, err := fetchFeedThroughRedirect(t, source.URL, "", "", source.Client())
+		if err != nil {
+			t.Fatalf("fetch: %v", err)
+		}
+		if data == nil {
+			t.Fatal("redirected fetch published no snapshot")
+		}
+	})
+
+	t.Run("HTTPS to HTTP downgrade drops the credential", func(t *testing.T) {
+		recorder := &redirectRecorder{}
+		destination := newFeedServer(recorder)
+		defer destination.Close()
+		source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, destination.URL, http.StatusFound)
+		}))
+		defer source.Close()
+
+		data, err := fetchFeedThroughRedirect(t, source.URL, header, secret, source.Client())
+		if err != nil {
+			t.Fatalf("fetch: %v", err)
+		}
+		if data == nil {
+			t.Fatal("redirected fetch published no snapshot")
+		}
+		if got := recorder.get(); got != "" {
+			t.Errorf("HTTPS to HTTP redirect sent %q, want no credential", got)
+		}
+	})
+
+	t.Run("redirect loop is stopped", func(t *testing.T) {
+		loop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/loop", http.StatusFound)
+		}))
+		defer loop.Close()
+
+		_, err := fetchFeedThroughRedirect(t, loop.URL+"/loop", header, secret, loop.Client())
+		if err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
+			t.Fatalf("redirect loop error = %v, want the redirect limit", err)
+		}
+	})
+
+	t.Run("invalid redirect destination fails the fetch", func(t *testing.T) {
+		broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "://not-a-url")
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer broken.Close()
+
+		if _, err := fetchFeedThroughRedirect(t, broken.URL, header, secret, broken.Client()); err == nil {
+			t.Fatal("expected an invalid redirect destination to fail the fetch")
 		}
 	})
 }
@@ -959,7 +1048,7 @@ func TestComputeBoundingBoxesForMultiAgencyFeedUsesSharedStops(t *testing.T) {
 	})
 	bundle.Agencies = append(bundle.Agencies, remoteGtfs.Agency{Id: "agency-B", Name: "Agency B", Url: "https://b.example"})
 
-	computed := computeBoundingBoxes([]*remoteGtfs.Static{bundle})
+	computed := computeBoundingBoxes(bundle)
 	want := geo.BoundingBox{MinLat: 1, MaxLat: 3, MinLon: 2, MaxLon: 4}
 	for _, agencyID := range []string{"agency-A", "agency-B"} {
 		if got := computed.byAgency[agencyID]; got != want {
@@ -985,7 +1074,7 @@ func TestStoreStaticForServerStoresServerScopedBoundingBox(t *testing.T) {
 	}
 
 	boundingBoxStore := geo.NewBoundingBoxStore()
-	err := storeStaticForServer(server, []*remoteGtfs.Static{bundle}, NewStaticStore(), boundingBoxStore, NewRouteAgencyIndex(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	err := storeStaticForServer(server, bundle, NewStaticStore(), boundingBoxStore, NewRouteAgencyIndex(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("storeStaticForServer: %v", err)
 	}
@@ -1011,7 +1100,7 @@ func TestStoreStaticForServerMergedFeedSharesBoundsAndStorage(t *testing.T) {
 	bundle.Agencies = append(bundle.Agencies, remoteGtfs.Agency{Id: "agency-B", Name: "Agency B"})
 	server := models.ObaServer{ServerName: "merged", ObaBaseURL: "https://merged.example"}
 	store, boxes := NewStaticStore(), geo.NewBoundingBoxStore()
-	if err := storeStaticForServer(server, []*remoteGtfs.Static{bundle}, store, boxes, NewRouteAgencyIndex(), nil, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
+	if err := storeStaticForServer(server, bundle, store, boxes, NewRouteAgencyIndex(), nil, slog.New(slog.NewTextHandler(io.Discard, nil))); err != nil {
 		t.Fatal(err)
 	}
 	want := geo.BoundingBox{MinLat: 40.6, MaxLat: 47.6, MinLon: -122.3, MaxLon: -73.3}
@@ -1043,7 +1132,7 @@ func TestStoreStaticForServerObservesBundleWithoutUsableCoordinates(t *testing.T
 	}
 
 	logger := slog.New(slog.NewTextHandler(&logBuffer, nil))
-	if err := storeStaticForServer(server, []*remoteGtfs.Static{bundle}, NewStaticStore(), geo.NewBoundingBoxStore(), NewRouteAgencyIndex(), observer, logger); err != nil {
+	if err := storeStaticForServer(server, bundle, NewStaticStore(), geo.NewBoundingBoxStore(), NewRouteAgencyIndex(), observer, logger); err != nil {
 		t.Fatalf("storeStaticForServer: %v", err)
 	}
 	if observed != 1 {
@@ -1056,7 +1145,7 @@ func TestStoreStaticForServerObservesBundleWithoutUsableCoordinates(t *testing.T
 
 func TestComputeAgencyBoundingBoxesReportsCoordinateErrors(t *testing.T) {
 	bundle := makeSyntheticBundle(t, "agency-A", "Agency A", "https://a.example", []remoteGtfs.Stop{{Id: "S1"}})
-	computed := computeBoundingBoxes([]*remoteGtfs.Static{bundle})
+	computed := computeBoundingBoxes(bundle)
 	if _, ok := computed.byAgency["agency-A"]; ok {
 		t.Fatal("expected no bounding box for stops without coordinates")
 	}
@@ -1079,12 +1168,735 @@ func TestStoreStaticForServerSkipsServerScopedBoxInAgencyMode(t *testing.T) {
 	}
 
 	boundingBoxStore := geo.NewBoundingBoxStore()
-	err := storeStaticForServer(server, []*remoteGtfs.Static{bundle}, NewStaticStore(), boundingBoxStore, NewRouteAgencyIndex(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	err := storeStaticForServer(server, bundle, NewStaticStore(), boundingBoxStore, NewRouteAgencyIndex(), nil, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatalf("storeStaticForServer: %v", err)
 	}
 
 	if _, ok := boundingBoxStore.Get(models.ServerKey(server.ObaBaseURL, "")); ok {
 		t.Fatal("agency-mode should not publish a server-scoped bounding box")
+	}
+}
+
+type gtfsRoundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f gtfsRoundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+type failingGTFSBody struct {
+	err error
+}
+
+func (b failingGTFSBody) Read([]byte) (int, error) {
+	return 0, b.err
+}
+
+func (b failingGTFSBody) Close() error {
+	return nil
+}
+
+type countingGTFSRTBody struct {
+	reader    io.Reader
+	readCalls int
+	bytesRead int
+	closed    bool
+}
+
+func (b *countingGTFSRTBody) Read(p []byte) (int, error) {
+	b.readCalls++
+	n, err := b.reader.Read(p)
+	b.bytesRead += n
+	return n, err
+}
+
+func (b *countingGTFSRTBody) Close() error {
+	b.closed = true
+	return nil
+}
+
+// endlessGTFSRTReader simulates a response body that keeps producing bytes.
+// It avoids allocating a large fixture just to exercise the unknown-length
+// response path.
+type endlessGTFSRTReader struct{}
+
+func (endlessGTFSRTReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = 'x'
+	}
+	return len(p), nil
+}
+
+func TestReadGTFSRTFeedBodyEnforcesLimit(t *testing.T) {
+	const maxSize = 8
+
+	tests := []struct {
+		name      string
+		payload   string
+		wantErr   bool
+		wantBytes int
+	}{
+		{name: "below limit", payload: "1234567", wantBytes: 7},
+		{name: "exactly at limit", payload: "12345678", wantBytes: 8},
+		{name: "one byte above limit", payload: "123456789", wantErr: true, wantBytes: maxSize + 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := &countingGTFSRTBody{reader: strings.NewReader(tt.payload)}
+			data, err := readGTFSRTFeedBody(body, maxSize)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("readGTFSRTFeedBody() error = %v, wantErr %v", err, tt.wantErr)
+			}
+			if body.bytesRead != tt.wantBytes {
+				t.Errorf("read %d bytes, want %d", body.bytesRead, tt.wantBytes)
+			}
+			if !tt.wantErr && string(data) != tt.payload {
+				t.Errorf("data = %q, want %q", data, tt.payload)
+			}
+			if body.bytesRead > maxSize+1 {
+				t.Errorf("read %d bytes, exceeded maximum read of %d", body.bytesRead, maxSize+1)
+			}
+		})
+	}
+}
+
+func assertGTFSRedaction(t *testing.T, rec *report.RecordingTransport, err error, safeURL string, secrets ...string) {
+	t.Helper()
+
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+
+	// Verify that the sanitized error is safe to include in structured logs.
+	var logBuffer bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuffer, nil))
+	logger.Error("GTFS operation failed", "error", err)
+
+	logOutput := logBuffer.String()
+
+	for _, secret := range secrets {
+		if strings.Contains(logOutput, secret) {
+			t.Errorf("credential %q leaked in log output", secret)
+		}
+	}
+
+	if !strings.Contains(logOutput, safeURL) {
+		t.Errorf("sanitized endpoint %q missing from log output", safeURL)
+	}
+
+	// Verify the captured Sentry event.
+	events := rec.Events()
+	if len(events) != 1 {
+		t.Fatalf("expected one Sentry event, got %d", len(events))
+	}
+
+	eventJSON, marshalErr := json.Marshal(events[0])
+	if marshalErr != nil {
+		t.Fatalf("marshal Sentry event: %v", marshalErr)
+	}
+
+	combined := err.Error() + string(eventJSON)
+
+	for _, secret := range secrets {
+		if strings.Contains(combined, secret) {
+			t.Errorf("credential %q leaked in returned error or Sentry event", secret)
+		}
+	}
+
+	if !strings.Contains(combined, safeURL) {
+		t.Errorf("sanitized endpoint %q missing from diagnostics: %s", safeURL, combined)
+	}
+}
+
+func TestParseGTFSRTFeedRedactsCredentialsFromFetchError(t *testing.T) {
+	rec := report.CaptureSentry(t)
+
+	const (
+		username   = "rt-user-sentinel"
+		password   = "rt-password-sentinel"
+		queryKey   = "rt-query-secret-sentinel"
+		headerKey  = "rt-header-secret-sentinel"
+		headerName = "X-Feed-Key"
+	)
+
+	rawURL := "https://" + username + ":" + password +
+		"@feed.example.com/vehicles.pb?api_key=" + queryKey
+
+	client := &http.Client{
+		Transport: gtfsRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return nil, errors.New("synthetic transport failure: " + headerKey)
+		}),
+	}
+
+	server := models.ObaServer{
+		ServerName: "redaction-test",
+		AgencyID:   "agency-redaction",
+		GtfsRTFeeds: []models.GtfsRTFeed{{
+			VehiclePositionURL: rawURL,
+			GtfsRTAPIKey:       headerName,
+			GtfsRTAPIValue:     headerKey,
+		}},
+	}
+
+	_, _, err := parseGTFSRTFeed(
+		context.Background(),
+		server,
+		client,
+		time.Now(),
+	)
+
+	assertGTFSRedaction(
+		t,
+		rec,
+		err,
+		"https://feed.example.com/vehicles.pb",
+		username,
+		password,
+		queryKey,
+		headerKey,
+	)
+}
+
+func TestParseGTFSRTFeedRedactsCredentialsFromHTTPStatusError(t *testing.T) {
+	rec := report.CaptureSentry(t)
+
+	const (
+		username  = "status-user-sentinel"
+		password  = "status-password-sentinel"
+		queryKey  = "status-query-secret-sentinel"
+		headerKey = "status-header-secret-sentinel"
+	)
+
+	rawURL := "https://" + username + ":" + password +
+		"@feed.example.com/vehicles.pb?api_key=" + queryKey
+
+	client := &http.Client{
+		Transport: gtfsRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusServiceUnavailable,
+				Status:     "503 " + headerKey,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		}),
+	}
+
+	server := models.ObaServer{
+		ServerName: "status-redaction-test",
+		AgencyID:   "agency-status",
+		GtfsRTFeeds: []models.GtfsRTFeed{{
+			VehiclePositionURL: rawURL,
+			GtfsRTAPIKey:       "X-Feed-Key",
+			GtfsRTAPIValue:     headerKey,
+		}},
+	}
+
+	_, _, err := parseGTFSRTFeed(
+		context.Background(),
+		server,
+		client,
+		time.Now(),
+	)
+
+	if err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("expected HTTP 503 diagnostic, got %v", err)
+	}
+
+	assertGTFSRedaction(
+		t,
+		rec,
+		err,
+		"https://feed.example.com/vehicles.pb",
+		username,
+		password,
+		queryKey,
+		headerKey,
+	)
+}
+
+func TestParseGTFSRTFeedRedactsCredentialsFromReadError(t *testing.T) {
+	rec := report.CaptureSentry(t)
+
+	const (
+		username  = "read-user-sentinel"
+		password  = "read-password-sentinel"
+		queryKey  = "read-query-secret-sentinel"
+		headerKey = "read-header-secret-sentinel"
+	)
+
+	rawURL := "https://" + username + ":" + password +
+		"@feed.example.com/vehicles.pb?api_key=" + queryKey
+
+	client := &http.Client{
+		Transport: gtfsRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body: failingGTFSBody{
+					err: errors.New("synthetic read failure: " + headerKey),
+				},
+				Request: req,
+			}, nil
+		}),
+	}
+
+	server := models.ObaServer{
+		ServerName: "read-redaction-test",
+		AgencyID:   "agency-read",
+		GtfsRTFeeds: []models.GtfsRTFeed{{
+			VehiclePositionURL: rawURL,
+			GtfsRTAPIKey:       "X-Feed-Key",
+			GtfsRTAPIValue:     headerKey,
+		}},
+	}
+
+	_, _, err := parseGTFSRTFeed(
+		context.Background(),
+		server,
+		client,
+		time.Now(),
+	)
+
+	assertGTFSRedaction(
+		t,
+		rec,
+		err,
+		"https://feed.example.com/vehicles.pb",
+		username,
+		password,
+		queryKey,
+		headerKey,
+	)
+}
+
+func TestParseGTFSRTFeedDoesNotReadNonSuccessResponseBody(t *testing.T) {
+	rec := report.CaptureSentry(t)
+	body := &countingGTFSRTBody{reader: strings.NewReader("this body must not be read")}
+	client := &http.Client{
+		Transport: gtfsRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusServiceUnavailable,
+				Status:        "503 Service Unavailable",
+				Header:        make(http.Header),
+				Body:          body,
+				ContentLength: int64(len("this body must not be read")),
+				Request:       req,
+			}, nil
+		}),
+	}
+	server := models.ObaServer{
+		ServerName: "status-before-body-test",
+		AgencyID:   "agency-status-before-body",
+		GtfsRTFeeds: []models.GtfsRTFeed{{
+			VehiclePositionURL: "https://feed.example.com/vehicles.pb",
+		}},
+	}
+
+	_, _, err := parseGTFSRTFeed(context.Background(), server, client, time.Now())
+	if err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("expected HTTP 503 error, got %v", err)
+	}
+	if body.readCalls != 0 || body.bytesRead != 0 {
+		t.Errorf("non-success response body was read: calls=%d bytes=%d", body.readCalls, body.bytesRead)
+	}
+	if !body.closed {
+		t.Error("non-success response body was not closed")
+	}
+	if events := rec.Events(); len(events) != 1 {
+		t.Errorf("expected one Sentry event, got %d", len(events))
+	}
+}
+
+func TestFetchAndStoreGTFSRTFeedRejectsOversizedResponseAndPreservesLastGoodSnapshot(t *testing.T) {
+	const serverURL = "https://feed.example.com/vehicles.pb"
+	server := models.ObaServer{
+		ServerName: "oversized-feed-test",
+		AgencyID:   "agency-oversized-feed",
+		ObaBaseURL: "https://oba.example.com",
+		GtfsRTFeeds: []models.GtfsRTFeed{{
+			VehiclePositionURL: serverURL,
+		}},
+	}
+
+	lastGood := &models.RealtimeData{ObservationAt: time.Now().Add(-time.Minute)}
+	store := NewRealtimeStore()
+	store.Set(server.ServerKey(), lastGood)
+	body := &countingGTFSRTBody{reader: strings.NewReader("body should not be read")}
+	client := &http.Client{
+		Transport: gtfsRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Header:        make(http.Header),
+				Body:          body,
+				ContentLength: maxGTFSRTFeedSize + 1,
+				Request:       req,
+			}, nil
+		}),
+	}
+
+	err := fetchAndStoreGTFSRTFeed(context.Background(), server, store, client, nil)
+	if err == nil || !strings.Contains(err.Error(), "maximum size") {
+		t.Fatalf("expected oversized response error, got %v", err)
+	}
+	if got := store.Get(server.ServerKey()); got != lastGood {
+		t.Errorf("last good snapshot was replaced: got %p, want %p", got, lastGood)
+	}
+	if body.readCalls != 0 || body.bytesRead != 0 {
+		t.Errorf("declared oversized body was read: calls=%d bytes=%d", body.readCalls, body.bytesRead)
+	}
+	if !body.closed {
+		t.Error("oversized response body was not closed")
+	}
+}
+
+func TestParseGTFSRTFeedRejectsUnknownLengthOversizedResponse(t *testing.T) {
+	rec := report.CaptureSentry(t)
+	body := &countingGTFSRTBody{reader: endlessGTFSRTReader{}}
+
+	client := &http.Client{
+		Transport: gtfsRoundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				Status:        "200 OK",
+				Header:        make(http.Header),
+				Body:          body,
+				ContentLength: -1,
+				Request:       req,
+			}, nil
+		}),
+	}
+
+	server := models.ObaServer{
+		ServerName: "unknown-length-oversized-feed-test",
+		AgencyID:   "agency-unknown-length-oversized",
+		GtfsRTFeeds: []models.GtfsRTFeed{{
+			VehiclePositionURL: "https://feed.example.com/vehicles.pb",
+		}},
+	}
+
+	_, _, err := parseGTFSRTFeed(context.Background(), server, client, time.Now())
+
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("expected unknown-length oversized response error, got %v", err)
+	}
+
+	if want := int(maxGTFSRTFeedSize + 1); body.bytesRead != want {
+		t.Errorf("read %d response bytes, want exactly %d", body.bytesRead, want)
+	}
+
+	if !body.closed {
+		t.Error("response body was not closed")
+	}
+
+	if events := rec.Events(); len(events) != 1 {
+		t.Errorf("expected one Sentry event for oversized response, got %d", len(events))
+	}
+}
+
+func TestFetchGTFSBundleDataRedactsCredentials(t *testing.T) {
+	const (
+		username     = "static-user-sentinel"
+		password     = "static-password-sentinel"
+		queryKey     = "static-query-secret-sentinel"
+		statusSecret = "static-status-secret-sentinel"
+	)
+
+	rawURL := "https://" + username + ":" + password +
+		"@feed.example.com/static.zip?api_key=" + queryKey
+
+	safeURL := "https://feed.example.com/static.zip"
+
+	tests := []struct {
+		name       string
+		transport  gtfsRoundTripperFunc
+		wantStage  StaticFailureStage
+		wantReason StaticFailureReason
+		wantStatus int
+	}{
+		{
+			name: "network failure",
+			transport: func(req *http.Request) (*http.Response, error) {
+				return nil, errors.New("synthetic network failure")
+			},
+			wantStage:  StaticFailureRequest,
+			wantReason: StaticReasonConnection,
+		},
+		{
+			name: "HTTP status failure",
+			transport: func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Status:     "503 " + statusSecret,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    req,
+				}, nil
+			},
+			wantStage:  StaticFailureHTTP,
+			wantReason: StaticReasonServerError,
+			wantStatus: http.StatusServiceUnavailable,
+		},
+		{
+			name: "response body read failure",
+			transport: func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body: failingGTFSBody{
+						err: errors.New("synthetic body read failure"),
+					},
+					Request: req,
+				}, nil
+			},
+			wantStage:  StaticFailureDownload,
+			wantReason: StaticReasonConnection,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := report.CaptureSentry(t)
+
+			client := &http.Client{
+				Transport: tt.transport,
+			}
+
+			_, err := fetchGTFSBundleData(
+				context.Background(),
+				client,
+				rawURL,
+				"agency-static",
+				1,
+			)
+
+			assertGTFSRedaction(
+				t,
+				rec,
+				err,
+				safeURL,
+				username,
+				password,
+				queryKey,
+				statusSecret,
+			)
+
+			var failure *StaticFeedError
+			if !errors.As(err, &failure) {
+				t.Fatalf("expected StaticFeedError, got %T: %v", err, err)
+			}
+
+			if failure.Stage != tt.wantStage {
+				t.Errorf("Stage = %q, want %q", failure.Stage, tt.wantStage)
+			}
+
+			if failure.Reason != tt.wantReason {
+				t.Errorf("Reason = %q, want %q", failure.Reason, tt.wantReason)
+			}
+
+			if failure.StatusCode != tt.wantStatus {
+				t.Errorf("StatusCode = %d, want %d", failure.StatusCode, tt.wantStatus)
+			}
+		})
+	}
+}
+
+func TestParseDownloadedGTFSBundleRedactsCredentials(t *testing.T) {
+	rec := report.CaptureSentry(t)
+
+	const (
+		username = "parser-user-sentinel"
+		password = "parser-password-sentinel"
+		queryKey = "parser-query-secret-sentinel"
+	)
+
+	rawURL := "https://" + username + ":" + password +
+		"@feed.example.com/static.zip?api_key=" + queryKey
+
+	safeURL := "https://feed.example.com/static.zip"
+
+	originalFailure := &StaticFeedError{
+		FeedURL:     rawURL,
+		Stage:       StaticFailureParse,
+		Reason:      StaticReasonDuplicateID,
+		StatusCode:  422,
+		RetryAfter:  15 * time.Second,
+		ContentHash: "test-content-hash",
+		Err: errors.New(
+			"failed to parse static feed from " + rawURL,
+		),
+	}
+
+	parser := func(
+		data []byte,
+		url string,
+		agencyID string,
+	) (*remoteGtfs.Static, error) {
+		if url != rawURL {
+			t.Fatalf("parser URL = %q, want original configured URL", url)
+		}
+		return nil, originalFailure
+	}
+
+	_, err := parseDownloadedGTFSBundle(
+		parser,
+		[]byte("test static feed"),
+		rawURL,
+		"agency-static",
+	)
+
+	assertGTFSRedaction(
+		t,
+		rec,
+		err,
+		safeURL,
+		username,
+		password,
+		queryKey,
+	)
+
+	var failure *StaticFeedError
+	if !errors.As(err, &failure) {
+		t.Fatalf("expected StaticFeedError, got %T: %v", err, err)
+	}
+
+	if failure == originalFailure {
+		t.Fatal("expected a sanitized copy, not the original error")
+	}
+
+	if failure.FeedURL != rawURL {
+		t.Error("internal FeedURL identity should remain unchanged")
+	}
+
+	if failure.Stage != originalFailure.Stage {
+		t.Errorf("Stage = %q, want %q", failure.Stage, originalFailure.Stage)
+	}
+
+	if failure.Reason != originalFailure.Reason {
+		t.Errorf("Reason = %q, want %q", failure.Reason, originalFailure.Reason)
+	}
+
+	if failure.StatusCode != originalFailure.StatusCode {
+		t.Errorf("StatusCode = %d, want %d", failure.StatusCode, originalFailure.StatusCode)
+	}
+
+	if failure.RetryAfter != originalFailure.RetryAfter {
+		t.Errorf("RetryAfter = %v, want %v", failure.RetryAfter, originalFailure.RetryAfter)
+	}
+
+	if failure.ContentHash != originalFailure.ContentHash {
+		t.Errorf("ContentHash = %q, want %q", failure.ContentHash, originalFailure.ContentHash)
+	}
+}
+
+func TestStoreStaticForServer_NoDeclaredAgenciesSanitizesURL(t *testing.T) {
+	rec := report.CaptureSentry(t)
+
+	const (
+		obaUser  = "oba-user-sentinel"
+		obaPass  = "oba-pass-sentinel"
+		obaToken = "oba-token-sentinel"
+	)
+	rawObaURL := fmt.Sprintf("https://%s:%s@oba.example.com/api?token=%s", obaUser, obaPass, obaToken)
+	safeObaURL := "https://oba.example.com/api"
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+	server := models.ObaServer{
+		ServerName: "test-server",
+		AgencyID:   "",
+		ObaBaseURL: rawObaURL,
+		ObaApiKey:  "oba-api-key",
+	}
+
+	bundle := &remoteGtfs.Static{}
+	err := storeStaticForServer(server, bundle, NewStaticStore(), geo.NewBoundingBoxStore(), NewRouteAgencyIndex(), nil, logger)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+
+	errStr := err.Error()
+	for _, secret := range []string{obaUser, obaPass, obaToken, "oba-api-key"} {
+		if strings.Contains(errStr, secret) {
+			t.Errorf("returned error leaked credential %q: %s", secret, errStr)
+		}
+	}
+	if !strings.Contains(errStr, safeObaURL) {
+		t.Errorf("returned error does not contain safeObaURL %q: %s", safeObaURL, errStr)
+	}
+
+	logStr := logBuf.String()
+	for _, secret := range []string{obaUser, obaPass, obaToken} {
+		if strings.Contains(logStr, secret) {
+			t.Errorf("log leaked credential %q", secret)
+		}
+	}
+	if !strings.Contains(logStr, safeObaURL) {
+		t.Errorf("log does not contain safeObaURL %q: %s", safeObaURL, logStr)
+	}
+
+	events := rec.Events()
+	if len(events) != 1 {
+		t.Fatalf("expected 1 Sentry event, got %d", len(events))
+	}
+	event := events[0]
+	if len(event.Exception) > 0 {
+		if !strings.Contains(event.Exception[0].Value, safeObaURL) {
+			t.Errorf("exception does not contain safeObaURL %q: %v", safeObaURL, event.Exception[0].Value)
+		}
+	}
+
+	for _, secret := range []string{obaUser, obaPass, obaToken, "oba-api-key"} {
+		if strings.Contains(event.Message, secret) || strings.Contains(fmt.Sprint(event.Exception), secret) {
+			t.Errorf("report leaked credential %q in message or exception", secret)
+		}
+		for _, tag := range event.Tags {
+			if strings.Contains(tag, secret) {
+				t.Errorf("report leaked credential %q in tag", secret)
+			}
+		}
+		for contextName, context := range event.Contexts {
+			for key, value := range context {
+				if strings.Contains(fmt.Sprint(value), secret) {
+					t.Errorf("report leaked credential %q in context %q field %q", secret, contextName, key)
+				}
+			}
+		}
+	}
+}
+
+// A server-mode bundle without usable coordinates must not keep the previous
+// bundle's boxes: vehicle checks would use them, and the static version would
+// record a box it never produced.
+func TestStoreStaticSnapshotServerModeDropsBoxesWithoutUsableCoordinates(t *testing.T) {
+	server := models.ObaServer{ServerName: "multi", ObaBaseURL: "https://example.com"}
+	agencyKey := models.ServerKey(server.ObaBaseURL, "agency-A")
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	store, boxes := NewStaticStore(), geo.NewBoundingBoxStore()
+
+	good := makeSyntheticBundle(t, "agency-A", "Agency A", "https://a.example", []remoteGtfs.Stop{
+		{Id: "S1", Latitude: floatPtr(47.60), Longitude: floatPtr(-122.30)},
+	})
+	if _, err := storeStaticSnapshot(server, good, store, boxes, NewRouteAgencyIndex(), nil, logger); err != nil {
+		t.Fatalf("store good bundle: %v", err)
+	}
+	if _, ok := boxes.Get(agencyKey); !ok {
+		t.Fatal("expected a box from the good bundle")
+	}
+
+	broken := makeSyntheticBundle(t, "agency-A", "Agency A", "https://a.example", []remoteGtfs.Stop{{Id: "S1"}})
+	published, err := storeStaticSnapshot(server, broken, store, boxes, NewRouteAgencyIndex(), nil, logger)
+	if err != nil {
+		t.Fatalf("store broken bundle: %v", err)
+	}
+	for _, key := range []string{agencyKey, server.ServerKey()} {
+		if got, ok := boxes.Get(key); ok {
+			t.Errorf("box for %q = %+v, want none after a bundle without coordinates", key, got)
+		}
+	}
+	if len(published.boxes) != 0 {
+		t.Errorf("published boxes = %+v, want none", published.boxes)
 	}
 }

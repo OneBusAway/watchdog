@@ -5,9 +5,6 @@ import (
 	"sort"
 	"testing"
 	"time"
-
-	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
 )
 
 func TestUnmatchedStopTrackerTracksByAgency(t *testing.T) {
@@ -41,21 +38,9 @@ func TestUnmatchedStopTrackerClearRoutineCancels(t *testing.T) {
 // ObaUnmatchedStopInfo, sorted for stable comparison.
 func collectStopSeries(t *testing.T) []map[string]string {
 	t.Helper()
-	c := make(chan prometheus.Metric, 32)
-	ObaUnmatchedStopInfo.Collect(c)
-	close(c)
-
 	var series []map[string]string
-	for m := range c {
-		pb := &dto.Metric{}
-		if err := m.Write(pb); err != nil {
-			t.Fatalf("failed to write metric: %v", err)
-		}
-		labels := make(map[string]string)
-		for _, lp := range pb.Label {
-			labels[lp.GetName()] = lp.GetValue()
-		}
-		series = append(series, labels)
+	for _, pb := range seriesMatching(ObaUnmatchedStopInfo, nil) {
+		series = append(series, labelsOf(pb))
 	}
 
 	sort.Slice(series, func(i, j int) bool {
@@ -130,5 +115,40 @@ func TestClearStopsPrunesRenamedStopOnStale(t *testing.T) {
 	}
 	if findStopSeries(series, agencyID, stopID, "Latest Name", "9.900000", "8.800000") != nil {
 		t.Fatalf("latest name series survived after stale clear: %+v", series)
+	}
+}
+
+func TestRecordClusterSeenRetiresSeriesOnRename(t *testing.T) {
+	const (
+		agencyID  = "cluster-rename-agency"
+		serverKey = "https://cluster-rename.example.com|cluster-rename-agency"
+		serverURL = "https://cluster-rename.example.com"
+	)
+	tracker := NewUnmatchedStopTracker()
+	defer UnmatchedStopClusterCount.DeletePartialMatch(map[string]string{"agency_id": agencyID})
+
+	tracker.RecordClusterSeen(serverKey, agencyID, "Old Agency", "Old Server", serverURL, "station-1", "s2_111", "1.100000", "2.200000")
+	UnmatchedStopClusterCount.WithLabelValues(agencyID, "Old Agency", "Old Server", serverURL, "station-1", "s2_111", "1.100000", "2.200000").Set(2)
+
+	tracker.RecordClusterSeen(serverKey, agencyID, "New Agency", "New Server", serverURL, "station-1", "s2_111", "1.100000", "2.200000")
+	UnmatchedStopClusterCount.WithLabelValues(agencyID, "New Agency", "New Server", serverURL, "station-1", "s2_111", "1.100000", "2.200000").Set(2)
+
+	if n := len(seriesMatching(UnmatchedStopClusterCount, map[string]string{"agency_id": agencyID, "agency_name": "Old Agency"})); n != 0 {
+		t.Fatalf("old-name cluster series was not retired on rename: %d series", n)
+	}
+	if n := len(seriesMatching(UnmatchedStopClusterCount, map[string]string{"agency_id": agencyID, "agency_name": "New Agency"})); n != 1 {
+		t.Fatalf("got %d new-name cluster series, want 1", n)
+	}
+
+	entry := tracker.Clusters[serverKey][clusterKey{StationID: "station-1", ClusterID: "s2_111", Lat: "1.100000", Lon: "2.200000"}]
+	if entry.AgencyName != "New Agency" || entry.ServerName != "New Server" {
+		t.Fatalf("tracker froze first-seen labels, got %+v", entry)
+	}
+
+	// Once the cluster stops being reported, the TTL sweep must retire the
+	// series that is actually exported.
+	tracker.clear(-time.Hour)
+	if n := len(seriesMatching(UnmatchedStopClusterCount, map[string]string{"agency_id": agencyID})); n != 0 {
+		t.Fatalf("%d cluster series survived the stale sweep after a rename", n)
 	}
 }

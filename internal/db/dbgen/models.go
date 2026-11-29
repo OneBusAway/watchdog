@@ -42,6 +42,7 @@ type GtfsStaticVersion struct {
 	PublishedAt           time.Time
 	CombinedContentSha256 *string
 	ParserVersion         *string
+	ServerScoped          bool
 }
 
 type GtfsStaticVersionAgency struct {
@@ -287,6 +288,7 @@ type VehiclePositionEndpoint struct {
 	ServerID                     int64
 	NormalizedVehiclePositionUrl string
 	CreatedAt                    time.Time
+	FeedSourceKey                *string
 }
 
 type VehiclePositionEvidence struct {

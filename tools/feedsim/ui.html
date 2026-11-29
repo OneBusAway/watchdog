@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>feedsim</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: light dark; --line: #8884; }
+  body { font: 15px/1.45 system-ui, sans-serif; max-width: 960px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.4rem; margin-bottom: .2rem; }
+  .sub { opacity: .7; margin-top: 0; }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 1rem; margin: 1rem 0; }
+  .card h2 { font-size: 1.1rem; margin: 0 0 .3rem; }
+  .phases { display: flex; flex-wrap: wrap; gap: .4rem; margin: .6rem 0; }
+  button { font: inherit; padding: .3rem .7rem; border-radius: 6px; border: 1px solid var(--line); background: transparent; cursor: pointer; }
+  button.active { background: #2563eb; color: #fff; border-color: #2563eb; }
+  code { font-size: .85rem; }
+  ul { margin: .3rem 0; padding-left: 1.2rem; }
+  .muted { opacity: .7; font-size: .9rem; }
+</style>
+</head>
+<body>
+<h1>feedsim</h1>
+<p class="sub">A simulated GTFS, GTFS-Realtime and OneBusAway API feed. Pick a phase to change what each scenario serves.</p>
+<div id="list">Loading…</div>
+<script>
+async function load() {
+  const res = await fetch('/_sim/scenarios');
+  const scenarios = await res.json();
+  const list = document.getElementById('list');
+  list.replaceChildren(...scenarios.map(card));
+}
+function el(tag, props = {}, ...kids) {
+  const e = document.createElement(tag);
+  Object.assign(e, props);
+  e.append(...kids);
+  return e;
+}
+function card(s) {
+  const root = s.feed_path_root;
+  const phases = el('div', { className: 'phases' }, ...s.phases.map(p => {
+    const b = el('button', { textContent: p.name, title: p.description || '' });
+    if (p.name === s.phase) b.className = 'active';
+    b.onclick = async () => {
+      await fetch(`/_sim/scenarios/${s.name}/phase`, { method: 'POST', body: JSON.stringify({ phase: p.name }) });
+      load();
+    };
+    return b;
+  }));
+  const current = s.phases.find(p => p.name === s.phase);
+  const reqs = Object.entries(s.requests).map(([k, v]) => `${k}: ${v}`).join(' · ') || 'no requests yet';
+  return el('div', { className: 'card' },
+    el('h2', { textContent: s.name }),
+    el('div', { className: 'muted', textContent: s.description || '' }),
+    phases,
+    el('div', { className: 'muted', textContent: current && current.description ? current.description : '' }),
+    el('ul', {},
+      ...['gtfs.zip', 'vehicle-positions.pb', 'trip-updates.pb', 'api/where/metrics.json'].map(f =>
+        el('li', {}, el('code', { textContent: `${root}/${f}` })))),
+    el('div', { className: 'muted', textContent: `Requests — ${reqs}` }));
+}
+load();
+setInterval(load, 3000);
+</script>
+</body>
+</html>

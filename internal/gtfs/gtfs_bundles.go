@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -38,19 +39,12 @@ import (
 // The observer is optional; nil means "do nothing extra".
 type StaticBundleObserver func(server models.ObaServer, agencyID, agencyName string, bundle *models.StaticData)
 
-// StaticFeedMappingObserver receives source-feed provenance after a static
-// refresh has parsed and stored at least one configured feed. Results contains
-// only feeds successfully fetched and parsed; ConfiguredFeedURLs lets the
-// observer retire state for feeds removed from configuration without erasing
-// the last known result for a temporarily unavailable feed.
+// StaticFeedMappingObserver receives the configured feed's agency provenance
+// after a static refresh has parsed and stored it. Failed downloads do not call
+// the observer, so the last known result stays in place.
 type StaticFeedMappingObserver func(server models.ObaServer, observation StaticFeedMappingObservation)
 
 type StaticFeedMappingObservation struct {
-	ConfiguredFeedURLs []string
-	Results            []StaticFeedMappingResult
-}
-
-type StaticFeedMappingResult struct {
 	FeedURL  string
 	Mappings []StaticFeedAgencyMapping
 	Failures []StaticFeedMappingFailure
@@ -83,6 +77,7 @@ type StaticRefreshResult struct {
 	Server      models.ObaServer
 	AttemptedAt time.Time
 	Err         error
+	Publication *StaticVersionPublication
 }
 
 // downloadGTFSBundles fetches and processes GTFS static bundles concurrently for a list of OBA servers.
@@ -119,8 +114,9 @@ func downloadGTFSBundles(ctx context.Context, client *http.Client, servers []mod
 		go func() {
 			defer wg.Done()
 			attemptedAt := time.Now().UTC()
+			var publication *StaticVersionPublication
 			finish := func(err error) {
-				results <- StaticRefreshResult{Server: s, AttemptedAt: attemptedAt, Err: err}
+				results <- StaticRefreshResult{Server: s, AttemptedAt: attemptedAt, Err: err, Publication: publication}
 			}
 			scheduleStore := staticStore.ScheduleStore()
 			markScheduleUnavailable := func() {
@@ -149,10 +145,9 @@ func downloadGTFSBundles(ctx context.Context, client *http.Client, servers []mod
 				finish(err)
 				return
 			}
-			bundles := []*remoteGtfs.Static{bundle}
-			downloaded := []downloadedStaticFeed{{url: gtfsURL, data: rawData, bundle: bundle}}
+			downloaded := downloadedStaticFeed{url: gtfsURL, data: rawData, bundle: bundle}
 
-			schedules, scheduleErr := compileSchedules(s, downloaded)
+			schedules, scheduleErr := compileSchedulesWithTripIndex(s, downloaded, staticStore.TripIndexEnabled())
 			if scheduleErr != nil {
 				markScheduleUnavailable()
 				logger.Error("GTFS schedule compilation unavailable", "server_name", s.ServerName, "agency_id", s.AgencyID, "error", scheduleErr)
@@ -170,11 +165,13 @@ func downloadGTFSBundles(ctx context.Context, client *http.Client, servers []mod
 					return
 				}
 				configured = true
-				storeErr = storeStaticForServer(s, bundles, staticStore, boundingBoxStore, routeAgencyIndex, observer, logger)
+				var published publishedStatic
+				published, storeErr = storeStaticSnapshot(s, bundle, staticStore, boundingBoxStore, routeAgencyIndex, observer, logger)
 				if storeErr != nil {
 					scheduleStore.MarkUnavailable(s)
 					return
 				}
+				publication = published.publication(s, []StaticFeedContent{{URL: gtfsURL, ContentSHA256: contentSHA256(rawData)}})
 				scheduleStore.Replace(s, schedules)
 				if mappingObserver != nil {
 					func() {
@@ -212,73 +209,60 @@ func downloadGTFSBundles(ctx context.Context, client *http.Client, servers []mod
 	return completed
 }
 
-func classifyStaticFeedMappings(server models.ObaServer, feeds []downloadedStaticFeed) StaticFeedMappingObservation {
-	observation := StaticFeedMappingObservation{
-		ConfiguredFeedURLs: make([]string, 0, len(server.GtfsStaticFeeds)),
-		Results:            make([]StaticFeedMappingResult, 0, len(feeds)),
-	}
-	for _, feedURL := range server.GtfsStaticFeeds {
-		observation.ConfiguredFeedURLs = append(observation.ConfiguredFeedURLs, utils.SanitizeServerURL(feedURL))
+func classifyStaticFeedMappings(server models.ObaServer, feed downloadedStaticFeed) StaticFeedMappingObservation {
+	result := StaticFeedMappingObservation{FeedURL: utils.SanitizeServerURL(feed.url)}
+	if feed.bundle == nil || len(feed.bundle.Agencies) == 0 {
+		result.Failures = append(result.Failures, StaticFeedMappingFailure{Reason: StaticFeedMappingMissingAgency})
+		return result
 	}
 
-	for _, feed := range feeds {
-		result := StaticFeedMappingResult{FeedURL: utils.SanitizeServerURL(feed.url)}
-		if feed.bundle == nil || len(feed.bundle.Agencies) == 0 {
-			result.Failures = append(result.Failures, StaticFeedMappingFailure{Reason: StaticFeedMappingMissingAgency})
-			observation.Results = append(observation.Results, result)
-			continue
-		}
-
-		if !server.IsServerScoped() {
-			matched := false
-			blank := 0
-			for _, agency := range feed.bundle.Agencies {
-				if agency.Id == "" {
-					blank++
-					continue
-				}
-				if agency.Id == server.AgencyID && !matched {
-					name := agency.Name
-					if name == "" {
-						name = server.AgencyName
-					}
-					result.Mappings = append(result.Mappings, StaticFeedAgencyMapping{AgencyID: server.AgencyID, AgencyName: name})
-					matched = true
-				}
-			}
-			if len(feed.bundle.Agencies) == 1 && blank == 1 {
-				result.Mappings = append(result.Mappings, StaticFeedAgencyMapping{AgencyID: server.AgencyID, AgencyName: server.AgencyName})
-			} else if blank > 0 {
-				result.Failures = append(result.Failures, StaticFeedMappingFailure{Reason: StaticFeedMappingAmbiguousAgency})
-			} else if !matched {
-				result.Failures = append(result.Failures, StaticFeedMappingFailure{Reason: StaticFeedMappingUnknownAgency})
-			}
-			observation.Results = append(observation.Results, result)
-			continue
-		}
-
-		seen := make(map[string]bool)
+	if !server.IsServerScoped() {
+		matched := false
 		blank := 0
 		for _, agency := range feed.bundle.Agencies {
 			if agency.Id == "" {
 				blank++
 				continue
 			}
-			if !seen[agency.Id] {
-				seen[agency.Id] = true
-				result.Mappings = append(result.Mappings, StaticFeedAgencyMapping{AgencyID: agency.Id, AgencyName: agency.Name})
+			if agency.Id == server.AgencyID && !matched {
+				name := agency.Name
+				if name == "" {
+					name = server.AgencyName
+				}
+				result.Mappings = append(result.Mappings, StaticFeedAgencyMapping{AgencyID: server.AgencyID, AgencyName: name})
+				matched = true
 			}
 		}
-		if blank > 0 {
-			reason := StaticFeedMappingAmbiguousAgency
-			if len(feed.bundle.Agencies) == 1 {
-				reason = StaticFeedMappingMissingAgency
-			}
-			result.Failures = append(result.Failures, StaticFeedMappingFailure{Reason: reason})
+		if len(feed.bundle.Agencies) == 1 && blank == 1 {
+			result.Mappings = append(result.Mappings, StaticFeedAgencyMapping{AgencyID: server.AgencyID, AgencyName: server.AgencyName})
+		} else if blank > 0 {
+			result.Failures = append(result.Failures, StaticFeedMappingFailure{Reason: StaticFeedMappingAmbiguousAgency})
+		} else if !matched {
+			result.Failures = append(result.Failures, StaticFeedMappingFailure{Reason: StaticFeedMappingUnknownAgency})
 		}
-		observation.Results = append(observation.Results, result)
+		return result
 	}
-	return observation
+
+	seen := make(map[string]bool)
+	blank := 0
+	for _, agency := range feed.bundle.Agencies {
+		if agency.Id == "" {
+			blank++
+			continue
+		}
+		if !seen[agency.Id] {
+			seen[agency.Id] = true
+			result.Mappings = append(result.Mappings, StaticFeedAgencyMapping{AgencyID: agency.Id, AgencyName: agency.Name})
+		}
+	}
+	if blank > 0 {
+		reason := StaticFeedMappingAmbiguousAgency
+		if len(feed.bundle.Agencies) == 1 {
+			reason = StaticFeedMappingMissingAgency
+		}
+		result.Failures = append(result.Failures, StaticFeedMappingFailure{Reason: reason})
+	}
+	return result
 }
 
 // storeStaticForServer stores either an agency-scoped static snapshot or the
@@ -293,15 +277,53 @@ func classifyStaticFeedMappings(server models.ObaServer, feeds []downloadedStati
 //
 // observer, if non-nil, is invoked once per retained (server, agency) tuple.
 // A nil bundle retires an agency removed by a complete server-scoped refresh.
-func storeStaticForServer(server models.ObaServer, bundles []*remoteGtfs.Static, staticStore *StaticStore, boundingBoxStore *geo.BoundingBoxStore, routeAgencyIndex *RouteAgencyIndex, observer StaticBundleObserver, logger *slog.Logger) error {
-	if len(bundles) != 1 || bundles[0] == nil {
-		return fmt.Errorf("expected one upstream-merged static bundle")
+func storeStaticForServer(server models.ObaServer, bundle *remoteGtfs.Static, staticStore *StaticStore, boundingBoxStore *geo.BoundingBoxStore, routeAgencyIndex *RouteAgencyIndex, observer StaticBundleObserver, logger *slog.Logger) error {
+	_, err := storeStaticSnapshot(server, bundle, staticStore, boundingBoxStore, routeAgencyIndex, observer, logger)
+	return err
+}
+
+// publishedStatic is what storeStaticSnapshot installed: the time passed to
+// ReplaceServerSnapshot and the agencies the snapshot was stored under.
+type publishedStatic struct {
+	publishedAt time.Time
+	agencies    []StaticPublishedAgency
+	boxes       map[string]geo.BoundingBox
+}
+
+// publication builds the observer's view of a successful store.
+func (p publishedStatic) publication(server models.ObaServer, feeds []StaticFeedContent) *StaticVersionPublication {
+	return &StaticVersionPublication{
+		Server:        server,
+		PublishedAt:   p.publishedAt,
+		Feeds:         feeds,
+		Agencies:      p.agencies,
+		BoundingBoxes: p.boxes,
 	}
-	if err := validateParsedStaticIDs(bundles[0]); err != nil {
-		return err
+}
+
+// capturedBoxes copies the boxes stored under keys, skipping keys without one.
+func capturedBoxes(boundingBoxStore *geo.BoundingBoxStore, keys ...string) map[string]geo.BoundingBox {
+	boxes := make(map[string]geo.BoundingBox, len(keys))
+	for _, key := range keys {
+		if bbox, ok := boundingBoxStore.Get(key); ok {
+			boxes[key] = bbox
+		}
+	}
+	return boxes
+}
+
+// storeStaticSnapshot is storeStaticForServer, also reporting what it
+// published so the caller can notify the static version observer once the
+// refresh lock is released.
+func storeStaticSnapshot(server models.ObaServer, bundle *remoteGtfs.Static, staticStore *StaticStore, boundingBoxStore *geo.BoundingBoxStore, routeAgencyIndex *RouteAgencyIndex, observer StaticBundleObserver, logger *slog.Logger) (publishedStatic, error) {
+	if bundle == nil {
+		return publishedStatic{}, fmt.Errorf("expected one upstream-merged static bundle")
+	}
+	if err := validateParsedStaticIDs(bundle); err != nil {
+		return publishedStatic{}, err
 	}
 	if !server.IsServerScoped() {
-		result := buildAgencyStaticSnapshot(server, bundles, logger)
+		result := buildAgencyStaticSnapshot(server, bundle, logger)
 		serverKey := server.ServerKey()
 		if len(result.data.Routes) == 0 {
 			// Usually the configured agency_id does not match agency.txt/routes.txt.
@@ -314,7 +336,8 @@ func storeStaticForServer(server models.ObaServer, bundles []*remoteGtfs.Static,
 				Level: sentry.LevelWarning,
 			})
 		}
-		staticStore.ReplaceServerSnapshot(server, map[string]*models.StaticData{serverKey: result.data}, time.Now().UTC())
+		publishedAt := time.Now().UTC()
+		staticStore.ReplaceServerSnapshot(server, map[string]*models.StaticData{serverKey: result.data}, publishedAt)
 		routeAgencyIndex.ReplaceCandidates(serverKey, result.routeIDs, result.tripIDs, result.agencyNames)
 
 		if bbox, err := geo.ComputeBoundingBox(result.data.Stops); err == nil {
@@ -335,25 +358,33 @@ func storeStaticForServer(server models.ObaServer, bundles []*remoteGtfs.Static,
 				observer(server, server.AgencyID, result.data.Agencies[0].Name, result.data)
 			}()
 		}
-		return nil
+		return publishedStatic{
+			publishedAt: publishedAt,
+			agencies:    []StaticPublishedAgency{{AgencyID: server.AgencyID, AgencyName: result.data.Agencies[0].Name}},
+			boxes:       capturedBoxes(boundingBoxStore, serverKey),
+		}, nil
 	}
 
-	staticData, declaredAgencies := staticDataAndAgencies(bundles[0])
-	computedBoxes := computeBoundingBoxes(bundles)
+	staticData, declaredAgencies := staticDataAndAgencies(bundle)
+	computedBoxes := computeBoundingBoxes(bundle)
 
 	storageAgencies := declaredAgencies
 	if len(declaredAgencies) == 0 {
 		logger.Warn("No agency_id declared in any static feed for server; skipping per-agency storage",
 			"server_name", server.ServerName,
-			"oba_base_url", server.ObaBaseURL)
-		report.ReportErrorWithSentryOptions(
+			"oba_base_url", utils.SanitizeServerURL(server.ObaBaseURL))
+		noAgencyErr := utils.SanitizeErrorURL(
 			fmt.Errorf("server %q (%s): no agency_id declared in any static feed", server.ServerName, server.ObaBaseURL),
+			server.ObaBaseURL, server.ObaApiKey,
+		)
+		report.ReportErrorWithSentryOptions(
+			noAgencyErr,
 			report.SentryReportOptions{
 				Tags:  utils.MakeMap("server_name", server.ServerName),
 				Level: sentry.LevelWarning,
 			},
 		)
-		return fmt.Errorf("server %q (%s): no agency_id declared in any static feed", server.ServerName, server.ObaBaseURL)
+		return publishedStatic{}, noAgencyErr
 	}
 
 	// Keep the server-wide box for the server-scoped vehicle pass and as a
@@ -368,7 +399,8 @@ func storeStaticForServer(server models.ObaServer, bundles []*remoteGtfs.Static,
 	for _, declaredAgency := range storageAgencies {
 		snapshots[models.ServerKey(server.ObaBaseURL, declaredAgency.AgencyID)] = staticData
 	}
-	removedKeys := staticStore.ReplaceServerSnapshot(server, snapshots, time.Now().UTC())
+	publishedAt := time.Now().UTC()
+	removedKeys := staticStore.ReplaceServerSnapshot(server, snapshots, publishedAt)
 	for _, removedKey := range removedKeys {
 		boundingBoxStore.Delete(removedKey)
 		if observer != nil {
@@ -389,9 +421,10 @@ func storeStaticForServer(server models.ObaServer, bundles []*remoteGtfs.Static,
 				if agencyBoxFailed {
 					logger.Error("Could not compute agency bounding box",
 						"server_key", serverKey, "agency_id", declaredAgency.AgencyID, "error", agencyBoxErr)
+					agencyErr := fmt.Errorf("server %q (%s): could not compute agency bounding box for %s: %w",
+						server.ServerName, server.ObaBaseURL, declaredAgency.AgencyID, agencyBoxErr)
 					report.ReportErrorWithSentryOptions(
-						fmt.Errorf("server %q (%s): could not compute agency bounding box for %s: %w",
-							server.ServerName, server.ObaBaseURL, declaredAgency.AgencyID, agencyBoxErr),
+						utils.SanitizeErrorURL(agencyErr, server.ObaBaseURL, server.ObaApiKey),
 						report.SentryReportOptions{
 							Tags:  map[string]string{"server_name": server.ServerName, "agency_id": declaredAgency.AgencyID},
 							Level: sentry.LevelError,
@@ -399,21 +432,27 @@ func storeStaticForServer(server models.ObaServer, bundles []*remoteGtfs.Static,
 					)
 				}
 				logger.Error("Could not compute server-wide bounding box", "server_key", serverKey, "error", unionBoxErr)
+				unionErr := fmt.Errorf("server %q (%s): could not compute server-wide bounding box: %w",
+					server.ServerName, server.ObaBaseURL, unionBoxErr)
 				report.ReportErrorWithSentryOptions(
-					fmt.Errorf("server %q (%s): could not compute server-wide bounding box: %w",
-						server.ServerName, server.ObaBaseURL, unionBoxErr),
+					utils.SanitizeErrorURL(unionErr, server.ObaBaseURL, server.ObaApiKey),
 					report.SentryReportOptions{
 						Tags:  utils.MakeMap("server_name", server.ServerName),
 						Level: sentry.LevelError,
 					},
 				)
+				// As in agency mode, a successful refresh must not leave the
+				// previous bundle's box in place: vehicle checks would use it,
+				// and this version would be recorded with it.
+				boundingBoxStore.Delete(serverKey)
 			} else {
 				if agencyBoxFailed {
 					logger.Warn("Could not compute agency bounding box; using server-wide bounding box",
 						"server_key", serverKey, "agency_id", declaredAgency.AgencyID, "error", agencyBoxErr)
+					fallbackErr := fmt.Errorf("server %q (%s): could not compute agency bounding box for %s, falling back to union box: %w",
+						server.ServerName, server.ObaBaseURL, declaredAgency.AgencyID, agencyBoxErr)
 					report.ReportErrorWithSentryOptions(
-						fmt.Errorf("server %q (%s): could not compute agency bounding box for %s, falling back to union box: %w",
-							server.ServerName, server.ObaBaseURL, declaredAgency.AgencyID, agencyBoxErr),
+						utils.SanitizeErrorURL(fallbackErr, server.ObaBaseURL, server.ObaApiKey),
 						report.SentryReportOptions{
 							Tags:  map[string]string{"server_name": server.ServerName, "agency_id": declaredAgency.AgencyID},
 							Level: sentry.LevelWarning,
@@ -430,9 +469,12 @@ func storeStaticForServer(server models.ObaServer, bundles []*remoteGtfs.Static,
 			boundingBoxStore.Set(serverKey, bbox)
 		}
 		// The server-scoped key intentionally remains the union box because
-		// the vehicle pass uses it for unattributed vehicles.
-		if server.IsServerScoped() && unionBoxErr == nil {
+		// the vehicle pass uses it for unattributed vehicles. Without a union
+		// box, drop the previous bundle's one for the same reason as above.
+		if unionBoxErr == nil {
 			boundingBoxStore.Set(models.ServerKey(server.ObaBaseURL, ""), unionBox)
+		} else {
+			boundingBoxStore.Delete(models.ServerKey(server.ObaBaseURL, ""))
 		}
 
 		if observer != nil {
@@ -447,18 +489,28 @@ func storeStaticForServer(server models.ObaServer, bundles []*remoteGtfs.Static,
 
 	// Publish route, trip, and agency-name maps together under the empty-agency
 	// server key. The parser graph is still available for trip attribution here.
-	routeMap, tripMap := buildAttributionMaps(server, bundles, false, logger)
+	routeMap, tripMap := buildAttributionMaps(server, bundle, false, logger)
 	names := make(map[string]string, len(declaredAgencies))
 	for _, decl := range declaredAgencies {
 		names[decl.AgencyID] = decl.AgencyName
 	}
 	routeAgencyIndex.ReplaceCandidates(server.ServerKey(), routeMap, tripMap, names)
 
-	return nil
+	published := publishedStatic{
+		publishedAt: publishedAt,
+		agencies:    make([]StaticPublishedAgency, 0, len(storageAgencies)),
+	}
+	boxKeys := []string{models.ServerKey(server.ObaBaseURL, "")}
+	for _, declaredAgency := range storageAgencies {
+		published.agencies = append(published.agencies, StaticPublishedAgency{AgencyID: declaredAgency.AgencyID, AgencyName: declaredAgency.AgencyName})
+		boxKeys = append(boxKeys, models.ServerKey(server.ObaBaseURL, declaredAgency.AgencyID))
+	}
+	published.boxes = capturedBoxes(boundingBoxStore, boxKeys...)
+	return published, nil
 }
 
-// computedBoundingBoxes contains the complete transient result of the source-
-// feed walk. union covers every stop from every feed and is used by the
+// computedBoundingBoxes contains the complete transient result of the
+// upstream-merged feed walk. union covers every stop in the feed and is used by the
 // server-scoped vehicle pass and as the server-mode agency fallback. byAgency
 // contains each successfully computed agency box, while errorsByAgency records
 // agencies that had stops but no usable coordinates. unionErr reports the
@@ -476,14 +528,10 @@ type computedBoundingBoxes struct {
 
 // computeBoundingBoxes computes transient agency and server bounds. All
 // agencies declared in a merged feed share its stop pool in server mode.
-func computeBoundingBoxes(bundles []*remoteGtfs.Static) computedBoundingBoxes {
+func computeBoundingBoxes(bundle *remoteGtfs.Static) computedBoundingBoxes {
 	union := &geo.BoundingBoxAccumulator{}
 	byAgency := make(map[string]*geo.BoundingBoxAccumulator)
-	for _, bundle := range bundles {
-		if bundle == nil {
-			continue
-		}
-
+	if bundle != nil {
 		agencyIDs := make(map[string]struct{}, len(bundle.Agencies))
 		for _, agency := range bundle.Agencies {
 			if agency.Id == "" {
@@ -539,123 +587,6 @@ func staticDataAndAgencies(bundle *remoteGtfs.Static) (*models.StaticData, []dec
 	return models.NewStaticData(bundle), declared
 }
 
-// refreshGTFSBundles periodically refreshes GTFS static bundles for a list of OBA servers.
-//
-// It runs in a loop, triggered at the specified interval, and performs the following:
-//  1. Logs the refresh operation.
-//  2. Calls downloadGTFSBundles to fetch, parse, and store updated GTFS data for all servers.
-//     Each server's bundle download uses exponential backoff with retries, up to maxRetries attempts.
-//  3. Updates geographic bounding boxes based on the downloaded data.
-//
-// The function listens to context cancellation (`ctx.Done()`) to gracefully stop the refresh routine.
-// servers is a supplier rather than a slice because the configuration can
-// change while the routine runs (--config-url). Capturing the boot-time slice
-// meant a server added later never had its bundle downloaded at all, and one
-// removed later kept being fetched.
-type staticRefreshRetryPolicy struct {
-	initialDelay time.Duration
-	maxDelay     time.Duration
-	budget       time.Duration
-}
-
-var dailyStaticRefreshRetryPolicy = staticRefreshRetryPolicy{
-	initialDelay: 5 * time.Minute,
-	maxDelay:     2 * time.Hour,
-	budget:       12 * time.Hour,
-}
-
-func refreshGTFSBundles(ctx context.Context, client *http.Client, servers func() []models.ObaServer, logger *slog.Logger, interval time.Duration, boundingBoxstore *geo.BoundingBoxStore, staticStore *StaticStore, routeAgencyIndex *RouteAgencyIndex, observer StaticBundleObserver, mappingObserver StaticFeedMappingObserver, refreshObserver StaticRefreshObserver, maxRetries int) {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			logger.Info("Stopping GTFS bundle refresh routine")
-			return
-		case <-ticker.C:
-			logger.Info("Refreshing GTFS bundles")
-			runStaticRefreshCampaign(ctx, client, servers, logger, boundingBoxstore, staticStore, routeAgencyIndex, observer, mappingObserver, refreshObserver, maxRetries, dailyStaticRefreshRetryPolicy)
-		}
-	}
-}
-
-func runStaticRefreshCampaign(ctx context.Context, client *http.Client, servers func() []models.ObaServer, logger *slog.Logger, boundingBoxstore *geo.BoundingBoxStore, staticStore *StaticStore, routeAgencyIndex *RouteAgencyIndex, observer StaticBundleObserver, mappingObserver StaticFeedMappingObserver, refreshObserver StaticRefreshObserver, maxRetries int, policy staticRefreshRetryPolicy) {
-	pending := append([]models.ObaServer(nil), servers()...)
-	deadline := time.Now().Add(policy.budget)
-	var delay time.Duration
-
-	for len(pending) > 0 {
-		current := make(map[string]models.ObaServer)
-		for _, server := range servers() {
-			current[server.ServerKey()] = server
-		}
-		reconciled := pending[:0]
-		for _, server := range pending {
-			if configured, ok := current[server.ServerKey()]; ok {
-				reconciled = append(reconciled, configured)
-			}
-		}
-		pending = reconciled
-		if len(pending) == 0 {
-			return
-		}
-		if delay > 0 {
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				if !timer.Stop() {
-					<-timer.C
-				}
-				return
-			case <-timer.C:
-			}
-		}
-
-		results := downloadGTFSBundles(ctx, client, pending, logger, boundingBoxstore, staticStore, routeAgencyIndex, observer, mappingObserver, maxRetries)
-		failed := make([]models.ObaServer, 0, len(results))
-		failedResults := make([]StaticRefreshResult, 0, len(results))
-		for _, result := range results {
-			if !staticStore.IsConfigured(result.Server) {
-				continue
-			}
-			if result.Err == nil {
-				if refreshObserver != nil {
-					refreshObserver(result.Server, StaticRefreshObservation{AttemptedAt: result.AttemptedAt, Success: true})
-				}
-				continue
-			}
-			failed = append(failed, result.Server)
-			failedResults = append(failedResults, result)
-		}
-		if len(failed) == 0 {
-			return
-		}
-
-		if delay == 0 {
-			delay = policy.initialDelay
-		} else {
-			delay *= 2
-			if delay > policy.maxDelay {
-				delay = policy.maxDelay
-			}
-		}
-		gaveUp := time.Now().Add(delay).After(deadline)
-		for _, result := range failedResults {
-			if refreshObserver != nil {
-				refreshObserver(result.Server, StaticRefreshObservation{
-					AttemptedAt: result.AttemptedAt, Retrying: !gaveUp, GaveUp: gaveUp,
-				})
-			}
-		}
-		if gaveUp {
-			logger.Error("GTFS static refresh retry campaign exhausted", "failed_servers", len(failed), "retry_budget", policy.budget)
-			return
-		}
-		logger.Warn("GTFS static refresh failed; scheduling retry", "failed_servers", len(failed), "retry_in", delay)
-		pending = failed
-	}
-}
-
 // downloadGTFSBundle fetches a GTFS static bundle from the provided URL and
 // parses it. The agencyID argument is only used as a tag for Sentry error
 // reports; the bundle itself is not keyed by it (that happens later in
@@ -680,13 +611,26 @@ func downloadGTFSBundleData(ctx context.Context, client *http.Client, url, agenc
 	return staticBundle, data, nil
 }
 
-// fetchGTFSBundleData downloads a feed's bytes, retrying with backoff, without
-// parsing them.
+// fetchGTFSBundleData downloads a static GTFS feed and returns its raw bytes.
+//
+// It retries failed requests using the configured backoff policy and limits
+// the response size to maxStaticFeedDownloadSize. Request, network, HTTP
+// status, response-body read, and oversized-response failures are represented
+// as StaticFeedError values with their corresponding failure classification.
+//
+// Errors are sanitized before being returned or reported to prevent
+// credentials embedded in the feed URL from being exposed.
 func fetchGTFSBundleData(ctx context.Context, client *http.Client, url, agencyID string, maxRetries int) ([]byte, error) {
 	sanitizedURL := utils.SanitizeServerURL(url)
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		err = &StaticFeedError{Stage: StaticFailureRequest, Reason: StaticReasonInvalidURL, Err: fmt.Errorf("failed to create request for %s: %w", url, err)}
+		err = sanitizeStaticFeedError(&StaticFeedError{
+			Stage:  StaticFailureRequest,
+			Reason: StaticReasonInvalidURL,
+			Err:    fmt.Errorf("failed to create request for %s: %w", url, err),
+		}, url)
+
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
 			Tags: utils.MakeMap("agency_id", agencyID),
 			ExtraContext: map[string]interface{}{
@@ -698,7 +642,11 @@ func fetchGTFSBundleData(ctx context.Context, client *http.Client, url, agencyID
 
 	resp, err := utils.DoWithBackoff(ctx, client, req, maxRetries)
 	if err != nil {
-		err = requestFailure(fmt.Errorf("failed to make GET request to %s: %w", url, err))
+		failure := requestFailure(
+			fmt.Errorf("failed to make GET request to %s: %w", url, err),
+		)
+		err = sanitizeStaticFeedError(failure, url)
+
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
 			Tags: utils.MakeMap("agency_id", agencyID),
 			ExtraContext: map[string]interface{}{
@@ -710,12 +658,22 @@ func fetchGTFSBundleData(ctx context.Context, client *http.Client, url, agencyID
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		err = statusFailure(resp.StatusCode, parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()), fmt.Errorf("unexpected response status %d when downloading GTFS bundle from %s", resp.StatusCode, url))
+		failure := statusFailure(
+			resp.StatusCode,
+			parseRetryAfter(resp.Header.Get("Retry-After"), time.Now()),
+			fmt.Errorf(
+				"unexpected response status %d when downloading GTFS bundle from %s",
+				resp.StatusCode,
+				url,
+			),
+		)
+		err = sanitizeStaticFeedError(failure, url)
+
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
 			Tags: utils.MakeMap("agency_id", agencyID),
 			ExtraContext: map[string]interface{}{
 				"url":    sanitizedURL,
-				"status": resp.Status,
+				"status": resp.StatusCode,
 			},
 		})
 		return nil, err
@@ -723,12 +681,31 @@ func fetchGTFSBundleData(ctx context.Context, client *http.Client, url, agencyID
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxStaticFeedDownloadSize+1))
 	if err != nil {
-		err = &StaticFeedError{Stage: StaticFailureDownload, Reason: StaticReasonConnection, Err: fmt.Errorf("failed to read GTFS bundle response body from %s: %w", url, err)}
+		err = sanitizeStaticFeedError(&StaticFeedError{
+			Stage:  StaticFailureDownload,
+			Reason: StaticReasonConnection,
+			Err: fmt.Errorf(
+				"failed to read GTFS bundle response body from %s: %w",
+				url,
+				err,
+			),
+		}, url)
+
 		report.ReportError(err)
 		return nil, err
 	}
+
 	if int64(len(data)) > maxStaticFeedDownloadSize {
-		err = &StaticFeedError{Stage: StaticFailureDownload, Reason: StaticReasonResponseTooLarge, Err: fmt.Errorf("GTFS bundle from %s exceeds the %d-byte download limit", url, maxStaticFeedDownloadSize)}
+		err = sanitizeStaticFeedError(&StaticFeedError{
+			Stage:  StaticFailureDownload,
+			Reason: StaticReasonResponseTooLarge,
+			Err: fmt.Errorf(
+				"GTFS bundle from %s exceeds the %d-byte download limit",
+				url,
+				maxStaticFeedDownloadSize,
+			),
+		}, url)
+
 		report.ReportError(err)
 		return nil, err
 	}
@@ -736,11 +713,18 @@ func fetchGTFSBundleData(ctx context.Context, client *http.Client, url, agencyID
 	return data, nil
 }
 
-// parseDownloadedGTFSBundle parses a downloaded feed with parse, reporting a
-// failure to Sentry.
+// parseDownloadedGTFSBundle parses downloaded static GTFS data using the
+// supplied parser.
+//
+// If parsing fails, the error is sanitized before being reported to Sentry
+// and returned to the caller. Existing StaticFeedError classification and
+// metadata are preserved so downstream refresh logic can identify the
+// failure stage and reason.
 func parseDownloadedGTFSBundle(parse func(data []byte, url, agencyID string) (*remoteGtfs.Static, error), data []byte, url, agencyID string) (*remoteGtfs.Static, error) {
 	staticBundle, err := parse(data, url, agencyID)
 	if err != nil {
+		err = sanitizeStaticFeedError(err, url)
+
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
 			Tags: utils.MakeMap("agency_id", agencyID),
 			ExtraContext: map[string]interface{}{
@@ -753,6 +737,8 @@ func parseDownloadedGTFSBundle(parse func(data []byte, url, agencyID string) (*r
 }
 
 func parseStaticBundleData(data []byte, url, agencyID string) (*remoteGtfs.Static, error) {
+	sanitizedURL := utils.SanitizeServerURL(url)
+
 	if err := validateStaticIDs(data); err != nil {
 		var duplicate *duplicateIDError
 		stage, reason := StaticFailureArchive, StaticReasonInvalidZIP
@@ -771,11 +757,11 @@ func parseStaticBundleData(data []byte, url, agencyID string) (*remoteGtfs.Stati
 	})
 	if err != nil {
 		sum := sha256.Sum256(data)
-		return nil, &StaticFeedError{Stage: StaticFailureArchive, Reason: StaticReasonInvalidZIP, ContentHash: hex.EncodeToString(sum[:]), Err: fmt.Errorf("failed to parse GTFS static data from %s: %w", url, err)}
+		return nil, &StaticFeedError{Stage: StaticFailureArchive, Reason: StaticReasonInvalidZIP, ContentHash: hex.EncodeToString(sum[:]), Err: fmt.Errorf("failed to parse GTFS static data from %s: %w", sanitizedURL, err)}
 	}
 	if err := normalizeOmittedAgencyID(data, staticBundle); err != nil {
 		sum := sha256.Sum256(data)
-		return nil, &StaticFeedError{Stage: StaticFailureAgencyDiscovery, Reason: StaticReasonMissingAgencyFile, ContentHash: hex.EncodeToString(sum[:]), Err: fmt.Errorf("failed to inspect agency.txt in %s for agency %s: %w", url, agencyID, err)}
+		return nil, &StaticFeedError{Stage: StaticFailureAgencyDiscovery, Reason: StaticReasonMissingAgencyFile, ContentHash: hex.EncodeToString(sum[:]), Err: fmt.Errorf("failed to inspect agency.txt in %s for agency %s: %w", sanitizedURL, agencyID, err)}
 	}
 	return staticBundle, nil
 }
@@ -895,30 +881,20 @@ func fetchAndStoreGTFSRTFeed(ctx context.Context, server models.ObaServer, realt
 		realtimeStore.Set(server.ServerKey(), &models.RealtimeData{ObservationAt: observedAt})
 		return nil
 	}
-	snapshot, observations, err := parseGTFSRTFeed(ctx, server, client, observedAt)
-	observed := make(map[string]bool, len(observations))
-	for _, observation := range observations {
-		observed[observation.FeedID] = true
-		realtimeStore.Observe(server, observation)
-	}
+	snapshot, observation, err := parseGTFSRTFeed(ctx, server, client, observedAt)
 	if err != nil {
-		if ctx.Err() == nil {
-			for feedIdx, feed := range server.GtfsRTFeeds {
-				feedID := fmt.Sprintf("%d", feedIdx)
-				if !observed[feedID] {
-					realtimeStore.Observe(server, FeedObservation{
-						FeedID: feedID, FeedURL: utils.SanitizeServerURL(feed.VehiclePositionURL),
-						Success: false, ObservedAt: observedAt,
-					})
-				}
-			}
+		// On cancellation the unfinished fetch must not be recorded as a
+		// failed observation: a canceled fetch is incomplete collection,
+		// not a feed outage.
+		if ctx.Err() == nil && len(server.GtfsRTFeeds) == 1 {
+			realtimeStore.Observe(server, FeedObservation{
+				FeedID: realtimeFeedID, FeedURL: utils.SanitizeServerURL(server.GtfsRTFeeds[0].VehiclePositionURL),
+				Success: false, ObservedAt: observedAt,
+			})
 		}
-		// On cancellation the unfinished feeds must not be recorded as
-		// failed observations: a canceled fetch is incomplete collection,
-		// not a feed outage. Feeds that genuinely succeeded above keep
-		// their observations either way.
 		return err
 	}
+	realtimeStore.Observe(server, observation)
 	if snapshot == nil {
 		return nil
 	}
@@ -955,13 +931,80 @@ func fetchAndStoreGTFSRTFeed(ctx context.Context, server models.ObaServer, realt
 	return nil
 }
 
+// realtimeFeedID identifies the single configured realtime source. It stays
+// "0" so the existing feed label values on freshness and vehicle series do
+// not change.
+const realtimeFeedID = "0"
+
+// maxFeedRedirects is net/http's default redirect limit. A client with its own
+// CheckRedirect no longer applies that default, so redirectSafeClient enforces
+// it itself.
+const maxFeedRedirects = 10
+
+// redirectSafeClient returns a copy of client that withholds header from any
+// redirect request that leaves the original origin. Go's default redirect
+// policy drops standard sensitive headers such as Authorization on a
+// cross-domain redirect, but it copies arbitrary headers, so a configured feed
+// API key would otherwise reach whatever host the feed redirects to. The
+// redirect is still followed, only without the credential. client itself is
+// not modified.
+func redirectSafeClient(client *http.Client, header string) *http.Client {
+	if header == "" {
+		return client
+	}
+	c := *client
+	previous := client.CheckRedirect
+	c.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if previous != nil {
+			if err := previous(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= maxFeedRedirects {
+			return fmt.Errorf("stopped after %d redirects", maxFeedRedirects)
+		}
+		// Compare with the first request: net/http copies headers from it on
+		// every hop, so a cross-origin hop must drop the header even when an
+		// earlier one already did.
+		if len(via) > 0 && !sameOrigin(via[0].URL, req.URL) {
+			req.Header.Del(header)
+		}
+		return nil
+	}
+	return &c
+}
+
+// sameOrigin reports whether a and b share a scheme and host, including an
+// explicit port. Host names are case-insensitive.
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+// maxGTFSRTFeedSize bounds the amount of data read from a realtime feed before
+// protobuf decoding. Realtime feeds are polled frequently and should remain
+// substantially smaller than static GTFS archives.
+const maxGTFSRTFeedSize int64 = 64 << 20 // 64 MiB
+
+// readGTFSRTFeedBody reads at most maxSize+1 bytes so it can distinguish a
+// response exactly at the limit from one that exceeds it.
+func readGTFSRTFeedBody(body io.Reader, maxSize int64) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxSize {
+		return nil, fmt.Errorf("response body exceeds maximum size of %d bytes", maxSize)
+	}
+	return data, nil
+}
+
 // parseGTFSRTFeed fetches one upstream-merged source and preserves its IDs.
-func parseGTFSRTFeed(ctx context.Context, server models.ObaServer, client *http.Client, observedAt time.Time) (*models.RealtimeData, []FeedObservation, error) {
+// The returned observation is meaningful only when err is nil.
+func parseGTFSRTFeed(ctx context.Context, server models.ObaServer, client *http.Client, observedAt time.Time) (*models.RealtimeData, FeedObservation, error) {
+	var observation FeedObservation
 	if len(server.GtfsRTFeeds) != 1 {
-		return nil, nil, fmt.Errorf("expected one upstream-merged realtime source; merge feeds upstream")
+		return nil, observation, fmt.Errorf("expected one upstream-merged realtime source; merge feeds upstream")
 	}
 	snapshot := &models.RealtimeData{ObservationAt: observedAt}
-	observations := make([]FeedObservation, 0, len(server.GtfsRTFeeds))
 	// reportFetchErr silences failures caused by cycle-deadline or shutdown
 	// cancellation: an interrupted fetch is incomplete collection, not a
 	// feed failure, and must neither page Sentry nor (via the caller) mark
@@ -973,64 +1016,95 @@ func parseGTFSRTFeed(ctx context.Context, server models.ObaServer, client *http.
 		report.ReportErrorWithSentryOptions(err, opts)
 	}
 	feed := server.GtfsRTFeeds[0]
-	feedID := "0"
+	feedID := realtimeFeedID
 	sanitizedURL := utils.SanitizeServerURL(feed.VehiclePositionURL)
+
+	sanitizeFeedError := func(err error) error {
+		return utils.SanitizeErrorURL(
+			err,
+			feed.VehiclePositionURL,
+			feed.GtfsRTAPIValue,
+		)
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feed.VehiclePositionURL, nil)
 	if err != nil {
-		err = fmt.Errorf("create GTFS-RT request: %w", err)
+		err = sanitizeFeedError(
+			fmt.Errorf("create GTFS-RT request: %w", err),
+		)
 		reportFetchErr(err, report.SentryReportOptions{
 			Tags: map[string]string{"agency_id": server.AgencyID, "server_name": server.ServerName},
 			ExtraContext: map[string]interface{}{
 				"vehicle_position_url": sanitizedURL,
 			},
 		})
-		return nil, observations, err
+		return nil, observation, err
 	}
 	if feed.GtfsRTAPIKey != "" {
 		req.Header.Set(feed.GtfsRTAPIKey, feed.GtfsRTAPIValue)
 	}
-	resp, err := client.Do(req)
+	resp, err := redirectSafeClient(client, feed.GtfsRTAPIKey).Do(req)
 	if err != nil {
-		err = fmt.Errorf("fetch GTFS-RT feed %s: %w", feed.VehiclePositionURL, err)
+		err = sanitizeFeedError(
+			fmt.Errorf("fetch GTFS-RT feed %s: %w", feed.VehiclePositionURL, err),
+		)
 		reportFetchErr(err, report.SentryReportOptions{
 			Tags: map[string]string{"agency_id": server.AgencyID, "server_name": server.ServerName},
 			ExtraContext: map[string]interface{}{
 				"vehicle_position_url": sanitizedURL,
 			},
 		})
-		return nil, observations, err
+		return nil, observation, err
 	}
-	data, readErr := io.ReadAll(resp.Body)
-	resp.Body.Close()
-	if readErr != nil {
-		err = fmt.Errorf("read GTFS-RT feed %s: %w", feed.VehiclePositionURL, readErr)
-		reportFetchErr(err, report.SentryReportOptions{
-			Tags: map[string]string{"agency_id": server.AgencyID, "server_name": server.ServerName},
-			ExtraContext: map[string]interface{}{
-				"vehicle_position_url": sanitizedURL,
-			},
-		})
-		return nil, observations, err
-	}
+	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		err = fmt.Errorf("GTFS-RT feed %s returned %s", feed.VehiclePositionURL, resp.Status)
+		err = sanitizeFeedError(
+			fmt.Errorf("GTFS-RT feed %s returned HTTP status %d", feed.VehiclePositionURL, resp.StatusCode),
+		)
 		reportFetchErr(err, report.SentryReportOptions{
 			Tags: map[string]string{"agency_id": server.AgencyID, "server_name": server.ServerName},
 			ExtraContext: map[string]interface{}{
 				"vehicle_position_url": sanitizedURL,
-				"status":               resp.Status,
+				"status":               resp.StatusCode,
 			},
 		})
-		return nil, observations, err
+		return nil, observation, err
+	}
+	if resp.ContentLength > maxGTFSRTFeedSize {
+		err = sanitizeFeedError(fmt.Errorf(
+			"GTFS-RT feed %s response exceeds maximum size of %d bytes (Content-Length: %d)",
+			feed.VehiclePositionURL, maxGTFSRTFeedSize, resp.ContentLength,
+		))
+		reportFetchErr(err, report.SentryReportOptions{
+			Tags: map[string]string{"agency_id": server.AgencyID, "server_name": server.ServerName},
+			ExtraContext: map[string]interface{}{
+				"vehicle_position_url": sanitizedURL,
+				"content_length":       resp.ContentLength,
+			},
+		})
+		return nil, observation, err
+	}
+	data, readErr := readGTFSRTFeedBody(resp.Body, maxGTFSRTFeedSize)
+	if readErr != nil {
+		err = sanitizeFeedError(
+			fmt.Errorf("read GTFS-RT feed %s: %w", feed.VehiclePositionURL, readErr),
+		)
+		reportFetchErr(err, report.SentryReportOptions{
+			Tags: map[string]string{"agency_id": server.AgencyID, "server_name": server.ServerName},
+			ExtraContext: map[string]interface{}{
+				"vehicle_position_url": sanitizedURL,
+			},
+		})
+		return nil, observation, err
 	}
 	var raw gtfsrt.FeedMessage
 	if err := proto.Unmarshal(data, &raw); err != nil {
 		err = fmt.Errorf("decode raw GTFS-RT feed %s: %w", sanitizedURL, err)
 		reportFetchErr(err, report.SentryReportOptions{Tags: map[string]string{"server_name": server.ServerName, "agency_id": server.AgencyID}})
-		return nil, observations, err
+		return nil, observation, err
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, observations, err
+		return nil, observation, err
 	}
 	entities, duplicateErr := excludeDuplicateRealtimeIDs(&raw)
 	if duplicateErr != nil {
@@ -1044,7 +1118,7 @@ func parseGTFSRTFeed(ctx context.Context, server models.ObaServer, client *http.
 		var err error
 		data, err = proto.Marshal(filtered)
 		if err != nil {
-			return nil, observations, fmt.Errorf("encode filtered GTFS-RT feed %s: %w", sanitizedURL, err)
+			return nil, observation, fmt.Errorf("encode filtered GTFS-RT feed %s: %w", sanitizedURL, err)
 		}
 	}
 
@@ -1055,13 +1129,14 @@ func parseGTFSRTFeed(ctx context.Context, server models.ObaServer, client *http.
 			Tags:         map[string]string{"agency_id": server.AgencyID, "server_name": server.ServerName},
 			ExtraContext: map[string]interface{}{"vehicle_position_url": sanitizedURL},
 		})
-		return nil, observations, err
+		return nil, observation, err
 	}
 
 	payloadHash := canonicalEntityHash(raw.Entity)
 	stateHashes := vehicleStateHashes(entities)
 	vehicleEntities := 0
 	missingTimestamps := 0
+	reportedVehicleIDs := make(map[string]struct{})
 	for _, entity := range raw.Entity {
 		if entity.GetVehicle() == nil {
 			continue
@@ -1070,21 +1145,28 @@ func parseGTFSRTFeed(ctx context.Context, server models.ObaServer, client *http.
 		if entity.GetVehicle().Timestamp == nil {
 			missingTimestamps++
 		}
+		if id := entity.GetVehicle().GetVehicle().GetId(); id != "" {
+			reportedVehicleIDs[id] = struct{}{}
+		}
 	}
 	var sourceTimestamp *time.Time
 	if raw.Header != nil && raw.Header.Timestamp != nil {
 		timestamp := time.Unix(int64(raw.Header.GetTimestamp()), 0).UTC()
 		sourceTimestamp = &timestamp
 	}
-	observations = append(observations, FeedObservation{
+	observation = FeedObservation{
 		FeedID: feedID, FeedURL: sanitizedURL, Success: true, ObservedAt: observedAt,
 		DuplicateID:     duplicateErr != nil,
 		SourceTimestamp: sourceTimestamp, PayloadHash: payloadHash,
 		VehicleEntities: vehicleEntities, VehicleTimestampMissing: missingTimestamps,
-	})
+	}
 	snapshot.Feeds = append(snapshot.Feeds, models.RealtimeFeed{
 		FeedID: feedID, FeedURL: sanitizedURL,
-		FullDataset: raw.Header == nil || raw.Header.GetIncrementality() == gtfsrt.FeedHeader_FULL_DATASET,
+		FullDataset:        raw.Header == nil || raw.Header.GetIncrementality() == gtfsrt.FeedHeader_FULL_DATASET,
+		SourceTimestamp:    sourceTimestamp,
+		PayloadHash:        payloadHash,
+		SourceKey:          models.FeedSourceKey(feed.VehiclePositionURL),
+		ReportedVehicleIDs: reportedVehicleIDs,
 	})
 	positionIDs := make(map[string]struct{})
 	for _, vehicle := range parsed.Vehicles {
@@ -1112,7 +1194,7 @@ func parseGTFSRTFeed(ctx context.Context, server models.ObaServer, client *http.
 		}
 		snapshot.Vehicles = append(snapshot.Vehicles, models.RealtimeVehicle{Vehicle: vehicle, FeedID: feedID, StateHash: stateHash})
 	}
-	return snapshot, observations, nil
+	return snapshot, observation, nil
 }
 
 func canonicalEntityHash(entities []*gtfsrt.FeedEntity) string {

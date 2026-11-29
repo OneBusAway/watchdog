@@ -4,22 +4,24 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	remoteGtfs "github.com/OneBusAway/go-gtfs"
-	"gopkg.in/dnaeon/go-vcr.v4/pkg/recorder"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus"
-	dto "github.com/prometheus/client_model/go"
+	remoteGtfs "github.com/OneBusAway/go-gtfs"
+	"github.com/getsentry/sentry-go"
+	"gopkg.in/dnaeon/go-vcr.v4/pkg/recorder"
+
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/models"
+	"watchdog.onebusaway.org/internal/report"
 	"watchdog.onebusaway.org/internal/utils"
 )
 
@@ -96,7 +98,7 @@ func TestFetchObaAPIMetrics(t *testing.T) {
 			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 			tracker := NewUnmatchedStopTracker()
 
-			err := fetchObaAPIMetrics(context.Background(), tt.agencyID, tt.agencyName, "test-server", baseURL, tt.apiKey, client, staticStore, logger, tracker, nil)
+			_, _, err := fetchObaAPIMetrics(context.Background(), tt.agencyID, tt.agencyName, "test-server", baseURL, tt.apiKey, client, staticStore, logger, tracker, nil, time.Time{}, false)
 
 			if tt.wantErr {
 				if err == nil {
@@ -164,10 +166,10 @@ func TestFetchObaAPIMetricsDropsNeverUpdatedRealtimeAge(t *testing.T) {
 	serverURL := utils.SanitizeServerURL(server.URL)
 	ObaTimeSinceUpdate.WithLabelValues(agencyID, agencyName, serverName, serverURL).Set(24)
 
-	err := fetchObaAPIMetrics(
+	_, _, err := fetchObaAPIMetrics(
 		context.Background(), agencyID, agencyName, serverName, server.URL, "key",
 		&http.Client{Timeout: 10 * time.Second}, gtfs.NewStaticStore(),
-		slog.New(slog.NewTextHandler(io.Discard, nil)), NewUnmatchedStopTracker(), nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), NewUnmatchedStopTracker(), nil, time.Time{}, false,
 	)
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
@@ -198,10 +200,10 @@ func TestFetchObaAPIMetricsRetiresRatiosWithoutObservations(t *testing.T) {
 	StopMatchRatio.With(labels).Set(0.8)
 	BusesInServicePercent.With(labels).Set(60)
 
-	err := fetchObaAPIMetrics(
+	_, _, err := fetchObaAPIMetrics(
 		context.Background(), agencyID, agencyName, serverName, server.URL, "key",
 		&http.Client{Timeout: 10 * time.Second}, gtfs.NewStaticStore(),
-		slog.New(slog.NewTextHandler(io.Discard, nil)), NewUnmatchedStopTracker(), nil,
+		slog.New(slog.NewTextHandler(io.Discard, nil)), NewUnmatchedStopTracker(), nil, time.Time{}, false,
 	)
 	if err != nil {
 		t.Fatalf("fetch: %v", err)
@@ -250,14 +252,14 @@ func TestFetchObaAPIMetricsRetiresRelocatedStopSeries(t *testing.T) {
 	tracker := NewUnmatchedStopTracker()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	if err := fetchObaAPIMetrics(context.Background(), "relocation-agency", "Relocation Agency", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil); err != nil {
+	if _, _, err := fetchObaAPIMetrics(context.Background(), "relocation-agency", "Relocation Agency", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false); err != nil {
 		t.Fatalf("first fetch: %v", err)
 	}
 
 	staticStore.Set(serverKey, &models.StaticData{Stops: []remoteGtfs.Stop{{
 		Id: "stop-1", Name: "Stop One", Latitude: &newLat, Longitude: &newLon,
 	}}})
-	if err := fetchObaAPIMetrics(context.Background(), "relocation-agency", "Relocation Agency", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil); err != nil {
+	if _, _, err := fetchObaAPIMetrics(context.Background(), "relocation-agency", "Relocation Agency", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false); err != nil {
 		t.Fatalf("second fetch: %v", err)
 	}
 
@@ -288,7 +290,7 @@ func TestFetchObaAPIMetricsUsesMergedStop(t *testing.T) {
 	tracker := NewUnmatchedStopTracker()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	if err := fetchObaAPIMetrics(context.Background(), "collision-agency", "Collision Agency", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil); err != nil {
+	if _, _, err := fetchObaAPIMetrics(context.Background(), "collision-agency", "Collision Agency", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false); err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
 
@@ -326,7 +328,7 @@ func TestFetchObaAPIMetricsDuplicateUnmatchedStopIDs(t *testing.T) {
 	tracker := NewUnmatchedStopTracker()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	if err := fetchObaAPIMetrics(context.Background(), "test-agency", "Test Agency", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil); err != nil {
+	if _, _, err := fetchObaAPIMetrics(context.Background(), "test-agency", "Test Agency", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false); err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
 
@@ -356,7 +358,7 @@ func TestFetchObaAPIMetricsDuplicateMissingStopIDs(t *testing.T) {
 	tracker := NewUnmatchedStopTracker()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	if err := fetchObaAPIMetrics(context.Background(), "test-agency", "Test Agency", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil); err != nil {
+	if _, _, err := fetchObaAPIMetrics(context.Background(), "test-agency", "Test Agency", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false); err != nil {
 		t.Fatalf("fetch: %v", err)
 	}
 
@@ -395,27 +397,8 @@ func TestFetchObaAPIMetrics_SanitizesServerURLLabel(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tracker := NewUnmatchedStopTracker()
 
-	if err := fetchObaAPIMetrics(context.Background(), "42", "Sanitize Server", "test-server", serverBaseURL, apiKey, &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil); err != nil {
+	if _, _, err := fetchObaAPIMetrics(context.Background(), "42", "Sanitize Server", "test-server", serverBaseURL, apiKey, &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false); err != nil {
 		t.Fatalf("unexpected error: %v", err)
-	}
-
-	c := make(chan prometheus.Metric, 8)
-	ObaUnmatchedStopUnresolved.Collect(c)
-	close(c)
-
-	gotURL := ""
-	for m := range c {
-		pb := &dto.Metric{}
-		if err := m.Write(pb); err != nil {
-			t.Fatalf("failed to write metric: %v", err)
-		}
-		labels := make(map[string]string)
-		for _, lp := range pb.Label {
-			labels[lp.GetName()] = lp.GetValue()
-		}
-		if labels["agency_id"] == "42" {
-			gotURL = labels["server_url"]
-		}
 	}
 
 	// The caller-provided base URL carried userinfo, and the query string carries the
@@ -423,11 +406,26 @@ func TestFetchObaAPIMetrics_SanitizesServerURLLabel(t *testing.T) {
 	// server (the metric's server_url label is the bare server URL — no endpoint
 	// path — to keep cardinality down across the per-agency metric family).
 	wantURL := utils.SanitizeServerURL(server.URL)
-	if gotURL != wantURL {
-		t.Fatalf("expected server_url label %q, got %q", wantURL, gotURL)
+
+	// ObaUnmatchedStopUnresolved is global, and other tests also write agency
+	// "42" series to it, so look only at the series written with this test's
+	// agency name. A repeated run (-count) leaves one behind from an earlier
+	// httptest server, so require a series with this server's URL rather than
+	// exactly one series, and check every one of them for credentials.
+	series := seriesMatching(ObaUnmatchedStopUnresolved, map[string]string{
+		"agency_id":   "42",
+		"agency_name": "Sanitize Server",
+	})
+	var gotURLs []string
+	for _, pb := range series {
+		gotURL := labelsOf(pb)["server_url"]
+		if strings.Contains(gotURL, apiKey) || strings.Contains(gotURL, "key=") || strings.Contains(gotURL, "user:pass") {
+			t.Fatalf("credential leaked in server_url label %q", gotURL)
+		}
+		gotURLs = append(gotURLs, gotURL)
 	}
-	if strings.Contains(gotURL, apiKey) || strings.Contains(gotURL, "key=") || strings.Contains(gotURL, "user:pass") {
-		t.Fatalf("credential leaked in server_url label %q", gotURL)
+	if !slices.Contains(gotURLs, wantURL) {
+		t.Fatalf("expected a series with server_url label %q, got %q", wantURL, gotURLs)
 	}
 }
 
@@ -446,10 +444,10 @@ func TestFetchObaAPIMetrics_LabelsWithConfiguredAgencyID(t *testing.T) {
 	tracker := NewUnmatchedStopTracker()
 	client := &http.Client{Timeout: 10 * time.Second}
 
-	if err := fetchObaAPIMetrics(context.Background(), "unitrans-a", "Unitrans A", "test-server", serverA.URL, "key", client, staticStore, logger, tracker, nil); err != nil {
+	if _, _, err := fetchObaAPIMetrics(context.Background(), "unitrans-a", "Unitrans A", "test-server", serverA.URL, "key", client, staticStore, logger, tracker, nil, time.Time{}, false); err != nil {
 		t.Fatalf("server A: unexpected error: %v", err)
 	}
-	if err := fetchObaAPIMetrics(context.Background(), "unitrans-b", "Unitrans B", "test-server", serverB.URL, "key", client, staticStore, logger, tracker, nil); err != nil {
+	if _, _, err := fetchObaAPIMetrics(context.Background(), "unitrans-b", "Unitrans B", "test-server", serverB.URL, "key", client, staticStore, logger, tracker, nil, time.Time{}, false); err != nil {
 		t.Fatalf("server B: unexpected error: %v", err)
 	}
 
@@ -484,6 +482,7 @@ func TestFetchObaAPIMetrics_AgencyNotListedInResponse(t *testing.T) {
 	// The server reports per-agency stats keyed by the requested agency, but that
 	// agency is absent from the agencyIDs metadata. fetchObaAPIMetrics must report
 	// the mismatch and set none of the per-agency metrics for it.
+	rec := report.CaptureSentry(t)
 	server := setupObaServer(t, `{"code":200,"text":"OK","version":2,"currentTime":123,"data":{"entry":{"agenciesWithCoverageCount":1,"agencyIDs":["other"],"realtimeRecordsTotal":{"requested":5},"realtimeTripCountsMatched":{"requested":3},"realtimeTripCountsUnmatched":{"requested":1},"scheduledTripsCount":{"requested":4},"stopIDsMatchedCount":{"requested":2},"stopIDsUnmatchedCount":{"requested":1},"timeSinceLastRealtimeUpdate":{"requested":10},"stopIDsUnmatched":{"requested":["stop-1"]}}}}`, http.StatusOK)
 	defer server.Close()
 
@@ -492,7 +491,7 @@ func TestFetchObaAPIMetrics_AgencyNotListedInResponse(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
 	tracker := NewUnmatchedStopTracker()
 
-	if err := fetchObaAPIMetrics(context.Background(), "requested", "Requested Server", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil); err != nil {
+	if _, _, err := fetchObaAPIMetrics(context.Background(), "requested", "Requested Server", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -500,19 +499,16 @@ func TestFetchObaAPIMetrics_AgencyNotListedInResponse(t *testing.T) {
 		t.Fatalf("expected error log about missing agency, got:\n%s", logBuf.String())
 	}
 
-	c := make(chan prometheus.Metric, 8)
-	ObaRealtimeRecords.Collect(c)
-	close(c)
-	for m := range c {
-		pb := &dto.Metric{}
-		if err := m.Write(pb); err != nil {
-			t.Fatalf("failed to write metric: %v", err)
-		}
-		for _, lp := range pb.Label {
-			if lp.GetName() == "agency_id" && lp.GetValue() == "requested" {
-				t.Fatalf("expected no oba_realtime_records series for agency %q, got one", "requested")
-			}
-		}
+	events := rec.Events()
+	if len(events) != 1 {
+		t.Fatalf("expected 1 Sentry event, got %d", len(events))
+	}
+	if got := events[0].Tags["agency_name"]; got != "Requested Server" {
+		t.Errorf("agency_name tag = %q, want %q", got, "Requested Server")
+	}
+
+	if got := seriesMatching(ObaRealtimeRecords, map[string]string{"agency_id": "requested"}); len(got) != 0 {
+		t.Fatalf("expected no oba_realtime_records series for agency %q, got %d", "requested", len(got))
 	}
 }
 
@@ -533,7 +529,7 @@ func TestFetchObaAPIMetrics_DoesNotLeakAPIKeyInLogs(t *testing.T) {
 	staticStore := gtfs.NewStaticStore()
 	tracker := NewUnmatchedStopTracker()
 
-	if err := fetchObaAPIMetrics(context.Background(), "42", "No Leak Server", "test-server", serverBaseURL, apiKey, &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil); err != nil {
+	if _, _, err := fetchObaAPIMetrics(context.Background(), "42", "No Leak Server", "test-server", serverBaseURL, apiKey, &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
@@ -556,13 +552,190 @@ func TestFetchObaAPIMetrics_ErrorDoesNotLeakAPIKey(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tracker := NewUnmatchedStopTracker()
 
-	err := fetchObaAPIMetrics(context.Background(), "42", "Error Server", "test-server", serverBaseURL, apiKey, &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil)
+	_, _, err := fetchObaAPIMetrics(context.Background(), "42", "Error Server", "test-server", serverBaseURL, apiKey, &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false)
 	if err == nil {
 		t.Fatal("expected error but got none")
 	}
 	if strings.Contains(err.Error(), apiKey) || strings.Contains(err.Error(), "key=") || strings.Contains(err.Error(), "user:pass") {
 		t.Fatalf("credential leaked in error message: %v", err)
 	}
+}
+
+func TestFetchObaAPIMetrics_404DoesNotLeakCredentials(t *testing.T) {
+	rec := report.CaptureSentry(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	apiKey := "SUPERSECRETOBAKEY"
+	serverBaseURL := strings.Replace(server.URL, "://", "://user:pass@", 1)
+
+	staticStore := gtfs.NewStaticStore()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracker := NewUnmatchedStopTracker()
+
+	_, _, err := fetchObaAPIMetrics(context.Background(), "42", "404 Server", "test-server", serverBaseURL, apiKey, &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false)
+	if err == nil {
+		t.Fatal("expected error but got none")
+	}
+	if strings.Contains(err.Error(), apiKey) || strings.Contains(err.Error(), "key=") || strings.Contains(err.Error(), "user:pass") {
+		t.Fatalf("credential leaked in error message: %v", err)
+	}
+
+	events := rec.Events()
+	if len(events) != 1 {
+		t.Fatalf("expected 1 Sentry event, got %d", len(events))
+	}
+	event := events[0]
+	for _, secret := range []string{"user:pass", apiKey} {
+		if strings.Contains(event.Message, secret) || strings.Contains(fmt.Sprint(event.Exception), secret) {
+			t.Errorf("report leaked credential %q in message or exception", secret)
+		}
+		for _, tag := range event.Tags {
+			if strings.Contains(tag, secret) {
+				t.Errorf("report leaked credential %q in tag", secret)
+			}
+		}
+		for contextName, context := range event.Contexts {
+			for key, value := range context {
+				if strings.Contains(fmt.Sprint(value), secret) {
+					t.Errorf("report leaked credential %q in context %q field %q", secret, contextName, key)
+				}
+			}
+		}
+	}
+}
+
+// The collector no longer reports metrics API errors itself, so a request
+// that can't be built must be reported here, without the credentials that
+// the URL parse error echoes.
+func TestFetchObaAPIMetrics_RequestBuildFailureReportsSanitizedError(t *testing.T) {
+	rec := report.CaptureSentry(t)
+
+	apiKey := "SUPERSECRETOBAKEY"
+	// A control character makes http.NewRequestWithContext reject the URL.
+	serverBaseURL := "http://user:pass@example.com/\x7f"
+
+	staticStore := gtfs.NewStaticStore()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracker := NewUnmatchedStopTracker()
+
+	_, _, err := fetchObaAPIMetrics(context.Background(), "42", "Bad URL Agency", "test-server", serverBaseURL, apiKey, &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false)
+	if err == nil {
+		t.Fatal("expected error but got none")
+	}
+	if !strings.Contains(err.Error(), "failed to create metrics request") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	events := rec.Events()
+	if len(events) != 1 {
+		t.Fatalf("expected 1 Sentry event, got %d", len(events))
+	}
+	event := events[0]
+	if got := event.Tags["agency_name"]; got != "Bad URL Agency" {
+		t.Errorf("agency_name tag = %q, want %q", got, "Bad URL Agency")
+	}
+	for _, secret := range []string{"user:pass", apiKey} {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error leaked credential %q: %v", secret, err)
+		}
+		if strings.Contains(event.Message, secret) || strings.Contains(fmt.Sprint(event.Exception), secret) {
+			t.Errorf("report leaked credential %q in message or exception", secret)
+		}
+		for contextName, context := range event.Contexts {
+			for key, value := range context {
+				if strings.Contains(fmt.Sprint(value), secret) {
+					t.Errorf("report leaked credential %q in context %q field %q", secret, contextName, key)
+				}
+			}
+		}
+	}
+}
+
+// assertNoCredentialLeak fails the test if any secret appears in the returned
+// error or anywhere in the captured Sentry event.
+func assertNoCredentialLeak(t *testing.T, err error, event *sentry.Event, secrets ...string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("error leaked credential %q: %v", secret, err)
+		}
+		if strings.Contains(event.Message, secret) || strings.Contains(fmt.Sprint(event.Exception), secret) {
+			t.Errorf("report leaked credential %q in message or exception", secret)
+		}
+		for _, tag := range event.Tags {
+			if strings.Contains(tag, secret) {
+				t.Errorf("report leaked credential %q in tag", secret)
+			}
+		}
+		for contextName, context := range event.Contexts {
+			for key, value := range context {
+				if strings.Contains(fmt.Sprint(value), secret) {
+					t.Errorf("report leaked credential %q in context %q field %q", secret, contextName, key)
+				}
+			}
+		}
+	}
+}
+
+// The *url.Error returned by http.Client.Do repeats the raw request URL,
+// including ?key=<api key>. The reported and returned error must not.
+func TestFetchObaAPIMetrics_NetworkErrorDoesNotLeakAPIKey(t *testing.T) {
+	rec := report.CaptureSentry(t)
+
+	// Start and close a server so its address refuses connections.
+	closed := httptest.NewServer(http.NotFoundHandler())
+	unreachableURL := closed.URL
+	closed.Close()
+
+	apiKey := "SUPERSECRETOBAKEY"
+	staticStore := gtfs.NewStaticStore()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracker := NewUnmatchedStopTracker()
+
+	_, _, err := fetchObaAPIMetrics(context.Background(), "42", "Network Error Agency", "test-server", unreachableURL, apiKey, &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false)
+	if err == nil {
+		t.Fatal("expected error but got none")
+	}
+	if !strings.Contains(err.Error(), "failed to fetch metrics") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	events := rec.Events()
+	if len(events) != 1 {
+		t.Fatalf("expected 1 Sentry event, got %d", len(events))
+	}
+	assertNoCredentialLeak(t, err, events[0], apiKey, "key="+apiKey)
+}
+
+func TestFetchObaAPIMetrics_DecodeErrorDoesNotLeakAPIKey(t *testing.T) {
+	rec := report.CaptureSentry(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("not json"))
+	}))
+	defer server.Close()
+
+	apiKey := "SUPERSECRETOBAKEY"
+	serverBaseURL := strings.Replace(server.URL, "://", "://user:pass@", 1)
+	staticStore := gtfs.NewStaticStore()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	tracker := NewUnmatchedStopTracker()
+
+	_, _, err := fetchObaAPIMetrics(context.Background(), "42", "Decode Error Agency", "test-server", serverBaseURL, apiKey, &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false)
+	if err == nil {
+		t.Fatal("expected error but got none")
+	}
+	if !strings.Contains(err.Error(), "failed to decode metrics") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	events := rec.Events()
+	if len(events) != 1 {
+		t.Fatalf("expected 1 Sentry event, got %d", len(events))
+	}
+	assertNoCredentialLeak(t, err, events[0], apiKey, "user:pass")
 }
 
 // A failing /metrics.json call must surface an error and must not emit any
@@ -606,7 +779,7 @@ func TestFetchObaAPIMetrics_EmitsNoAgencyMetricsOnFailure(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := fetchObaAPIMetrics(context.Background(), "fail-status", "Fail Status", "test-server", tt.baseURL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil)
+			_, _, err := fetchObaAPIMetrics(context.Background(), "fail-status", "Fail Status", "test-server", tt.baseURL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false)
 			if err == nil {
 				t.Fatal("expected error but got none")
 			}
@@ -650,7 +823,7 @@ func TestFetchObaAPIMetrics_StatusResetsFromOneToZero(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tracker := NewUnmatchedStopTracker()
 
-	if err := fetchObaAPIMetrics(context.Background(), "status-reset", "Status Reset", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil); err != nil {
+	if _, _, err := fetchObaAPIMetrics(context.Background(), "status-reset", "Status Reset", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false); err != nil {
 		t.Fatalf("first call: unexpected error: %v", err)
 	}
 	// On a successful first call, the agency ID matches an entry in agencyIDs,
@@ -669,7 +842,7 @@ func TestFetchObaAPIMetrics_StatusResetsFromOneToZero(t *testing.T) {
 		t.Fatalf("expected oba_unmatched_stop_unresolved to be 0 after success, got %v", val)
 	}
 
-	if err := fetchObaAPIMetrics(context.Background(), "status-reset", "Status Reset", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil); err == nil {
+	if _, _, err := fetchObaAPIMetrics(context.Background(), "status-reset", "Status Reset", "test-server", server.URL, "key", &http.Client{Timeout: 10 * time.Second}, staticStore, logger, tracker, nil, time.Time{}, false); err == nil {
 		t.Fatal("expected error on second call")
 	}
 }
@@ -679,7 +852,7 @@ func TestFetchObaAPIMetricsNilClient(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	tracker := NewUnmatchedStopTracker()
 
-	err := fetchObaAPIMetrics(context.Background(), "nil-client", "Nil Client", "test-server", "http://example.com", "key", nil, staticStore, logger, tracker, nil)
+	_, _, err := fetchObaAPIMetrics(context.Background(), "nil-client", "Nil Client", "test-server", "http://example.com", "key", nil, staticStore, logger, tracker, nil, time.Time{}, false)
 	if err == nil {
 		t.Fatal("expected error when passing nil http client, got none")
 	}
