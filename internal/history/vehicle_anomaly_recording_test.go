@@ -168,6 +168,17 @@ func onlyVehicleEpisode(t *testing.T, pool *pgxpool.Pool) storedVehicleEpisode {
 	return episodes[0]
 }
 
+func findEpisode(t *testing.T, pool *pgxpool.Pool, anomaly vehicleAnomalyType) storedVehicleEpisode {
+	t.Helper()
+	for _, ep := range storedVehicleEpisodes(t, pool) {
+		if ep.anomaly == string(anomaly) {
+			return ep
+		}
+	}
+	t.Fatalf("no episode found for anomaly %s", anomaly)
+	return storedVehicleEpisode{}
+}
+
 func TestRecordVehiclePositions_NilPoolNoop(t *testing.T) {
 	h := NewHistoryService(nil, discardLogger(), "test-build", nil)
 	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0, zeroCoordinates(testVehicle("bus-1", vehicleT0))))
@@ -216,33 +227,97 @@ func TestRecordVehiclePositions_FutureTimestampDoesNotCloseStaleEpisode(t *testi
 	v.Timestamp = &stale
 	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0, v))
 
-	episode := onlyVehicleEpisode(t, pool)
-	if episode.anomaly != string(anomalyStaleSourceTimestamp) || episode.closeReason != nil {
-		t.Fatalf("after open: %+v", episode)
+	staleEp := findEpisode(t, pool, anomalyStaleSourceTimestamp)
+	if staleEp.closeReason != nil {
+		t.Fatalf("after open: %+v", staleEp)
 	}
 
-	// Tick 2: observation with a future timestamp beyond skew. Episode stays open.
+	// Tick 2: observation with a future timestamp beyond skew.
+	// Stale episode stays open; an invalid_timestamp episode opens.
 	later := vehicleT0.Add(30 * time.Second)
 	vFuture := testVehicle("bus-1", later)
 	future := later.Add(15 * time.Minute)
 	vFuture.Timestamp = &future
 	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(later, vFuture))
 
-	episode = onlyVehicleEpisode(t, pool)
-	if episode.closeReason != nil {
-		t.Fatalf("future timestamp closed episode: %+v", episode)
+	staleEp = findEpisode(t, pool, anomalyStaleSourceTimestamp)
+	if staleEp.closeReason != nil {
+		t.Fatalf("future timestamp closed stale episode: %+v", staleEp)
+	}
+	invalidEp := findEpisode(t, pool, anomalyInvalidTimestamp)
+	if invalidEp.closeReason != nil {
+		t.Fatalf("invalid timestamp episode prematurely closed: %+v", invalidEp)
 	}
 
-	// Tick 3: slightly fast clock (2s ahead, within skew) legitimately closes the episode.
+	// Tick 3: slightly fast clock (2s ahead, within skew) legitimately closes both episodes.
 	evenLater := later.Add(30 * time.Second)
 	vSlightlyFast := testVehicle("bus-1", evenLater)
 	slightlyFast := evenLater.Add(2 * time.Second)
 	vSlightlyFast.Timestamp = &slightlyFast
 	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(evenLater, vSlightlyFast))
 
-	episode = onlyVehicleEpisode(t, pool)
-	if episode.closeReason == nil || *episode.closeReason != string(closeFreshSourceTimestamp) {
-		t.Fatalf("after slightly fast fresh observation: %+v", episode)
+	staleEp = findEpisode(t, pool, anomalyStaleSourceTimestamp)
+	if staleEp.closeReason == nil || *staleEp.closeReason != string(closeFreshSourceTimestamp) {
+		t.Fatalf("after slightly fast fresh observation: %+v", staleEp)
+	}
+	invalidEp = findEpisode(t, pool, anomalyInvalidTimestamp)
+	if invalidEp.closeReason == nil || *invalidEp.closeReason != string(closeTimestampValidAgain) {
+		t.Fatalf("after slightly fast fresh observation: %+v", invalidEp)
+	}
+}
+
+// An invalid_timestamp episode opens on malformed timestamps (millisecond encoding,
+// non-positive, future clock skew), survives unjudged ticks, and closes with
+// timestamp_valid_again once timestamps become valid.
+func TestRecordVehiclePositions_InvalidTimestampLifecycle(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+
+	// Tick 1: open invalid_timestamp with millisecond-encoded timestamp.
+	v := testVehicle("bus-1", vehicleT0)
+	msec := time.Unix(1732750000000, 0)
+	v.Timestamp = &msec
+	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0, v))
+
+	ep := findEpisode(t, pool, anomalyInvalidTimestamp)
+	if ep.closeReason != nil || ep.links[evidenceOpening] != 1 {
+		t.Fatalf("after open: %+v", ep)
+	}
+
+	// Tick 2: non-positive timestamp (Unix 0) is also invalid, episode remains open.
+	later := vehicleT0.Add(30 * time.Second)
+	vZero := testVehicle("bus-1", later)
+	zeroTime := time.Unix(0, 0)
+	vZero.Timestamp = &zeroTime
+	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(later, vZero))
+
+	ep = findEpisode(t, pool, anomalyInvalidTimestamp)
+	if ep.closeReason != nil {
+		t.Fatalf("zero timestamp closed episode: %+v", ep)
+	}
+
+	// Tick 3: missing timestamp (nil) cannot judge, episode remains open.
+	stillLater := later.Add(30 * time.Second)
+	vNil := testVehicle("bus-1", stillLater)
+	vNil.Timestamp = nil
+	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(stillLater, vNil))
+
+	ep = findEpisode(t, pool, anomalyInvalidTimestamp)
+	if ep.closeReason != nil {
+		t.Fatalf("nil timestamp closed episode: %+v", ep)
+	}
+
+	// Tick 4: valid fresh timestamp closes the episode with timestamp_valid_again.
+	finalTick := stillLater.Add(30 * time.Second)
+	vValid := testVehicle("bus-1", finalTick)
+	vValid.Timestamp = &finalTick
+	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(finalTick, vValid))
+
+	ep = findEpisode(t, pool, anomalyInvalidTimestamp)
+	if ep.closeReason == nil || *ep.closeReason != string(closeTimestampValidAgain) {
+		t.Fatalf("valid timestamp did not close episode: %+v", ep)
+	}
+	if ep.links[evidenceResolution] != 1 {
+		t.Fatalf("resolution evidence not linked: %+v", ep)
 	}
 }
 

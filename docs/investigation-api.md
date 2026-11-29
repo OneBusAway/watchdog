@@ -726,7 +726,7 @@ This section describes every endpoint listed in [Section 1](#1-supported-endpoin
 | E27 | `/v1/vehicle-position-evidence/{evidence_id}` | One evidence record with every stored value. | `vehicle_position_evidence` |
 | E28 | `/v1/vehicle-position-responses/{response_id}` | A stored feed response: `observed_at`, `source_header_time`, `incrementality`, `payload_sha256`. | `vehicle_position_response` |
 | E29 | `/v1/bounding-box-versions/{bounding_box_version_id}` | The four limits actually applied, with scope (server-wide or agency) and static version. | `bounding_box_version` |
-| E30 | `/v1/vehicle-anomaly-types` | Anomaly types: `stale_source_timestamp`, `invalid_coordinate`, `stopped_out_of_bounds`. | `vehicle_anomaly_type` |
+| E30 | `/v1/vehicle-anomaly-types` | Anomaly types: `stale_source_timestamp`, `invalid_coordinate`, `stopped_out_of_bounds`, `invalid_timestamp`. | `vehicle_anomaly_type` |
 | E31 | `/v1/vehicle-anomaly-types/{anomaly_code}` | One type. The path uses the stable code instead of the numeric ID. | `vehicle_anomaly_type` |
 | E32 | `/v1/vehicle-anomaly-types/{anomaly_code}/rule-versions` | That type's rule history, newest `effective_at` first. | `vehicle_anomaly_rule_version` |
 | E33 | `/v1/vehicle-anomaly-rule-versions/{rule_version_id}` | One rule version: `rule_logic_version`, thresholds, `effective_at`, `watchdog_build_version`. | `vehicle_anomaly_rule_version` |

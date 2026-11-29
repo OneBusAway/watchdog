@@ -40,6 +40,7 @@ const (
 	staleSourceTimestampRuleLogicVersion int32 = 2
 	invalidCoordinateRuleLogicVersion    int32 = 1
 	stoppedOutOfBoundsRuleLogicVersion   int32 = 1
+	invalidTimestampRuleLogicVersion     int32 = 1
 )
 
 // defaultRuleLogicVersion returns the compiled-in rule logic version for an
@@ -52,6 +53,8 @@ func defaultRuleLogicVersion(anomaly vehicleAnomalyType) int32 {
 		return invalidCoordinateRuleLogicVersion
 	case anomalyStoppedOutOfBounds:
 		return stoppedOutOfBoundsRuleLogicVersion
+	case anomalyInvalidTimestamp:
+		return invalidTimestampRuleLogicVersion
 	default:
 		return 1
 	}

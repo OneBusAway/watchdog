@@ -207,8 +207,8 @@ func TestGetEpisodeCounts_AllTypesPresent(t *testing.T) {
 		t.Error("ETag is empty")
 	}
 
-	if len(body.Items) != 5 {
-		t.Fatalf("len(items) = %d, want 5", len(body.Items))
+	if len(body.Items) != 6 {
+		t.Fatalf("len(items) = %d, want 6", len(body.Items))
 	}
 
 	expectedTypes := []string{
@@ -217,6 +217,7 @@ func TestGetEpisodeCounts_AllTypesPresent(t *testing.T) {
 		"stale_source_timestamp",
 		"invalid_coordinate",
 		"stopped_out_of_bounds",
+		"invalid_timestamp",
 	}
 
 	for i, wantType := range expectedTypes {
@@ -249,8 +250,8 @@ func TestGetEpisodeCounts_AllTypesPresent(t *testing.T) {
 				t.Errorf("item[%d].Closed = %+v, want not_reported: 0", i, item.Closed)
 			}
 		} else {
-			if len(item.Closed) != 5 {
-				t.Errorf("item[%d].Closed has %d entries, want 5", i, len(item.Closed))
+			if len(item.Closed) != len(vehicleCloseReasons) {
+				t.Errorf("item[%d].Closed has %d entries, want %d", i, len(item.Closed), len(vehicleCloseReasons))
 			}
 			expectedCloseReasons := []string{
 				"fresh_source_timestamp",
@@ -258,6 +259,8 @@ func TestGetEpisodeCounts_AllTypesPresent(t *testing.T) {
 				"coordinates_valid_again",
 				"inside_bounding_box",
 				"no_longer_stopped_at_stop",
+				"feed_removed",
+				"timestamp_valid_again",
 			}
 			for _, r := range expectedCloseReasons {
 				val, ok := item.Closed[r]

@@ -15,6 +15,7 @@ const (
 	anomalyStaleSourceTimestamp vehicleAnomalyType = "stale_source_timestamp"
 	anomalyInvalidCoordinate    vehicleAnomalyType = "invalid_coordinate"
 	anomalyStoppedOutOfBounds   vehicleAnomalyType = "stopped_out_of_bounds"
+	anomalyInvalidTimestamp     vehicleAnomalyType = "invalid_timestamp"
 )
 
 // vehicleAnomalyTypes lists every type the rules evaluate, in a fixed order
@@ -23,6 +24,7 @@ var vehicleAnomalyTypes = []vehicleAnomalyType{
 	anomalyStaleSourceTimestamp,
 	anomalyInvalidCoordinate,
 	anomalyStoppedOutOfBounds,
+	anomalyInvalidTimestamp,
 }
 
 // vehicleCloseReason is a vehicle_anomaly_episode.close_reason.
@@ -36,7 +38,8 @@ const (
 	closeNoLongerStoppedAtStop vehicleCloseReason = "no_longer_stopped_at_stop"
 	// closeFeedRemoved closes an episode whose server or feed left the
 	// configuration, so no later response can close it by absence.
-	closeFeedRemoved vehicleCloseReason = "feed_removed"
+	closeFeedRemoved         vehicleCloseReason = "feed_removed"
+	closeTimestampValidAgain vehicleCloseReason = "timestamp_valid_again"
 )
 
 // The stale threshold is clamp(5 × fetch interval, 60 s, 300 s).
@@ -188,14 +191,21 @@ func evaluateRule(anomaly vehicleAnomalyType, obs vehicleObservation, observedAt
 		if obs.sourceTime == nil {
 			return ruleOutcome{}
 		}
-		if obs.sourceTime.After(observedAt.Add(metrics.MaxFutureVehicleTimestampSkew)) ||
-			obs.sourceTime.Unix() >= metrics.MillisecondTimestampThreshold {
+		if !metrics.ValidateVehicleTimestamp(obs.sourceTime, observedAt) {
 			return ruleOutcome{}
 		}
 		if observedAt.Sub(*obs.sourceTime) > threshold {
 			return ruleOutcome{anomalous: true}
 		}
 		return ruleOutcome{closeReason: closeFreshSourceTimestamp}
+	case anomalyInvalidTimestamp:
+		if obs.sourceTime == nil {
+			return ruleOutcome{}
+		}
+		if !metrics.ValidateVehicleTimestamp(obs.sourceTime, observedAt) {
+			return ruleOutcome{anomalous: true}
+		}
+		return ruleOutcome{closeReason: closeTimestampValidAgain}
 	case anomalyInvalidCoordinate:
 		if obs.positionReason != "" {
 			return ruleOutcome{anomalous: true}
