@@ -637,8 +637,10 @@ func (h *HistoryService) ReconcileConfiguredAgencies(ctx context.Context, server
 	return h.closeRemovedAgenciesLocked(ctx, entry, keep)
 }
 
-// ReconcileRemovedServers closes persisted episodes for servers that were
-// removed while Watchdog was down and so have no in-memory history entry. It
+// ReconcileRemovedServers closes persisted episodes for servers that left the
+// configuration and have no in-memory history entry: removed while Watchdog
+// was down, or a server-scoped server removed before any poll or static
+// publication of it succeeded since the restart. It
 // reports whether every removed server was listed and closed, so the caller
 // can retry a pass that a database failure cut short (#475).
 func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []models.ObaServer) bool {
@@ -666,6 +668,13 @@ func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []
 			ServerName: server.DisplayName,
 		}, nil) {
 			ok = false
+			continue
+		}
+		// The server is not configured, so nothing records it again; drop
+		// the entry the reconcile created.
+		baseURL := utils.SanitizeServerURL(server.NormalizedBaseUrl)
+		if entry, found := h.stops.lookup(baseURL); found {
+			h.stops.removeEntry(baseURL, entry)
 		}
 	}
 	return ok
@@ -700,6 +709,11 @@ func (h *HistoryService) closeRemovedAgenciesLocked(ctx context.Context, entry *
 		for _, key := range removed {
 			delete(entry.open, key)
 		}
+	} else {
+		// The close may have committed although the client saw an error,
+		// so reload open episodes before the next poll or close trusts
+		// memory, as RecordOBAMetrics does after a failed write.
+		entry.loaded = false
 	}
 	return committed
 }

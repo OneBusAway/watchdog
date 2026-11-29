@@ -120,6 +120,13 @@ func (app *Application) flushRemovedServerHistory(servers []models.ObaServer) {
 		}
 		cancel()
 	}
+	// A removed server with persisted open episodes but no in-memory entry
+	// (server-scoped, and nothing recorded it since the restart) is not in
+	// TrackedServerURLs. The database lists it, and each refresh retries
+	// until its close succeeds. An empty configuration closes nothing.
+	ctx, cancel := context.WithTimeout(context.Background(), historyFlushTimeout)
+	app.HistoryService.ReconcileRemovedServers(ctx, servers)
+	cancel()
 	// Vehicle-anomaly episodes close the same way, against a synthetic
 	// response of the feed that left, with the explicit reason of a server or
 	// feed that left the configuration. Each server is bounded by its own

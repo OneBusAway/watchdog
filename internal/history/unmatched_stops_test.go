@@ -443,6 +443,14 @@ func TestCloseServer_RetriesAfterFailedWrite(t *testing.T) {
 	if urls := h.TrackedServerURLs(); len(urls) != 1 {
 		t.Fatalf("tracked servers after a failed close = %v, want the removed server", urls)
 	}
+	// The close may have committed anyway, so memory must reload first.
+	entry, _ := h.stops.lookup(utils.SanitizeServerURL(stopServer.ObaBaseURL))
+	entry.mu.Lock()
+	loaded := entry.loaded
+	entry.mu.Unlock()
+	if loaded {
+		t.Error("entry still marked loaded after a failed close write")
+	}
 	if episode := onlyEpisode(t, pool); episode.closeReason != nil {
 		t.Fatalf("close_reason = %q, want still open after the failed write", *episode.closeReason)
 	}

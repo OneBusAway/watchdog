@@ -450,6 +450,38 @@ func TestReconcileHistoryAtStartup_RetriesAfterDatabaseFailure(t *testing.T) {
 	}
 }
 
+func TestConfigRefresh_ClosesUnpolledRemovedServer(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	scoped := models.ObaServer{ObaBaseURL: "https://scoped.example.org", ServerName: "Scoped"}
+	kept := models.ObaServer{ObaBaseURL: "https://kept.example.org", ServerName: "Kept"}
+	response := &metrics.OBAMetrics{}
+	response.Data.Entry.AgencyIDs = []string{"a"}
+	response.Data.Entry.StopIDsUnmatched = map[string][]string{"a": {"s1"}}
+	history.NewHistoryService(pool, logger, "test", nil).RecordOBAMetrics(ctx, scoped, []models.ObaServer{{AgencyID: "a", AgencyName: "Agency a"}}, response, time.Now().UTC())
+
+	// After the restart the server-scoped server is configured but nothing
+	// has recorded it, so history holds no entry for it.
+	initial := []models.ObaServer{scoped, kept}
+	cfg := config.NewConfig(4000, "testing", initial)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil)
+	app.ReconcileHistoryAtStartup(ctx, initial)
+	if urls := app.HistoryService.TrackedServerURLs(); len(urls) != 0 {
+		t.Fatalf("tracked servers before any poll = %v, want none", urls)
+	}
+
+	updated := []models.ObaServer{kept}
+	cfg.UpdateConfig(updated)
+	app.OnConfigUpdated(ctx, updated)
+	if got := dbtest.ID(t, pool, `SELECT count(*) FROM unmatched_stop_episode WHERE close_reason = 'agency_removed'`); got != 1 {
+		t.Errorf("episodes closed after removing the unpolled server = %d, want 1", got)
+	}
+	if urls := app.HistoryService.TrackedServerURLs(); len(urls) != 0 {
+		t.Errorf("tracked servers after the close = %v, want none", urls)
+	}
+}
+
 // fakeVehicleRecorder stands in for HistoryService and records each snapshot.
 type fakeVehicleRecorder struct {
 	mu        sync.Mutex
