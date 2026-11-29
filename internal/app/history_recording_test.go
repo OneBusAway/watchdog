@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -521,5 +522,81 @@ func TestCollectVehicleMetrics_NoSnapshotNoRecording(t *testing.T) {
 
 	if len(recorder.snapshots) != 0 {
 		t.Fatalf("recorded %d snapshots without realtime data", len(recorder.snapshots))
+	}
+}
+
+func TestFlushRemovedServerHistory_BacklogAcrossMultipleBatches(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	t0 := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+	removed := models.ObaServer{
+		ObaBaseURL: "https://removed-backlog.example.org",
+		ServerName: "RemovedBacklog",
+		AgencyID:   "agency-a",
+		AgencyName: "Agency A",
+	}
+	kept := models.ObaServer{
+		ObaBaseURL: "https://kept.example.org",
+		ServerName: "Kept",
+		AgencyID:   "agency-b",
+		AgencyName: "Agency B",
+	}
+
+	// Create 52 stops (exceeding unmatchedStopCloseBatchSize = 50 so it spans multiple batches).
+	const totalStops = 52
+	stopIDs := make([]string, totalStops)
+	for i := 0; i < totalStops; i++ {
+		stopIDs[i] = fmt.Sprintf("stop-%03d", i)
+	}
+
+	response := &metrics.OBAMetrics{CurrentTime: t0.UnixMilli(), Version: 2}
+	response.Data.Entry.AgencyIDs = []string{"agency-a"}
+	response.Data.Entry.StopIDsUnmatched = map[string][]string{"agency-a": stopIDs}
+
+	hs := history.NewHistoryService(pool, logger, "test", nil)
+	hs.RecordOBAMetrics(ctx, removed, []models.ObaServer{removed}, response, t0)
+
+	const openEpisodesQuery = `SELECT count(*) FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL`
+	if got := dbtest.ID(t, pool, openEpisodesQuery); got != totalStops {
+		t.Fatalf("opened episodes = %d, want %d", got, totalStops)
+	}
+
+	cfg := config.NewConfig(4000, "testing", []models.ObaServer{removed, kept})
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil)
+	app.HistoryService = hs
+
+	// Update configuration keeping only "kept", removing "removed".
+	updated := []models.ObaServer{kept}
+	cfg.UpdateConfig(updated)
+	app.OnConfigUpdated(ctx, updated)
+
+	// All 52 episodes across all batches must close in this single refresh pass.
+	if got := dbtest.ID(t, pool, openEpisodesQuery); got != 0 {
+		t.Fatalf("remaining open episodes after refresh = %d, want 0", got)
+	}
+}
+
+func TestReconcileUnmatchedStopsAtStartup_FailsOnCancelledContext(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfg := config.NewConfig(4000, "testing", nil)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil)
+	app.HistoryService = history.NewHistoryService(pool, logger, "test", nil)
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	server := models.ObaServer{
+		ObaBaseURL: "https://fail.example.org",
+		ServerName: "FailServer",
+		AgencyID:   "agency-fail",
+		AgencyName: "Agency Fail",
+	}
+
+	if app.reconcileUnmatchedStopsAtStartup(canceledCtx, []models.ObaServer{server}) {
+		t.Fatal("reconcileUnmatchedStopsAtStartup succeeded on cancelled context, want false")
 	}
 }
