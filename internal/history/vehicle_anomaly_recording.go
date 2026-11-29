@@ -959,10 +959,10 @@ type vehicleDeparture struct {
 // reconcile alike: both close feeds that left, and the startup pass also finds
 // servers that left while Watchdog was down by reading the open episodes from
 // the database. A failed close stays pending there and is retried by the next
-// call. Episodes of legacy endpoints are closed as superseded once their
-// server has source-keyed feeds: the old identity cannot be matched to a
-// current feed, so leaving them open would keep an episode open forever beside
-// the new one. An empty server list is never treated as a mass departure — it
+// call. Episodes of legacy endpoints are closed as superseded whenever their
+// server is configured: the old identity cannot match any current
+// source-keyed feed, so leaving them open would keep an episode open forever
+// beside the new one. An empty server list is never treated as a mass departure — it
 // means the remote config failed or has not loaded yet.
 // It returns whether any episode was closed.
 func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers []models.ObaServer) bool {
@@ -1000,22 +1000,27 @@ func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers [
 
 	closed := false
 	// In-memory entries first: a config refresh closes feeds that left while
-	// Watchdog was running.
+	// Watchdog was running. Each server gets its own write timeout so a
+	// large backlog or many departed servers does not time out partway (#466).
 	for _, baseURL := range h.vehicles.baseURLs() {
 		entry, ok := h.vehicles.lookup(baseURL)
 		if !ok {
 			continue
 		}
 		sources, stillConfigured := configured[baseURL]
-		if h.closeOpenVehicleEpisodes(ctx, entry, sources, stillConfigured) {
+		serverCtx, serverCancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+		if h.closeOpenVehicleEpisodes(serverCtx, entry, sources, stillConfigured) {
 			closed = true
 		}
+		serverCancel()
 	}
 	// The in-memory registry is empty after a restart, and a server that left
 	// while Watchdog was down has no entry at all. Read the open episodes from
 	// the database so both are handled. This also retries a close that failed
 	// earlier; after a successful one there is nothing left to close.
-	baseURLs, err := dbgen.New(h.pool).ListServerBaseURLsWithOpenVehicleAnomalies(ctx)
+	loadCtx, loadCancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+	baseURLs, err := dbgen.New(h.pool).ListServerBaseURLsWithOpenVehicleAnomalies(loadCtx)
+	loadCancel()
 	if err != nil {
 		reportWriteFailure(h.logger, vehicleAnomalyLoadStep, writeTags{}, fmt.Errorf("list servers with open vehicle anomaly episodes: %w", err))
 		return closed
@@ -1035,15 +1040,14 @@ func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers [
 		}
 		// loadOpenVehicleEpisodes owns entry.open and entry.loaded, and
 		// RecordVehiclePositions takes the same lock for its own load.
+		serverCtx, serverCancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
 		entry.mu.Lock()
-		loaded := entry.loaded || h.loadOpenVehicleEpisodes(ctx, server, baseURL, entry)
+		loaded := entry.loaded || h.loadOpenVehicleEpisodes(serverCtx, server, baseURL, entry)
 		entry.mu.Unlock()
-		if !loaded {
-			continue
-		}
-		if h.closeOpenVehicleEpisodes(ctx, entry, sources, stillConfigured) {
+		if loaded && h.closeOpenVehicleEpisodes(serverCtx, entry, sources, stillConfigured) {
 			closed = true
 		}
+		serverCancel()
 	}
 	return closed
 }

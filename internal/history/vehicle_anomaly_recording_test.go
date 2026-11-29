@@ -911,3 +911,23 @@ func TestCloseOpenVehicleEpisodes_LegacyEpisodeSupersededBySourceKey(t *testing.
 		t.Fatalf("closed %d episodes, want only the legacy one: %+v", closed, episodes)
 	}
 }
+
+// When a feed is removed from a still-configured server during a config
+// refresh, in-memory open episodes on that feed close with feed_removed.
+func TestCloseOpenVehicleEpisodes_InMemoryFeedRemoved(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0, zeroCoordinates(testVehicle("bus-1", vehicleT0))))
+	if episode := onlyVehicleEpisode(t, pool); episode.closeReason != nil {
+		t.Fatalf("after open: %+v", episode)
+	}
+
+	serverNoFeeds := vehicleServer
+	serverNoFeeds.GtfsRTFeeds = nil
+	if !h.CloseOpenVehicleEpisodes(ctx, []models.ObaServer{serverNoFeeds}) {
+		t.Fatal("did not close in-memory episode when feed was removed")
+	}
+
+	if episode := onlyVehicleEpisode(t, pool); episode.closeReason == nil || *episode.closeReason != string(closeFeedRemoved) {
+		t.Fatalf("after feed removed: %+v", episode)
+	}
+}
