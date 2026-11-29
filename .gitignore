@@ -39,3 +39,5 @@ config.json
 
 # Avoid Committing Integration testing configuration file
 integration_config.json
+# End-to-end test responses
+test/e2e/out/

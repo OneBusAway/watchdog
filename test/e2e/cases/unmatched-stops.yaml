@@ -1,0 +1,97 @@
+name: Unmatched-stop episodes follow what OBA reports
+scenario: unmatched
+steps:
+  - name: healthy
+    phase: healthy
+    checks:
+      - name: earlier runs' episodes have closed
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}
+
+  - name: reporting
+    phase: reporting
+    checks:
+      - name: S2 and GHOST are open
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 2}
+            - {path: items, contains: {stop_id: S2, status: open}}
+            - {path: items, contains: {stop_id: GHOST, status: open}}
+        save:
+          s2_episode: "items[stop_id=S2].links.self"
+          ghost_episode: "items[stop_id=GHOST].links.self"
+      - name: static_found filter separates them
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open&static_found=false
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.stop_id, equals: GHOST}
+      - name: S2 detail
+        get: "{s2_episode}"
+        expect:
+          body:
+            - {path: stop_id, equals: S2}
+            - {path: closed_at, "null": true}
+        save:
+          opening_response: links.opening_response
+          reported_stop: links.reported_stop
+      - name: S2 is in Watchdog's static GTFS
+        get: "{s2_episode}/static-contexts"
+        expect:
+          body:
+            - {path: items.0.static_stop_found, equals: true}
+            - {path: items.0.stop_name, equals: Second Ave}
+      - name: GHOST is not in Watchdog's static GTFS
+        get: "{ghost_episode}/static-contexts"
+        expect:
+          body:
+            - {path: items.0.static_stop_found, equals: false}
+      - name: the OBA response that opened them
+        get: "{opening_response}"
+        expect:
+          body:
+            - {path: links.self, equals: "{opening_response}"}
+      - name: reported stop lookup
+        get: /v1/reported-stops?agency_id={agency_id}&stop_id=GHOST
+        expect:
+          body:
+            - {path: items, count: 1}
+      - name: reported stop detail
+        get: "{reported_stop}"
+        expect:
+          body:
+            - {path: stop_id, equals: S2}
+            - {path: agency_id, equals: "{agency_id}"}
+      - name: reported stop's episodes
+        get: "{reported_stop}/unmatched-stop-episodes"
+        expect:
+          body:
+            - {path: items, contains: {stop_id: S2, status: open}}
+      - name: stop_id needs agency_id
+        get: /v1/unmatched-stop-episodes?stop_id=S2
+        expect: {status: 400}
+      - name: clusters of open stops
+        get: /v1/unmatched-stop-clusters?server_id={server_id}&at={now}
+        expect:
+          status: 200
+
+  - name: cleared
+    phase: cleared
+    checks:
+      - name: both close as not reported
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=closed&opened_from={case_start}&opened_to={hour_ahead}
+        expect:
+          body:
+            - {path: items, count: 2}
+            - {path: items, contains: {stop_id: S2, close_reason: not_reported}}
+            - {path: items, contains: {stop_id: GHOST, close_reason: not_reported}}
+      - name: episode counts
+        get: /v1/episode-counts?server_id={server_id}&from={case_start}&to={hour_ahead}
+        expect:
+          body:
+            - {path: "items[episode_type=unmatched_stop].opened", equals: 2}
+            - {path: "items[episode_type=unmatched_stop].closed.not_reported", equals: 2}
+            - {path: "items[episode_type=unmatched_stop].open_at_to", equals: 0}

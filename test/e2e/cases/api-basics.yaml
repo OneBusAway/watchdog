@@ -1,0 +1,153 @@
+name: API basics on a healthy agency
+scenario: baseline
+steps:
+  - name: entry point and auth
+    checks:
+      - name: root lists the collections
+        get: /v1/investigation
+        expect:
+          body:
+            - {path: api_version, equals: v1}
+            - {path: links.servers, equals: /v1/servers}
+            - {path: links.vehicle_anomaly_episodes, exists: true}
+      - name: no token is 401
+        get: /v1/servers
+        auth: none
+        expect:
+          status: 401
+          headers: {WWW-Authenticate: 'Bearer realm="watchdog-investigation"'}
+      - name: wrong token is 401
+        get: /v1/servers
+        auth: wrong
+        expect: {status: 401}
+      - name: unknown query parameter is 400
+        get: /v1/servers?no_such_param=1
+        expect:
+          status: 400
+          headers: {Content-Type: application/problem+json}
+          body:
+            - {path: status, equals: 400}
+      - name: unknown ID is 404
+        get: /v1/servers/999999
+        expect: {status: 404}
+
+  - name: servers agencies and feeds
+    checks:
+      - name: base_url filter finds the server
+        get: /v1/servers?base_url={base_url}
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.display_name, equals: sim-baseline}
+            - {path: items.0.configured, equals: true}
+      - name: server detail
+        get: /v1/servers/{server_id}
+        expect:
+          body:
+            - {path: normalized_base_url, equals: "{base_url}"}
+            - {path: links.agencies, equals: "/v1/servers/{server_id}/agencies"}
+      - name: server agencies
+        get: /v1/servers/{server_id}/agencies?external_agency_id=sim
+        expect:
+          body:
+            - {path: items, count: 1}
+      - name: agency detail
+        get: /v1/agencies/{agency_id}
+        expect:
+          body:
+            - {path: agency_id, equals: "{agency_id}"}
+
+  - name: vehicles
+    checks:
+      # Watchdog stores a vehicle and its feed only when an anomaly opens,
+      # changes or closes, so a healthy agency has none; the
+      # vehicle-anomalies case covers those endpoints.
+      - name: vehicle_id without a scope is 400
+        get: /v1/vehicles?vehicle_id=V1
+        expect: {status: 400}
+      - name: healthy vehicles open no episodes
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&opened_from={case_start}&opened_to={hour_ahead}
+        within: 1s
+        expect:
+          body:
+            - {path: items, count: 0}
+
+  - name: static GTFS
+    checks:
+      - name: static versions for the server
+        get: /v1/gtfs-static-versions?server_id={server_id}
+        expect:
+          body:
+            - {path: items, min_count: 1}
+            - {path: items.0.combined_content_sha256, matches: "^[0-9a-f]{64}$"}
+        save:
+          static_version: items.0.links.self
+      - name: static version detail
+        get: "{static_version}"
+        expect:
+          body:
+            - {path: server_id, equals: "{server_id}"}
+            - {path: sources, count: 1}
+            - {path: sources.0.normalized_source_url, equals: "{base_url}/gtfs.zip"}
+            - {path: agencies, contains: {external_agency_id: sim}}
+        save:
+          source_id: sources.0.source_id
+      - name: static GTFS source
+        get: /v1/static-gtfs-sources/{source_id}
+        expect:
+          body:
+            - {path: links.self, equals: "/v1/static-gtfs-sources/{source_id}"}
+      - name: static GTFS source versions
+        get: /v1/static-gtfs-sources/{source_id}/versions
+        expect:
+          body:
+            - {path: items, min_count: 1}
+
+  - name: anomaly types and clustering rules
+    checks:
+      - name: the three anomaly types
+        get: /v1/vehicle-anomaly-types
+        expect:
+          body:
+            - {path: items, count: 3}
+            - {path: items, contains: {anomaly_code: stale_source_timestamp}}
+            - {path: items, contains: {anomaly_code: invalid_coordinate}}
+            - {path: items, contains: {anomaly_code: stopped_out_of_bounds}}
+      - name: one anomaly type
+        get: /v1/vehicle-anomaly-types/invalid_coordinate
+        expect:
+          body:
+            - {path: anomaly_code, equals: invalid_coordinate}
+      - name: unknown anomaly type is 404
+        get: /v1/vehicle-anomaly-types/teleporting
+        expect: {status: 404}
+      - name: rule versions
+        get: /v1/vehicle-anomaly-types/stale_source_timestamp/rule-versions
+        expect:
+          body:
+            - {path: items, min_count: 1}
+      - name: cluster schemes
+        get: /v1/cluster-schemes
+        expect:
+          body:
+            - {path: items, min_count: 1}
+        save:
+          scheme: items.0.links.self
+      - name: one cluster scheme
+        get: "{scheme}"
+        expect:
+          body:
+            - {path: links.self, equals: "{scheme}"}
+
+  - name: episode counts
+    checks:
+      - name: nothing opened on a healthy agency
+        get: /v1/episode-counts?server_id={server_id}&from={case_start}&to={hour_ahead}
+        expect:
+          body:
+            - {path: items, count: 5}
+            - {path: "items[episode_type=invalid_coordinate].opened", equals: 0}
+            - {path: "items[episode_type=unmatched_stop].opened", equals: 0}
+      - name: from and to are required
+        get: /v1/episode-counts?server_id={server_id}
+        expect: {status: 400}

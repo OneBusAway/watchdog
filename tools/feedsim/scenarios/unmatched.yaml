@@ -1,0 +1,32 @@
+name: unmatched
+description: OBA reports unmatched stops and trips, then stops reporting them.
+agency:
+  id: sim
+  name: Sim Transit
+  timezone: America/Los_Angeles
+stops:
+  - {id: S1, name: First Ave, lat: 47.6000, lon: -122.3300}
+  - {id: S2, name: Second Ave, lat: 47.6050, lon: -122.3350}
+  - {id: S3, name: Third Ave, lat: 47.6100, lon: -122.3400}
+  - {id: S4, name: Fourth Ave, lat: 47.6150, lon: -122.3450}
+routes:
+  - {id: R1, short_name: "1", long_name: Downtown Loop, type: 3}
+  - {id: R2, short_name: "2", long_name: Crosstown, type: 3}
+trips:
+  - {id: T1, route: R1, stops: [S1, S2, S3, S4]}
+  - {id: T2, route: R1, stops: [S4, S3, S2, S1], start: "06:00"}
+  - {id: T3, route: R2, stops: [S1, S3], start: "07:00"}
+vehicles:
+  - {id: V1, trip: T1, lat: 47.6020, lon: -122.3320, status: IN_TRANSIT_TO, stop: S2}
+  - {id: V2, trip: T2, lat: 47.6120, lon: -122.3420, status: IN_TRANSIT_TO, stop: S3}
+  - {id: V3, trip: T3, lat: 47.6050, lon: -122.3350, status: STOPPED_AT, stop: S2}
+phases:
+  - name: healthy
+    description: Everything matches.
+  - name: reporting
+    description: OBA reports stop S2 (in the static bundle) and stop GHOST (not in it) as unmatched, and trip T2 as unmatched.
+    oba:
+      unmatched_stops: [S2, GHOST]
+      unmatched_trips: [T2]
+  - name: cleared
+    description: OBA no longer reports them, so the episodes close.
