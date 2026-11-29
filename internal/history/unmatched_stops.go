@@ -22,12 +22,13 @@ import (
 
 // Steps name these writes in logs, Sentry and the write failure counter.
 const (
-	obaMetricsStep            = "oba_metrics"
-	unmatchedStopLoadStep     = "unmatched_stop_load"
-	unmatchedStopFlushStep    = "unmatched_stop_flush"
-	unmatchedStopMetadataStep = "unmatched_stop_metadata"
-	clusterSchemeStep         = "cluster_scheme"
-	lastReportedSaveInterval  = 10 * time.Minute
+	obaMetricsStep              = "oba_metrics"
+	unmatchedStopLoadStep       = "unmatched_stop_load"
+	unmatchedStopFlushStep      = "unmatched_stop_flush"
+	unmatchedStopMetadataStep   = "unmatched_stop_metadata"
+	clusterSchemeStep           = "cluster_scheme"
+	lastReportedSaveInterval    = 10 * time.Minute
+	unmatchedStopCloseBatchSize = 50
 )
 
 // The cluster scheme every stop_cluster_assignment row is written under.
@@ -42,6 +43,11 @@ const (
 type unmatchedStopKey struct {
 	agencyID string
 	stopID   string
+}
+
+type removedStopDeparture struct {
+	key     unmatchedStopKey
+	episode *openStopEpisode
 }
 
 // openStopEpisode is an open unmatched_stop_episode row held in memory.
@@ -604,12 +610,16 @@ func (h *HistoryService) FlushAgencies(ctx context.Context, baseURL string, keep
 	if h == nil || h.pool == nil || h.stops == nil {
 		return
 	}
-	entry, ok := h.stops.lookup(utils.SanitizeServerURL(baseURL))
+	sanitizedURL := utils.SanitizeServerURL(baseURL)
+	entry, ok := h.stops.lookup(sanitizedURL)
 	if !ok {
 		return
 	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	if !entry.loaded && !h.loadOpenEpisodes(ctx, entry.server, sanitizedURL, entry, time.Now().UTC()) {
+		return
+	}
 	h.closeRemovedAgenciesLocked(ctx, entry, keep)
 }
 
@@ -682,40 +692,65 @@ func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []
 
 // closeRemovedAgenciesLocked closes entry's open episodes whose agency is not
 // in keep, each against its agency's last complete observation. Entry must be
-// locked and loaded. Episodes whose close write fails stay in memory so the
-// next call retries them. It reports whether nothing was left to close.
+// locked and loaded. Departures are processed in bounded batches so large
+// backlogs do not exceed writeTimeout. Committed batches leave memory
+// immediately; if a write fails, entry is marked unloaded so the next pass
+// reloads the remaining state from the database before trusting memory.
+// It reports whether every batch committed.
 func (h *HistoryService) closeRemovedAgenciesLocked(ctx context.Context, entry *serverStopEpisodes, keep map[string]bool) bool {
-	var removed []unmatchedStopKey
-	var episodes []*openStopEpisode
+	var departures []removedStopDeparture
 	for key, episode := range entry.open {
 		if !keep[key.agencyID] {
-			removed = append(removed, key)
-			episodes = append(episodes, episode)
+			departures = append(departures, removedStopDeparture{key: key, episode: episode})
 		}
 	}
-	if len(removed) == 0 {
+	if len(departures) == 0 {
 		return true
 	}
-	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
-	defer cancel()
-	committed := h.write(ctx, unmatchedStopFlushStep, publicationTags(entry.server), func(q *dbgen.Queries) error {
-		serverID, err := ensureServer(ctx, q, entry.server, h.resolver)
-		if err != nil {
-			return err
+	sort.Slice(departures, func(i, j int) bool {
+		if departures[i].key.agencyID != departures[j].key.agencyID {
+			return departures[i].key.agencyID < departures[j].key.agencyID
 		}
-		return closeDisappearedAgencyEpisodes(ctx, q, serverID, episodes, closeReasonAgencyRemoved)
+		return departures[i].key.stopID < departures[j].key.stopID
 	})
-	if committed {
-		for _, key := range removed {
-			delete(entry.open, key)
+
+	for start := 0; start < len(departures); start += unmatchedStopCloseBatchSize {
+		if ctx.Err() != nil {
+			entry.loaded = false
+			return false
 		}
-	} else {
-		// The close may have committed although the client saw an error,
-		// so reload open episodes before the next poll or close trusts
-		// memory, as RecordOBAMetrics does after a failed write.
-		entry.loaded = false
+		end := start + unmatchedStopCloseBatchSize
+		if end > len(departures) {
+			end = len(departures)
+		}
+		batch := departures[start:end]
+
+		batchEpisodes := make([]*openStopEpisode, len(batch))
+		for i, dep := range batch {
+			batchEpisodes[i] = dep.episode
+		}
+
+		batchCtx, batchCancel := context.WithTimeout(ctx, writeTimeout)
+		committed := h.write(batchCtx, unmatchedStopFlushStep, publicationTags(entry.server), func(q *dbgen.Queries) error {
+			serverID, err := ensureServer(batchCtx, q, entry.server, h.resolver)
+			if err != nil {
+				return err
+			}
+			return closeDisappearedAgencyEpisodes(batchCtx, q, serverID, batchEpisodes, closeReasonAgencyRemoved)
+		})
+		batchCancel()
+
+		if !committed {
+			entry.loaded = false
+			return false
+		}
+
+		for _, dep := range batch {
+			delete(entry.open, dep.key)
+		}
 	}
-	return committed
+
+	return true
 }
 
 // ptr returns a pointer to v, for nullable query parameters.
