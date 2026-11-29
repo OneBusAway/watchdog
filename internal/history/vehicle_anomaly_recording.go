@@ -380,7 +380,10 @@ func (h *HistoryService) loadOpenVehicleEpisodes(ctx context.Context, server mod
 			vehicleID: row.ExternalVehicleID,
 			anomaly:   vehicleAnomalyType(row.AnomalyCode),
 		}
-		episode := &openVehicleEpisode{episodeID: row.VehicleAnomalyEpisodeID}
+		episode := &openVehicleEpisode{
+			episodeID:  row.VehicleAnomalyEpisodeID,
+			endpointID: row.EndpointID,
+		}
 		seedSighting(entry, key, row.ObservedAt)
 		if row.TripID != nil {
 			episode.tripID = *row.TripID
@@ -680,6 +683,7 @@ func (w *vehicleTickWriter) open(ctx context.Context, o vehicleEpisodeOpen) (*op
 	}
 	return &openVehicleEpisode{
 		episodeID:     episodeID,
+		endpointID:    w.endpoints[o.key.source],
 		tripID:        o.observation.tripID,
 		tripStartDate: o.observation.tripStartDate,
 	}, nil
@@ -942,11 +946,17 @@ func nonEmpty(s string) *string {
 	return &s
 }
 
+// vehicleAnomalyCloseBatchSize bounds how many departed episodes close in one
+// database transaction, so a server with a large backlog commits incrementally
+// without exceeding writeTimeout (#480).
+const vehicleAnomalyCloseBatchSize = 50
+
 // vehicleDeparture is one open episode closed because its server or feed left
 // the configuration.
 type vehicleDeparture struct {
-	episodeID int64
-	key       vehicleEpisodeKey
+	episodeID  int64
+	endpointID int64
+	key        vehicleEpisodeKey
 }
 
 // CloseOpenVehicleEpisodes closes the open vehicle-anomaly episodes whose
@@ -960,7 +970,9 @@ type vehicleDeparture struct {
 // server is configured: the old identity cannot match any current
 // source-keyed feed, so leaving them open would keep an episode open forever
 // beside the new one. An empty server list is never treated as a mass departure — it
-// means the remote config failed or has not loaded yet.
+// means the remote config failed or has not loaded yet. Departures are closed in
+// bounded batches, each in its own transaction with its own write timeout, so a
+// large backlog commits incrementally without timing out the whole pass (#480).
 // It returns whether any episode was closed.
 func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers []models.ObaServer) bool {
 	if h == nil || h.pool == nil || h.vehicles == nil {
@@ -991,31 +1003,38 @@ func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers [
 			configured[baseURL] = sources
 		}
 		for _, feed := range server.GtfsRTFeeds {
+			if feed.VehiclePositionURL == "" {
+				continue
+			}
 			sources[models.FeedSourceKey(feed.VehiclePositionURL)] = struct{}{}
 		}
 	}
 
 	closed := false
 	// In-memory entries first: a config refresh closes feeds that left while
-	// Watchdog was running. Each server gets its own write timeout so a
-	// large backlog or many departed servers does not time out partway (#466).
+	// Watchdog was running. Departures are closed in bounded batches, each in
+	// its own transaction with its own write timeout (#480).
 	for _, baseURL := range h.vehicles.baseURLs() {
+		if ctx.Err() != nil {
+			return closed
+		}
 		entry, ok := h.vehicles.lookup(baseURL)
 		if !ok {
 			continue
 		}
 		sources, stillConfigured := configured[baseURL]
-		serverCtx, serverCancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
-		if h.closeOpenVehicleEpisodes(serverCtx, entry, sources, stillConfigured) {
+		if h.closeOpenVehicleEpisodes(ctx, entry, sources, stillConfigured) {
 			closed = true
 		}
-		serverCancel()
 	}
 	// The in-memory registry is empty after a restart, and a server that left
 	// while Watchdog was down has no entry at all. Read the open episodes from
 	// the database so both are handled. This also retries a close that failed
 	// earlier; after a successful one there is nothing left to close.
-	loadCtx, loadCancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+	if ctx.Err() != nil {
+		return closed
+	}
+	loadCtx, loadCancel := context.WithTimeout(ctx, writeTimeout)
 	baseURLs, err := dbgen.New(h.pool).ListServerBaseURLsWithOpenVehicleAnomalies(loadCtx)
 	loadCancel()
 	if err != nil {
@@ -1023,6 +1042,9 @@ func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers [
 		return closed
 	}
 	for _, baseURL := range baseURLs {
+		if ctx.Err() != nil {
+			return closed
+		}
 		sources, stillConfigured := configured[baseURL]
 		server, ok := serverByURL[baseURL]
 		if !ok {
@@ -1037,14 +1059,19 @@ func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers [
 		}
 		// loadOpenVehicleEpisodes owns entry.open and entry.loaded, and
 		// RecordVehiclePositions takes the same lock for its own load.
-		serverCtx, serverCancel := context.WithTimeout(context.WithoutCancel(ctx), writeTimeout)
+		// Loading and closing get their own write timeouts so neither
+		// starves the other (#480).
 		entry.mu.Lock()
-		loaded := entry.loaded || h.loadOpenVehicleEpisodes(serverCtx, server, baseURL, entry)
+		loaded := entry.loaded
+		if !loaded {
+			loadServerCtx, loadServerCancel := context.WithTimeout(ctx, writeTimeout)
+			loaded = h.loadOpenVehicleEpisodes(loadServerCtx, server, baseURL, entry)
+			loadServerCancel()
+		}
 		entry.mu.Unlock()
-		if loaded && h.closeOpenVehicleEpisodes(serverCtx, entry, sources, stillConfigured) {
+		if loaded && h.closeOpenVehicleEpisodes(ctx, entry, sources, stillConfigured) {
 			closed = true
 		}
-		serverCancel()
 	}
 	return closed
 }
@@ -1053,6 +1080,8 @@ func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers [
 // not in keep, then drops the closed ones from memory. stillConfigured is
 // false for a server that left the configuration: every one of its episodes
 // is then a departure, including those of legacy endpoints with no source.
+// Departures are committed in bounded batches, each in its own transaction with
+// its own write timeout, so large backlogs commit incrementally (#480).
 func (h *HistoryService) closeOpenVehicleEpisodes(ctx context.Context, entry *serverVehicleEpisodes, keep map[string]struct{}, stillConfigured bool) bool {
 	entry.mu.Lock()
 	departures := collectVehicleDepartures(entry.open, keep, stillConfigured)
@@ -1060,25 +1089,44 @@ func (h *HistoryService) closeOpenVehicleEpisodes(ctx context.Context, entry *se
 	if len(departures) == 0 {
 		return false
 	}
-	if !h.closeDepartedVehicleEpisodes(ctx, entry.server, departures...) {
-		// The commit may have reached the database even though the client
-		// saw an error, so memory can no longer be trusted. Reload before the
-		// next close, as a failed normal write does in RecordVehiclePositions.
+
+	anyClosed := false
+	for i := 0; i < len(departures); i += vehicleAnomalyCloseBatchSize {
+		if ctx.Err() != nil {
+			break
+		}
+		end := i + vehicleAnomalyCloseBatchSize
+		if end > len(departures) {
+			end = len(departures)
+		}
+		batch := departures[i:end]
+
+		batchCtx, batchCancel := context.WithTimeout(ctx, writeTimeout)
+		ok := h.closeDepartedVehicleEpisodes(batchCtx, entry.server, batch...)
+		batchCancel()
+		if !ok {
+			// The commit may have reached the database even though the client
+			// saw an error, so memory can no longer be trusted. Reload before the
+			// next close, as a failed normal write does in RecordVehiclePositions.
+			entry.mu.Lock()
+			entry.loaded = false
+			entry.mu.Unlock()
+			return anyClosed
+		}
+		anyClosed = true
 		entry.mu.Lock()
-		entry.loaded = false
+		for _, departure := range batch {
+			delete(entry.open, departure.key)
+		}
 		entry.mu.Unlock()
-		return false
 	}
+
 	entry.mu.Lock()
-	for _, departure := range departures {
-		delete(entry.open, departure.key)
-	}
-	empty := len(entry.open) == 0
-	if empty {
+	if len(entry.open) == 0 {
 		h.vehicles.remove(utils.SanitizeServerURL(entry.server.ObaBaseURL))
 	}
 	entry.mu.Unlock()
-	return true
+	return anyClosed
 }
 
 // collectVehicleDepartures gathers the open episodes whose source is not in
@@ -1095,58 +1143,66 @@ func collectVehicleDepartures(open map[vehicleEpisodeKey]*openVehicleEpisode, ke
 				continue
 			}
 		}
-		departures = append(departures, vehicleDeparture{episodeID: episode.episodeID, key: key})
+		departures = append(departures, vehicleDeparture{
+			episodeID:  episode.episodeID,
+			endpointID: episode.endpointID,
+			key:        key,
+		})
 	}
 	sort.Slice(departures, func(i, j int) bool { return departures[i].key.less(departures[j].key) })
 	return departures
 }
 
-// closeDepartedVehicleEpisodes closes the given episodes against a synthetic
-// response of the feed that left the configuration, with the explicit close
+// closeDepartedVehicleEpisodes closes the given episodes against synthetic
+// responses of the feeds that left the configuration, with the explicit close
 // reason of a server or feed that left, and reports whether the write
-// committed. The trigger requires the closing response to come from the
-// episode's own endpoint and to be observed at or after its opening response;
-// a synthetic response satisfies both, because the feed is gone. The episodes
-// leave memory through the caller once this write commits.
+// committed. Episodes are grouped by endpoint so all departures on a feed
+// share a single closing response rather than creating one per episode (#480).
+// The trigger requires the closing response to come from the episode's own
+// endpoint and to be observed at or after its opening response; a synthetic
+// response satisfies both, because the feed is gone. The episodes leave memory
+// through the caller once this write commits.
 func (h *HistoryService) closeDepartedVehicleEpisodes(ctx context.Context, server models.ObaServer, departures ...vehicleDeparture) bool {
 	if len(departures) == 0 {
 		return true
 	}
 	return h.write(ctx, vehicleAnomalyFlushStep, serverTags(server), func(q *dbgen.Queries) error {
+		closingResponses := make(map[int64]int64)
+		now := time.Now().UTC()
 		for _, departure := range departures {
-			if err := closeVehicleDeparture(ctx, q, server, departure); err != nil {
-				return err
+			endpointID := departure.endpointID
+			if endpointID == 0 {
+				episode, err := q.GetVehicleAnomalyEpisode(ctx, departure.episodeID)
+				if err != nil {
+					return fmt.Errorf("server %q: load vehicle-anomaly episode %d: %w", server.ServerName, departure.episodeID, err)
+				}
+				endpointID = episode.VehicleAnomalyEpisodeView.EndpointID
+			}
+			closingID, ok := closingResponses[endpointID]
+			if !ok {
+				var err error
+				closingID, err = q.InsertVehiclePositionResponse(ctx, dbgen.InsertVehiclePositionResponseParams{
+					EndpointID:     endpointID,
+					ObservedAt:     now,
+					Incrementality: gtfsrt.FeedHeader_FULL_DATASET.String(),
+				})
+				if err != nil {
+					return fmt.Errorf("server %q: insert closing response for endpoint %d: %w", server.ServerName, endpointID, err)
+				}
+				closingResponses[endpointID] = closingID
+			}
+			rows, err := q.CloseVehicleAnomalyEpisode(ctx, dbgen.CloseVehicleAnomalyEpisodeParams{
+				ClosingResponseID:       closingID,
+				CloseReason:             string(closeFeedRemoved),
+				VehicleAnomalyEpisodeID: departure.episodeID,
+			})
+			if err != nil {
+				return fmt.Errorf("server %q: close vehicle-anomaly episode %d: %w", server.ServerName, departure.episodeID, err)
+			}
+			if rows != 1 {
+				return fmt.Errorf("server %q: close vehicle-anomaly episode %d: not open", server.ServerName, departure.episodeID)
 			}
 		}
 		return nil
 	})
-}
-
-// closeVehicleDeparture closes one episode whose server or feed left the
-// configuration, against a synthetic response of the feed that was open.
-func closeVehicleDeparture(ctx context.Context, q *dbgen.Queries, server models.ObaServer, departure vehicleDeparture) error {
-	episode, err := q.GetVehicleAnomalyEpisode(ctx, departure.episodeID)
-	if err != nil {
-		return fmt.Errorf("server %q: load vehicle-anomaly episode %d: %w", server.ServerName, departure.episodeID, err)
-	}
-	closingID, err := q.InsertVehiclePositionResponse(ctx, dbgen.InsertVehiclePositionResponseParams{
-		EndpointID:     episode.VehicleAnomalyEpisodeView.EndpointID,
-		ObservedAt:     time.Now().UTC(),
-		Incrementality: gtfsrt.FeedHeader_FULL_DATASET.String(),
-	})
-	if err != nil {
-		return fmt.Errorf("server %q: insert closing response of vehicle-anomaly episode %d: %w", server.ServerName, departure.episodeID, err)
-	}
-	rows, err := q.CloseVehicleAnomalyEpisode(ctx, dbgen.CloseVehicleAnomalyEpisodeParams{
-		ClosingResponseID:       closingID,
-		CloseReason:             string(closeFeedRemoved),
-		VehicleAnomalyEpisodeID: departure.episodeID,
-	})
-	if err != nil {
-		return fmt.Errorf("server %q: close vehicle-anomaly episode %d: %w", server.ServerName, departure.episodeID, err)
-	}
-	if rows != 1 {
-		return fmt.Errorf("server %q: close vehicle-anomaly episode %d: not open", server.ServerName, departure.episodeID)
-	}
-	return nil
 }

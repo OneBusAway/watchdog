@@ -108,9 +108,10 @@ type vehicleEpisodeKey struct {
 }
 
 // openVehicleEpisode is an open vehicle_anomaly_episode row held in memory,
-// with the trip of its most recent evidence.
+// with the trip of its most recent evidence and its endpoint ID.
 type openVehicleEpisode struct {
 	episodeID     int64
+	endpointID    int64
 	tripID        string
 	tripStartDate string
 }

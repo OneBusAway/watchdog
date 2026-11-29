@@ -111,6 +111,7 @@ func recordVehicles(h *HistoryService, c context.Context, server models.ObaServe
 }
 
 type storedVehicleEpisode struct {
+	id          int64
 	vehicleID   string
 	anomaly     string
 	closeReason *string
@@ -137,6 +138,7 @@ func storedVehicleEpisodes(t *testing.T, pool *pgxpool.Pool) []storedVehicleEpis
 		if err := rows.Scan(&id, &e.vehicleID, &e.anomaly, &e.closeReason); err != nil {
 			t.Fatalf("scan episode: %v", err)
 		}
+		e.id = id
 		ids = append(ids, id)
 		episodes = append(episodes, e)
 	}
@@ -728,6 +730,22 @@ func TestCollectVehicleDepartures_LegacySources(t *testing.T) {
 	}
 }
 
+// collectVehicleDepartures must preserve the open episode's endpointID so
+// closing does not issue a query to look it up (#480).
+func TestCollectVehicleDepartures_CarriesEndpointID(t *testing.T) {
+	known := models.FeedSourceKey(vehicleFeedURL)
+	open := map[vehicleEpisodeKey]*openVehicleEpisode{
+		{source: known, vehicleID: "bus-1", anomaly: anomalyInvalidCoordinate}: {episodeID: 10, endpointID: 99},
+	}
+	departures := collectVehicleDepartures(open, map[string]struct{}{}, true)
+	if len(departures) != 1 {
+		t.Fatalf("got %d departures, want 1", len(departures))
+	}
+	if departures[0].endpointID != 99 {
+		t.Errorf("departure endpointID = %d, want 99", departures[0].endpointID)
+	}
+}
+
 // seedLegacyVehicleEpisode inserts the state an upgrade leaves behind: one
 // server, an endpoint with no feed_source_key, and an open episode on it.
 func seedLegacyVehicleEpisode(t *testing.T, pool *pgxpool.Pool) {
@@ -854,5 +872,139 @@ func TestCloseOpenVehicleEpisodes_InMemoryFeedRemoved(t *testing.T) {
 
 	if episode := onlyVehicleEpisode(t, pool); episode.closeReason == nil || *episode.closeReason != string(closeFeedRemoved) {
 		t.Fatalf("after feed removed: %+v", episode)
+	}
+}
+
+// When multiple episodes on the same feed close on feed removal, they share a
+// single synthetic closing response rather than creating one per episode (#480).
+func TestCloseOpenVehicleEpisodes_SyntheticResponseReusedPerEndpoint(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0,
+		zeroCoordinates(testVehicle("bus-1", vehicleT0)),
+		zeroCoordinates(testVehicle("bus-2", vehicleT0)),
+	))
+
+	serverNoFeeds := vehicleServer
+	serverNoFeeds.GtfsRTFeeds = nil
+	if !h.CloseOpenVehicleEpisodes(ctx, []models.ObaServer{serverNoFeeds}) {
+		t.Fatal("did not close episodes when feed was removed")
+	}
+
+	rows, err := pool.Query(ctx, `
+		SELECT e.close_reason, e.closing_response_id
+		FROM vehicle_anomaly_episode e
+		JOIN vehicle_entity v ON v.vehicle_entity_id = e.vehicle_entity_id
+		ORDER BY v.external_vehicle_id`)
+	if err != nil {
+		t.Fatalf("query closed episodes: %v", err)
+	}
+	defer rows.Close()
+
+	var closingIDs []int64
+	for rows.Next() {
+		var reason *string
+		var closingID *int64
+		if err := rows.Scan(&reason, &closingID); err != nil {
+			t.Fatalf("scan closed episode: %v", err)
+		}
+		if reason == nil || *reason != string(closeFeedRemoved) {
+			t.Fatalf("closeReason = %v, want feed_removed", reason)
+		}
+		if closingID == nil {
+			t.Fatal("closingResponseID is nil")
+		}
+		closingIDs = append(closingIDs, *closingID)
+	}
+	if len(closingIDs) != 2 {
+		t.Fatalf("got %d closed episodes, want 2", len(closingIDs))
+	}
+	if closingIDs[0] != closingIDs[1] {
+		t.Fatalf("episodes on same endpoint closed with different synthetic responses: %d vs %d", closingIDs[0], closingIDs[1])
+	}
+}
+
+// Feeds with empty vehicle-position URLs must be skipped and not treated as
+// configured sources (#480).
+func TestCloseOpenVehicleEpisodes_EmptyVehiclePositionURLIgnored(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0, zeroCoordinates(testVehicle("bus-1", vehicleT0))))
+
+	serverWithEmptyFeed := vehicleServer
+	serverWithEmptyFeed.GtfsRTFeeds = []models.GtfsRTFeed{
+		{TripUpdateURL: "https://example.com/tu", VehiclePositionURL: ""},
+	}
+	// The vehicle position feed was removed, only a trip update feed remains.
+	// The episode must close as feed_removed.
+	if !h.CloseOpenVehicleEpisodes(ctx, []models.ObaServer{serverWithEmptyFeed}) {
+		t.Fatal("did not close episode when vehicle feed was replaced by trip-update-only feed")
+	}
+
+	if episode := onlyVehicleEpisode(t, pool); episode.closeReason == nil || *episode.closeReason != string(closeFeedRemoved) {
+		t.Fatalf("after replacement: %+v", episode)
+	}
+}
+
+// A canceled context must stop CloseOpenVehicleEpisodes without processing
+// or closing episodes (#480).
+func TestCloseOpenVehicleEpisodes_CanceledContextStopsPromptly(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0, zeroCoordinates(testVehicle("bus-1", vehicleT0))))
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel() // pre-canceled
+
+	serverNoFeeds := vehicleServer
+	serverNoFeeds.GtfsRTFeeds = nil
+	if h.CloseOpenVehicleEpisodes(canceledCtx, []models.ObaServer{serverNoFeeds}) {
+		t.Fatal("expected CloseOpenVehicleEpisodes to return false on pre-canceled context")
+	}
+	if episode := onlyVehicleEpisode(t, pool); episode.closeReason != nil {
+		t.Fatalf("canceled context closed an episode: %+v", episode)
+	}
+}
+
+// When a departure has endpointID == 0 (e.g. from an unpopulated legacy struct),
+// closeDepartedVehicleEpisodes falls back to looking up the episode to find its endpoint ID (#480).
+func TestCloseDepartedVehicleEpisodes_FallbackLookupWhenEndpointIDZero(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	seedLegacyVehicleEpisode(t, pool)
+	episodes := storedVehicleEpisodes(t, pool)
+	if len(episodes) != 1 {
+		t.Fatalf("want 1 seeded episode, got %d", len(episodes))
+	}
+
+	if !h.closeDepartedVehicleEpisodes(ctx, vehicleServer, vehicleDeparture{episodeID: episodes[0].id, endpointID: 0}) {
+		t.Fatal("closeDepartedVehicleEpisodes failed with endpointID: 0")
+	}
+
+	if episode := onlyVehicleEpisode(t, pool); episode.closeReason == nil || *episode.closeReason != string(closeFeedRemoved) {
+		t.Fatalf("episode did not close with feed_removed: %+v", episode)
+	}
+}
+
+// Departures are committed in bounded batches of 50. When closing more than 50
+// episodes, each batch commits incrementally (#480).
+func TestCloseOpenVehicleEpisodes_Batching(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	vehicles := make([]remoteGtfs.Vehicle, 52)
+	for i := 0; i < 52; i++ {
+		vehicles[i] = zeroCoordinates(testVehicle(fmt.Sprintf("bus-%d", i), vehicleT0))
+	}
+	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0, vehicles...))
+
+	serverNoFeeds := vehicleServer
+	serverNoFeeds.GtfsRTFeeds = nil
+	if !h.CloseOpenVehicleEpisodes(ctx, []models.ObaServer{serverNoFeeds}) {
+		t.Fatal("did not close episodes across batch boundary")
+	}
+
+	episodes := storedVehicleEpisodes(t, pool)
+	if len(episodes) != 52 {
+		t.Fatalf("got %d episodes, want 52", len(episodes))
+	}
+	for _, ep := range episodes {
+		if ep.closeReason == nil || *ep.closeReason != string(closeFeedRemoved) {
+			t.Fatalf("episode %+v did not close with feed_removed", ep)
+		}
 	}
 }
