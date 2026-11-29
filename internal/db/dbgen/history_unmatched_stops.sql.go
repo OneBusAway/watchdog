@@ -416,6 +416,41 @@ func (q *Queries) ListOpenUnmatchedStopEpisodesForServer(ctx context.Context, no
 	return items, nil
 }
 
+const listRemovedServersWithOpenUnmatchedStops = `-- name: ListRemovedServersWithOpenUnmatchedStops :many
+SELECT DISTINCT srv.normalized_base_url, srv.display_name
+FROM unmatched_stop_episode e
+JOIN agency a ON a.agency_id = e.agency_id
+JOIN onebusaway_server srv ON srv.server_id = a.server_id
+WHERE e.closing_response_agency_id IS NULL
+  AND srv.normalized_base_url <> ALL($1::text[])
+ORDER BY srv.normalized_base_url
+`
+
+type ListRemovedServersWithOpenUnmatchedStopsRow struct {
+	NormalizedBaseUrl string
+	DisplayName       string
+}
+
+func (q *Queries) ListRemovedServersWithOpenUnmatchedStops(ctx context.Context, configuredUrls []string) ([]ListRemovedServersWithOpenUnmatchedStopsRow, error) {
+	rows, err := q.db.Query(ctx, listRemovedServersWithOpenUnmatchedStops, configuredUrls)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListRemovedServersWithOpenUnmatchedStopsRow
+	for rows.Next() {
+		var i ListRemovedServersWithOpenUnmatchedStopsRow
+		if err := rows.Scan(&i.NormalizedBaseUrl, &i.DisplayName); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const saveUnmatchedStopLastReported = `-- name: SaveUnmatchedStopLastReported :exec
 UPDATE unmatched_stop_episode e
 SET last_reported_at = v.last_reported_at

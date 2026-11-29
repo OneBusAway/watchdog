@@ -615,6 +615,34 @@ func (h *HistoryService) ReconcileConfiguredAgencies(ctx context.Context, server
 	h.closeRemovedAgenciesLocked(ctx, entry, keep)
 }
 
+// ReconcileRemovedServers closes persisted episodes for servers that were
+// removed while Watchdog was down and so have no in-memory history entry.
+func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []models.ObaServer) {
+	if h == nil || h.pool == nil || len(servers) == 0 {
+		return
+	}
+	configuredURLs := make([]string, 0, len(servers))
+	for _, server := range servers {
+		if baseURL := utils.SanitizeServerURL(server.ObaBaseURL); baseURL != "" {
+			configuredURLs = append(configuredURLs, baseURL)
+		}
+	}
+	if len(configuredURLs) == 0 {
+		return
+	}
+	removed, err := dbgen.New(h.pool).ListRemovedServersWithOpenUnmatchedStops(ctx, configuredURLs)
+	if err != nil {
+		reportWriteFailure(h.logger, unmatchedStopLoadStep, writeTags{}, fmt.Errorf("list removed servers with open unmatched-stop episodes: %w", err))
+		return
+	}
+	for _, server := range removed {
+		h.ReconcileConfiguredAgencies(ctx, models.ObaServer{
+			ObaBaseURL: server.NormalizedBaseUrl,
+			ServerName: server.DisplayName,
+		}, nil)
+	}
+}
+
 // closeRemovedAgenciesLocked closes entry's open episodes whose agency is not
 // in keep, each against its agency's last complete observation. Entry must be
 // locked and loaded. Episodes whose close write fails stay in memory so the

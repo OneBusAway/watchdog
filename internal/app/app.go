@@ -62,6 +62,9 @@ type Application struct {
 	// unfinished work from the previous tick. collectOnce takes it with
 	// TryLock and skips the tick when it is already held.
 	collectMu sync.Mutex
+	// historyStartupPending is set before collection starts if remote config
+	// is unavailable. The first valid refresh handles it under collectMu.
+	historyStartupPending bool
 	// collectStart is the round-robin start offset into the collection
 	// targets. Each cycle admits targets starting from this offset and then
 	// advances it, so a shared cycle deadline cannot persistently starve
