@@ -442,7 +442,7 @@ func TestRuleVersion_CreatedOnceAndOnChange(t *testing.T) {
 		WHERE t.anomaly_code = 'stale_source_timestamp'`).Scan(&name, &seconds); err != nil {
 		t.Fatalf("read stale rule: %v", err)
 	}
-	if name != "logic 2, stale > 150s" || seconds == nil || *seconds != 150 {
+	if name != "logic 3, stale > 150s" || seconds == nil || *seconds != 150 {
 		t.Fatalf("stale rule = %q, %v", name, seconds)
 	}
 

@@ -661,6 +661,24 @@ func TestGetEpisodeCounts_EpisodeTypeOnly(t *testing.T) {
 	if it["episode_type"] != "unmatched_stop" || int64(it["opened"].(float64)) != 1 {
 		t.Errorf("unexpected item: %+v", it)
 	}
+
+	// episode_type=invalid_timestamp alone
+	rec = doGet(t, router, "/v1/episode-counts?from=2026-10-17T00:00:00Z&to=2026-10-24T00:00:00Z&episode_type=invalid_timestamp", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	json.Unmarshal(rec.Body.Bytes(), &body)
+	if body["episode_type"] != "invalid_timestamp" {
+		t.Errorf("episode_type = %v, want invalid_timestamp", body["episode_type"])
+	}
+	items = body["items"].([]any)
+	if len(items) != 1 {
+		t.Fatalf("len(items) = %d, want 1", len(items))
+	}
+	it = items[0].(map[string]any)
+	if it["episode_type"] != "invalid_timestamp" || int64(it["opened"].(float64)) != 0 {
+		t.Errorf("unexpected item: %+v", it)
+	}
 }
 
 func TestGetEpisodeCounts_GroupLinks(t *testing.T) {

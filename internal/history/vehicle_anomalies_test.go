@@ -357,3 +357,34 @@ func TestVehicle_StaleResponseIgnored(t *testing.T) {
 		t.Fatalf("an older anomalous response opened %+v after a newer one", plan)
 	}
 }
+
+func TestDefaultRuleLogicVersion(t *testing.T) {
+	cases := []struct {
+		anomaly vehicleAnomalyType
+		want    int32
+	}{
+		{anomalyStaleSourceTimestamp, 3},
+		{anomalyInvalidCoordinate, 1},
+		{anomalyStoppedOutOfBounds, 1},
+		{anomalyInvalidTimestamp, 1},
+		{vehicleAnomalyType("unknown"), 1},
+	}
+	for _, tc := range cases {
+		if got := defaultRuleLogicVersion(tc.anomaly); got != tc.want {
+			t.Errorf("defaultRuleLogicVersion(%q) = %d, want %d", tc.anomaly, got, tc.want)
+		}
+	}
+}
+
+func TestHistoryService_LogicVersion(t *testing.T) {
+	h := &HistoryService{}
+	if got := h.logicVersion(anomalyInvalidTimestamp); got != 1 {
+		t.Errorf("h.logicVersion = %d, want 1", got)
+	}
+	h.ruleLogicVersion = func(anomaly vehicleAnomalyType) int32 {
+		return 42
+	}
+	if got := h.logicVersion(anomalyInvalidTimestamp); got != 42 {
+		t.Errorf("h.logicVersion override = %d, want 42", got)
+	}
+}
