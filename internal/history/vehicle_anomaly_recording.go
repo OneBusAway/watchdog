@@ -1093,6 +1093,8 @@ func (h *HistoryService) closeOpenVehicleEpisodes(ctx context.Context, entry *se
 		return false
 	}
 
+	closingResponses := make(map[int64]int64)
+	closedAt := time.Now().UTC()
 	anyClosed := false
 	for i := 0; i < len(departures); i += vehicleAnomalyCloseBatchSize {
 		if ctx.Err() != nil {
@@ -1105,7 +1107,7 @@ func (h *HistoryService) closeOpenVehicleEpisodes(ctx context.Context, entry *se
 		batch := departures[i:end]
 
 		batchCtx, batchCancel := context.WithTimeout(ctx, writeTimeout)
-		ok := h.closeDepartedVehicleEpisodes(batchCtx, entry.server, batch...)
+		ok := h.closeDepartedVehicleEpisodes(batchCtx, entry.server, closingResponses, closedAt, batch...)
 		batchCancel()
 		if !ok {
 			// The commit may have reached the database even though the client
@@ -1161,17 +1163,24 @@ func collectVehicleDepartures(open map[vehicleEpisodeKey]*openVehicleEpisode, ke
 // reason of a server or feed that left, and reports whether the write
 // committed. Episodes are grouped by endpoint so all departures on a feed
 // share a single closing response rather than creating one per episode (#480).
-// The trigger requires the closing response to come from the episode's own
-// endpoint and to be observed at or after its opening response; a synthetic
-// response satisfies both, because the feed is gone. The episodes leave memory
-// through the caller once this write commits.
-func (h *HistoryService) closeDepartedVehicleEpisodes(ctx context.Context, server models.ObaServer, departures ...vehicleDeparture) bool {
+// When closingResponses and closedAt are provided, synthetic responses are
+// reused across batches (#490). The trigger requires the closing response
+// to come from the episode's own endpoint and to be observed at or after its
+// opening response; a synthetic response satisfies both, because the feed is gone.
+// The episodes leave memory through the caller once this write commits.
+func (h *HistoryService) closeDepartedVehicleEpisodes(ctx context.Context, server models.ObaServer, closingResponses map[int64]int64, closedAt time.Time, departures ...vehicleDeparture) bool {
 	if len(departures) == 0 {
 		return true
 	}
-	return h.write(ctx, vehicleAnomalyFlushStep, serverTags(server), func(q *dbgen.Queries) error {
-		closingResponses := make(map[int64]int64)
-		now := time.Now().UTC()
+	if closedAt.IsZero() {
+		closedAt = time.Now().UTC()
+	}
+	batchResponses := make(map[int64]int64, len(closingResponses))
+	for k, v := range closingResponses {
+		batchResponses[k] = v
+	}
+
+	ok := h.write(ctx, vehicleAnomalyFlushStep, serverTags(server), func(q *dbgen.Queries) error {
 		for _, departure := range departures {
 			endpointID := departure.endpointID
 			if endpointID == 0 {
@@ -1181,18 +1190,18 @@ func (h *HistoryService) closeDepartedVehicleEpisodes(ctx context.Context, serve
 				}
 				endpointID = episode.VehicleAnomalyEpisodeView.EndpointID
 			}
-			closingID, ok := closingResponses[endpointID]
+			closingID, ok := batchResponses[endpointID]
 			if !ok {
 				var err error
 				closingID, err = q.InsertVehiclePositionResponse(ctx, dbgen.InsertVehiclePositionResponseParams{
 					EndpointID:     endpointID,
-					ObservedAt:     now,
+					ObservedAt:     closedAt,
 					Incrementality: gtfsrt.FeedHeader_FULL_DATASET.String(),
 				})
 				if err != nil {
 					return fmt.Errorf("server %q: insert closing response for endpoint %d: %w", server.ServerName, endpointID, err)
 				}
-				closingResponses[endpointID] = closingID
+				batchResponses[endpointID] = closingID
 			}
 			rows, err := q.CloseVehicleAnomalyEpisode(ctx, dbgen.CloseVehicleAnomalyEpisodeParams{
 				ClosingResponseID:       closingID,
@@ -1208,4 +1217,10 @@ func (h *HistoryService) closeDepartedVehicleEpisodes(ctx context.Context, serve
 		}
 		return nil
 	})
+	if ok && closingResponses != nil {
+		for k, v := range batchResponses {
+			closingResponses[k] = v
+		}
+	}
+	return ok
 }
