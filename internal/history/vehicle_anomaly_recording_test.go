@@ -1048,7 +1048,7 @@ func TestCloseDepartedVehicleEpisodes_FallbackLookupWhenEndpointIDZero(t *testin
 		t.Fatalf("want 1 seeded episode, got %d", len(episodes))
 	}
 
-	if !h.closeDepartedVehicleEpisodes(ctx, vehicleServer, vehicleDeparture{episodeID: episodes[0].id, endpointID: 0}) {
+	if !h.closeDepartedVehicleEpisodes(ctx, vehicleServer, nil, time.Time{}, vehicleDeparture{episodeID: episodes[0].id, endpointID: 0}) {
 		t.Fatal("closeDepartedVehicleEpisodes failed with endpointID: 0")
 	}
 
@@ -1058,7 +1058,8 @@ func TestCloseDepartedVehicleEpisodes_FallbackLookupWhenEndpointIDZero(t *testin
 }
 
 // Departures are committed in bounded batches of 50. When closing more than 50
-// episodes, each batch commits incrementally (#480).
+// episodes, each batch commits incrementally (#480) and all batches share one
+// synthetic closing response per endpoint (#490).
 func TestCloseOpenVehicleEpisodes_Batching(t *testing.T) {
 	h, pool, _ := newCountedHistory(t)
 	vehicles := make([]remoteGtfs.Vehicle, 52)
@@ -1081,5 +1082,46 @@ func TestCloseOpenVehicleEpisodes_Batching(t *testing.T) {
 		if ep.closeReason == nil || *ep.closeReason != string(closeFeedRemoved) {
 			t.Fatalf("episode %+v did not close with feed_removed", ep)
 		}
+	}
+
+	rows, err := pool.Query(ctx, `
+		SELECT e.vehicle_anomaly_episode_id, e.closing_response_id, r.observed_at
+		FROM vehicle_anomaly_episode e
+		JOIN vehicle_position_response r ON r.vehicle_position_response_id = e.closing_response_id
+		ORDER BY e.vehicle_anomaly_episode_id`)
+	if err != nil {
+		t.Fatalf("query closed episodes: %v", err)
+	}
+	defer rows.Close()
+
+	var sharedClosingID *int64
+	var sharedObservedAt *time.Time
+	countEpisodes := 0
+	for rows.Next() {
+		var epID int64
+		var closingID int64
+		var observedAt time.Time
+		if err := rows.Scan(&epID, &closingID, &observedAt); err != nil {
+			t.Fatalf("scan episode: %v", err)
+		}
+		countEpisodes++
+		if sharedClosingID == nil {
+			sharedClosingID = &closingID
+			sharedObservedAt = &observedAt
+		} else {
+			if closingID != *sharedClosingID {
+				t.Fatalf("episode %d closed with response %d, want shared %d", epID, closingID, *sharedClosingID)
+			}
+			if !observedAt.Equal(*sharedObservedAt) {
+				t.Fatalf("episode %d closed_at = %v, want shared %v", epID, observedAt, *sharedObservedAt)
+			}
+		}
+	}
+	if countEpisodes != 52 {
+		t.Fatalf("got %d closed episodes, want 52", countEpisodes)
+	}
+
+	if totalResponses := count(t, pool, "vehicle_position_response"); totalResponses != 2 {
+		t.Errorf("total responses = %d, want 2", totalResponses)
 	}
 }
