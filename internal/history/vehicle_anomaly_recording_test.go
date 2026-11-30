@@ -11,6 +11,7 @@ import (
 	gtfsrt "github.com/OneBusAway/go-gtfs/proto"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
@@ -645,6 +646,83 @@ func TestRecordVehiclePositions_EvidenceCarriesComputedSpeed(t *testing.T) {
 	}
 	if s := got["bus-2"]; s[0] != nil || s[1] != nil {
 		t.Errorf("bus-2 has no computed speed but got %v, %v", s[0], s[1])
+	}
+}
+
+func TestRecordVehiclePositions_EvidenceCarriesFeedEntityID(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	attributor := metrics.NewVehicleAttributor(vehicleServer, nil, nil)
+	snapshot := &models.RealtimeData{
+		ObservationAt: vehicleT0,
+		Vehicles: []models.RealtimeVehicle{
+			{
+				Vehicle:      zeroCoordinates(testVehicle("bus-1", vehicleT0)),
+				FeedID:       "0",
+				FeedEntityID: "entity-bus-1",
+			},
+			{
+				Vehicle:      zeroCoordinates(testVehicle("bus-2", vehicleT0)),
+				FeedID:       "0",
+				FeedEntityID: "",
+			},
+		},
+		Feeds: []models.RealtimeFeed{{
+			FeedID:             "0",
+			FeedURL:            utils.SanitizeServerURL(vehicleFeedURL),
+			FullDataset:        true,
+			SourceKey:          models.FeedSourceKey(vehicleFeedURL),
+			ReportedVehicleIDs: map[string]struct{}{"bus-1": {}, "bus-2": {}},
+		}},
+	}
+
+	h.RecordVehiclePositions(ctx, vehicleServer, snapshot, attributor, testBoxes(vehicleServer), nil)
+
+	rows, err := pool.Query(ctx, `
+		SELECT v.external_vehicle_id, pe.vehicle_position_evidence_id, pe.feed_entity_id
+		FROM vehicle_position_evidence pe
+		JOIN vehicle_entity v ON v.vehicle_entity_id = pe.vehicle_entity_id
+		ORDER BY v.external_vehicle_id`)
+	if err != nil {
+		t.Fatalf("read evidence: %v", err)
+	}
+	defer rows.Close()
+	type evResult struct {
+		id           int64
+		feedEntityID *string
+	}
+	got := map[string]evResult{}
+	for rows.Next() {
+		var extID string
+		var evID int64
+		var feedEntityID *string
+		if err := rows.Scan(&extID, &evID, &feedEntityID); err != nil {
+			t.Fatalf("scan evidence: %v", err)
+		}
+		got[extID] = evResult{id: evID, feedEntityID: feedEntityID}
+	}
+	if r, ok := got["bus-1"]; !ok || r.feedEntityID == nil || *r.feedEntityID != "entity-bus-1" {
+		t.Errorf("bus-1 feed_entity_id = %v; want entity-bus-1", r.feedEntityID)
+	}
+	if r, ok := got["bus-2"]; !ok || r.feedEntityID != nil {
+		t.Errorf("bus-2 feed_entity_id = %v; want nil", r.feedEntityID)
+	}
+
+	// Verify that GetVehiclePositionEvidence (the query backing E27 /v1/vehicle-position-evidence)
+	// returns the populated and null feed_entity_id values.
+	q := dbgen.New(pool)
+	apiRows, err := q.GetVehiclePositionEvidence(ctx, []int64{got["bus-1"].id, got["bus-2"].id})
+	if err != nil {
+		t.Fatalf("GetVehiclePositionEvidence: %v", err)
+	}
+	byID := map[int64]*string{}
+	for _, row := range apiRows {
+		byID[row.VehiclePositionEvidenceID] = row.FeedEntityID
+	}
+	if id := byID[got["bus-1"].id]; id == nil || *id != "entity-bus-1" {
+		t.Errorf("bus-1 API row feed_entity_id = %v; want entity-bus-1", id)
+	}
+	if id := byID[got["bus-2"].id]; id != nil {
+		t.Errorf("bus-2 API row feed_entity_id = %v; want nil", id)
 	}
 }
 
