@@ -302,3 +302,141 @@ func TestRetention_Batches(t *testing.T) {
 		t.Errorf("unmatched_stop_episode rows left = %d, want 0", got)
 	}
 }
+
+func (f *retentionFixture) staticVersion(serverID int64, publishedAt time.Time, serverScoped bool) int64 {
+	f.t.Helper()
+	return f.id(`INSERT INTO gtfs_static_version (server_id, published_at, server_scoped)
+		VALUES ($1, $2, $3) RETURNING gtfs_static_version_id`, serverID, publishedAt, serverScoped)
+}
+
+func (f *retentionFixture) boundingBox(versionID, serverID int64) int64 {
+	f.t.Helper()
+	return f.id(`INSERT INTO bounding_box_version
+		(gtfs_static_version_id, server_id, minimum_latitude, maximum_latitude, minimum_longitude, maximum_longitude)
+		VALUES ($1, $2, 47, 48, -123, -122) RETURNING bounding_box_version_id`, versionID, serverID)
+}
+
+// stopMetadata links the stop episode to a new metadata row on the static
+// version, assigned to the S2 cell.
+func (f *retentionFixture) stopMetadata(episodeID, versionID int64, cellID string) int64 {
+	f.t.Helper()
+	f.exec(`INSERT INTO cluster_scheme (scheme_version, s2_level, station_grouping, description)
+		VALUES ('test', 13, 'none', 'test') ON CONFLICT DO NOTHING`)
+	f.exec(`INSERT INTO s2_cell (scheme_version, cell_id, cell_level, center_latitude, center_longitude)
+		VALUES ('test', $1, 13, 47.6, -122.3) ON CONFLICT DO NOTHING`, cellID)
+	metadataID := f.id(`INSERT INTO stop_metadata_version (gtfs_static_version_id, agency_id, reported_stop_id, static_stop_found)
+		SELECT $2, agency_id, reported_stop_id, FALSE FROM unmatched_stop_episode WHERE unmatched_stop_episode_id = $1
+		RETURNING stop_metadata_version_id`, episodeID, versionID)
+	f.exec(`INSERT INTO unmatched_stop_episode_metadata (unmatched_stop_episode_id, reported_stop_id, agency_id, stop_metadata_version_id)
+		SELECT unmatched_stop_episode_id, reported_stop_id, agency_id, $2 FROM unmatched_stop_episode WHERE unmatched_stop_episode_id = $1`,
+		episodeID, metadataID)
+	f.exec(`INSERT INTO stop_cluster_assignment (stop_metadata_version_id, scheme_version, cell_id) VALUES ($1, 'test', $2)`,
+		metadataID, cellID)
+	return metadataID
+}
+
+func TestRetention_Unreferenced(t *testing.T) {
+	f := newRetentionFixture(t)
+
+	// A removed server whose only episodes expire: everything under it
+	// except its onebusaway_server row goes.
+	removed := f.server(removedBaseURL)
+	removedAgency := f.agency(removed, "gone")
+	removedVersion := f.staticVersion(removed, daysAgo(200), true)
+	removedSource := f.id(`INSERT INTO static_gtfs_source (server_id, normalized_source_url)
+		VALUES ($1, 'https://removed.example.com/gtfs.zip') RETURNING source_id`, removed)
+	f.exec(`INSERT INTO gtfs_static_version_source (gtfs_static_version_id, source_id, source_content_sha256)
+		VALUES ($1, $2, repeat('a', 64))`, removedVersion, removedSource)
+	f.exec(`INSERT INTO gtfs_static_version_agency (gtfs_static_version_id, agency_id) VALUES ($1, $2)`, removedVersion, removedAgency)
+	removedEpisode := f.stopEpisode(removedAgency, "gone-stop", daysAgo(150), ptr(daysAgo(120)), daysAgo(120))
+	removedStop := f.id("SELECT reported_stop_id FROM unmatched_stop_episode WHERE unmatched_stop_episode_id = $1", removedEpisode)
+	removedMetadata := f.stopMetadata(removedEpisode, removedVersion, "cell-gone")
+	removedEndpoint := f.endpoint(removed, "https://removed.example.com/vehicles")
+	removedVehicleEpisode := f.vehicleEpisode(removedEndpoint, "gone-bus", daysAgo(150), ptr(daysAgo(120)), daysAgo(130))
+	removedVehicle := f.id("SELECT vehicle_entity_id FROM vehicle_anomaly_episode WHERE vehicle_anomaly_episode_id = $1", removedVehicleEpisode)
+
+	// A configured server with one kept and one expired episode.
+	configured := f.server(configuredBaseURL)
+	agencyA := f.agency(configured, "A")
+	agencyB := f.agency(configured, "B")
+	referencedVersion := f.staticVersion(configured, daysAgo(300), true)
+	unreferencedVersion := f.staticVersion(configured, daysAgo(250), true)
+	unreferencedBox := f.boundingBox(unreferencedVersion, configured)
+	currentVersion := f.staticVersion(configured, daysAgo(30), true)
+	currentBox := f.boundingBox(currentVersion, configured)
+
+	kept := f.stopEpisode(agencyA, "kept-stop", daysAgo(100), ptr(daysAgo(10)), daysAgo(10))
+	keptMetadata := f.stopMetadata(kept, referencedVersion, "cell-kept")
+	expired := f.stopEpisode(agencyA, "expired-stop", daysAgo(150), ptr(daysAgo(120)), daysAgo(120))
+	expiredMetadata := f.stopMetadata(expired, referencedVersion, "cell-expired")
+	idleStop := f.id(`INSERT INTO reported_stop (agency_id, oba_stop_id) VALUES ($1, 'idle') RETURNING reported_stop_id`, agencyA)
+
+	// The kept episode's opening response also carries agency B's row,
+	// which nothing references. It must stay with its response.
+	keptFirst := f.id("SELECT first_response_agency_id FROM unmatched_stop_episode WHERE unmatched_stop_episode_id = $1", kept)
+	siblingRow := f.id(`INSERT INTO onebusaway_metrics_response_agency (response_id, agency_id, response_complete)
+		SELECT response_id, $2, TRUE FROM onebusaway_metrics_response_agency WHERE response_agency_id = $1
+		RETURNING response_agency_id`, keptFirst, agencyB)
+	oldUnreferenced := f.responseAgency(agencyB, daysAgo(100))
+	recentUnreferenced := f.responseAgency(agencyB, daysAgo(5))
+
+	counts := f.run(configuredServers, retentionBatchSize)
+
+	for _, c := range []struct {
+		name, table, column string
+		id                  int64
+		want                bool
+	}{
+		{"removed server row", "onebusaway_server", "server_id", removed, true},
+		{"removed agency", "agency", "agency_id", removedAgency, false},
+		{"removed reported stop", "reported_stop", "reported_stop_id", removedStop, false},
+		{"removed metadata", "stop_metadata_version", "stop_metadata_version_id", removedMetadata, false},
+		{"removed static version", "gtfs_static_version", "gtfs_static_version_id", removedVersion, false},
+		{"removed static version's source link", "gtfs_static_version_source", "gtfs_static_version_id", removedVersion, false},
+		{"removed static version's agency link", "gtfs_static_version_agency", "gtfs_static_version_id", removedVersion, false},
+		{"removed static source", "static_gtfs_source", "source_id", removedSource, false},
+		{"removed vehicle", "vehicle_entity", "vehicle_entity_id", removedVehicle, false},
+		{"removed endpoint", "vehicle_position_endpoint", "endpoint_id", removedEndpoint, false},
+
+		{"configured agency", "agency", "agency_id", agencyA, true},
+		{"configured server's idle reported stop", "reported_stop", "reported_stop_id", idleStop, true},
+		{"kept episode's metadata", "stop_metadata_version", "stop_metadata_version_id", keptMetadata, true},
+		{"expired episode's metadata", "stop_metadata_version", "stop_metadata_version_id", expiredMetadata, false},
+		{"expired episode's cluster assignment", "stop_cluster_assignment", "stop_metadata_version_id", expiredMetadata, false},
+		{"version referenced by metadata", "gtfs_static_version", "gtfs_static_version_id", referencedVersion, true},
+		{"unreferenced older version", "gtfs_static_version", "gtfs_static_version_id", unreferencedVersion, false},
+		{"unreferenced older version's box", "bounding_box_version", "bounding_box_version_id", unreferencedBox, false},
+		{"current version", "gtfs_static_version", "gtfs_static_version_id", currentVersion, true},
+		{"current version's box", "bounding_box_version", "bounding_box_version_id", currentBox, true},
+
+		{"referenced response's sibling agency row", "onebusaway_metrics_response_agency", "response_agency_id", siblingRow, true},
+		{"old unreferenced response", "onebusaway_metrics_response_agency", "response_agency_id", oldUnreferenced, false},
+		{"recent unreferenced response", "onebusaway_metrics_response_agency", "response_agency_id", recentUnreferenced, true},
+	} {
+		if got := f.exists(c.table, c.column, c.id); got != c.want {
+			t.Errorf("%s: exists = %v, want %v", c.name, got, c.want)
+		}
+	}
+
+	var cells []string
+	rows, err := f.pool.Query(context.Background(), "SELECT cell_id FROM s2_cell ORDER BY cell_id")
+	if err != nil {
+		t.Fatalf("list s2 cells: %v", err)
+	}
+	for rows.Next() {
+		var cell string
+		if err := rows.Scan(&cell); err != nil {
+			t.Fatalf("scan s2 cell: %v", err)
+		}
+		cells = append(cells, cell)
+	}
+	if len(cells) != 1 || cells[0] != "cell-kept" {
+		t.Errorf("s2 cells left = %v, want [cell-kept]", cells)
+	}
+	if got := count(t, f.pool, "vehicle_position_response"); got != 0 {
+		t.Errorf("vehicle_position_response rows left = %d, want 0", got)
+	}
+	if counts.rows["s2_cell"] != 2 {
+		t.Errorf("counted s2_cell deletions = %d, want 2", counts.rows["s2_cell"])
+	}
+}

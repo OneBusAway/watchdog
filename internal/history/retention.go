@@ -68,7 +68,10 @@ func (c *retentionCounts) merge(other retentionCounts) {
 
 func runRetention(ctx context.Context, db txBeginner, window retentionWindow) (retentionCounts, error) {
 	var counts retentionCounts
-	err := deleteExpiredEpisodes(ctx, db, window, &counts)
+	if err := deleteExpiredEpisodes(ctx, db, window, &counts); err != nil {
+		return counts, err
+	}
+	err := deleteUnreferenced(ctx, db, window, &counts)
 	return counts, err
 }
 
@@ -188,6 +191,116 @@ func deleteExpiredTripEpisodes(ctx context.Context, q *dbgen.Queries, window ret
 	return len(ids), nil
 }
 
+type unreferencedStep func(context.Context, *dbgen.Queries, retentionWindow, *retentionCounts) error
+
+func deleteUnreferenced(ctx context.Context, db txBeginner, window retentionWindow, counts *retentionCounts) error {
+	steps := []unreferencedStep{
+		deleteUnreferencedResponses,
+		deleteUnlinkedMetadata,
+		deleteUnreferencedStatic,
+		deleteUnreferencedIdentities,
+		deleteUnreferencedS2Cells,
+	}
+	for _, step := range steps {
+		var local retentionCounts
+		txCtx, cancel := context.WithTimeout(ctx, retentionTxTimeout)
+		err := runInTx(txCtx, db, func(q *dbgen.Queries) error {
+			return step(txCtx, q, window, &local)
+		})
+		cancel()
+		if err != nil {
+			return err
+		}
+		counts.merge(local)
+	}
+	return nil
+}
+
+type deletion struct {
+	table string
+	run   func() (int64, error)
+}
+
+func runDeletions(counts *retentionCounts, deletions ...deletion) error {
+	for _, d := range deletions {
+		n, err := d.run()
+		if err != nil {
+			return wrapRetention("delete unreferenced "+d.table, err)
+		}
+		counts.add(d.table, n)
+	}
+	return nil
+}
+
+func deleteUnreferencedResponses(ctx context.Context, q *dbgen.Queries, window retentionWindow, counts *retentionCounts) error {
+	return runDeletions(counts,
+		deletion{"onebusaway_metrics_response_agency", func() (int64, error) {
+			return q.DeleteUnreferencedOBAMetricsResponseAgencies(ctx, window.cutoff)
+		}},
+		deletion{"onebusaway_metrics_response", func() (int64, error) {
+			return q.DeleteUnreferencedOBAMetricsResponses(ctx, window.cutoff)
+		}},
+		deletion{"vehicle_position_response", func() (int64, error) {
+			return q.DeleteUnreferencedVehiclePositionResponses(ctx, window.cutoff)
+		}},
+	)
+}
+
+func deleteUnlinkedMetadata(ctx context.Context, q *dbgen.Queries, _ retentionWindow, counts *retentionCounts) error {
+	return runDeletions(counts,
+		deletion{"stop_cluster_assignment", func() (int64, error) { return q.DeleteUnlinkedStopClusterAssignments(ctx) }},
+		deletion{"stop_metadata_version", func() (int64, error) { return q.DeleteUnlinkedStopMetadataVersions(ctx) }},
+		deletion{"trip_metadata_version", func() (int64, error) { return q.DeleteUnlinkedTripMetadataVersions(ctx) }},
+	)
+}
+
+// deleteUnreferencedStatic keeps the current static versions of configured
+// servers and their bounding boxes, which recording references from cache.
+func deleteUnreferencedStatic(ctx context.Context, q *dbgen.Queries, window retentionWindow, counts *retentionCounts) error {
+	serverScoped, err := q.ListNewestServerScopedGTFSStaticVersions(ctx, window.configured)
+	if err != nil {
+		return wrapRetention("list current server-scoped static versions", err)
+	}
+	agencyScoped, err := q.ListNewestAgencyScopedGTFSStaticVersions(ctx, window.configured)
+	if err != nil {
+		return wrapRetention("list current agency-scoped static versions", err)
+	}
+	retained := append(append(make([]int64, 0, len(serverScoped)+len(agencyScoped)), serverScoped...), agencyScoped...)
+
+	if err := runDeletions(counts, deletion{"bounding_box_version", func() (int64, error) {
+		return q.DeleteUnreferencedBoundingBoxVersions(ctx, retained)
+	}}); err != nil {
+		return err
+	}
+	versions, err := q.ListUnreferencedGTFSStaticVersions(ctx, retained)
+	if err != nil {
+		return wrapRetention("list unreferenced static versions", err)
+	}
+	if versions == nil {
+		versions = []int64{}
+	}
+	return runDeletions(counts,
+		deletion{"gtfs_static_version_source", func() (int64, error) { return q.DeleteGTFSStaticVersionSources(ctx, versions) }},
+		deletion{"gtfs_static_version_agency", func() (int64, error) { return q.DeleteGTFSStaticVersionAgencies(ctx, versions) }},
+		deletion{"gtfs_static_version", func() (int64, error) { return q.DeleteGTFSStaticVersions(ctx, versions) }},
+	)
+}
+
+func deleteUnreferencedIdentities(ctx context.Context, q *dbgen.Queries, window retentionWindow, counts *retentionCounts) error {
+	urls := window.configured
+	return runDeletions(counts,
+		deletion{"reported_stop", func() (int64, error) { return q.DeleteUnreferencedReportedStops(ctx, urls) }},
+		deletion{"reported_trip", func() (int64, error) { return q.DeleteUnreferencedReportedTrips(ctx, urls) }},
+		deletion{"vehicle_entity", func() (int64, error) { return q.DeleteUnreferencedVehicleEntities(ctx, urls) }},
+		deletion{"vehicle_position_endpoint", func() (int64, error) { return q.DeleteUnreferencedVehiclePositionEndpoints(ctx, urls) }},
+		deletion{"static_gtfs_source", func() (int64, error) { return q.DeleteUnreferencedStaticGTFSSources(ctx, urls) }},
+		deletion{"agency", func() (int64, error) { return q.DeleteUnreferencedAgencies(ctx, urls) }},
+	)
+}
+
+func deleteUnreferencedS2Cells(ctx context.Context, q *dbgen.Queries, _ retentionWindow, counts *retentionCounts) error {
+	return runDeletions(counts, deletion{"s2_cell", func() (int64, error) { return q.DeleteUnreferencedS2Cells(ctx) }})
+}
 func wrapRetention(step string, err error) error {
 	if err == nil {
 		return nil
