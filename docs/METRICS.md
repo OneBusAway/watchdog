@@ -298,3 +298,26 @@ Static primary-ID collisions use `stage="parse"` and `reason="duplicate_id"`. Th
 **Interpretation Guide:**
 - **Normal:** Mostly `200` and `304`, with latency well under the 5-second query timeout.
 - **Investigate if:** `401` rises (a client with a wrong or expired token), `503` appears (investigation storage disabled, or queries timing out), or latency on one route approaches 5 seconds.
+
+---
+## 8. Sidecar Backup Freshness
+
+Emitted only when the `SIDECAR_BACKUP_*` environment variables are set (see the README). The OneBusAway sidecar streams its SQLite database to an S3-compatible bucket (Cloudflare R2) with Litestream 0.5; these metrics come from Watchdog listing that bucket once a minute.
+
+| Metric Name | Type | Labels | Unit | Description |
+| --- | --- | --- | --- | --- |
+| `sidecar_backup_newest_object_age_seconds` | Gauge | `bucket`, `prefix` | seconds | Now minus the newest `LastModified` under `<prefix>/0000/`, as of the last successful listing. `+Inf` when that prefix holds no objects. Left unchanged by a failed check. |
+| `sidecar_backup_check_success` | Gauge | `bucket`, `prefix` | boolean (0/1) | `1` when the last check listed `<prefix>/0000/` to the end; `0` when listing failed (credentials, endpoint, network) or reached the page cap. |
+
+These are not per-OBA-server metrics, so they carry no `server_url`. `prefix` is the configured Litestream replica path (default `sidecar`), not the level-0 prefix.
+
+**Listing strategy:** Litestream writes LTX files under `<prefix>/<level as 4 hex digits>/`. Every sync with writes uploads a new level-0 file, so Watchdog lists only `<prefix>/0000/`, never the whole bucket, and takes the maximum `LastModified` it sees (it does not rely on key order). Litestream keeps level 0 small: its L0 retention deletes files that have been compacted into level 1 and are older than `l0-retention` (default 5 minutes), and it always keeps the newest L0 file. So a listing is normally one page, and level 0 is never empty once anything has been replicated. Listing is capped at 5 pages of 1,000 keys; a level 0 larger than that means Litestream's compaction is broken, and the check reports `success=0` rather than an age computed from the oldest keys. Resuming from a `StartAfter` cursor was rejected: it saves nothing when level 0 is one page, and it would hide new files if the database were restored and its transaction IDs restarted below the cursor.
+
+**Interpretation Guide:**
+- **Normal:** `sidecar_backup_check_success == 1` and the age between a few seconds and a few minutes. The sidecar writes continuously (Live Activities, alarms, device registrations), even overnight.
+- **Investigate if:** The age exceeds 15 minutes (`SidecarBackupStale`): Litestream has stopped uploading. The sidecar's `/healthz` stays green in this case; check its logs for Litestream upload errors and the token Litestream uses. `+Inf` means the prefix is empty or wrong.
+- **Investigate if:** `sidecar_backup_check_success == 0` for 10 minutes (`SidecarBackupCheckFailing`): Watchdog itself cannot list the bucket. Check Watchdog's logs and Sentry for the error, and Watchdog's read-only token.
+- **Example alert:**
+```promql
+  sidecar_backup_newest_object_age_seconds > 900
+```
