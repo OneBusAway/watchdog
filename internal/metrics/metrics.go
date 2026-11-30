@@ -524,3 +524,21 @@ var (
 		[]string{"route"},
 	))
 )
+
+// Sidecar backup freshness (internal/backup). The OneBusAway sidecar streams
+// its SQLite database to an S3-compatible bucket with Litestream; if uploads
+// start failing, Litestream only logs and the sidecar's own health check stays
+// green, so Watchdog watches the bucket from the outside. These series carry no
+// server_url, so DeleteSeriesForServer never matches them; tracked(...) is kept
+// only to satisfy the package invariant.
+var (
+	SidecarBackupNewestObjectAge = tracked(promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "sidecar_backup_newest_object_age_seconds",
+		Help: "Seconds since the newest Litestream level-0 LTX object under the sidecar backup prefix was written, as of the last successful listing (+Inf when the prefix holds no level-0 objects)",
+	}, []string{"bucket", "prefix"}))
+
+	SidecarBackupCheckSuccess = tracked(promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "sidecar_backup_check_success",
+		Help: "Whether the last sidecar backup freshness check could list the backup bucket (1 = listed, 0 = listing failed or hit the page cap)",
+	}, []string{"bucket", "prefix"}))
+)

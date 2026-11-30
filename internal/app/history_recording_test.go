@@ -223,7 +223,7 @@ func TestConfigRefreshFlushWaitsForHistoryRecording(t *testing.T) {
 				kept.ObaBaseURL = agencyModeOBA(t, http.StatusOK, `{"code":200,"version":2,"data":{"entry":{"agencyIDs":["kept"]}}}`).URL
 			}
 			cfg := config.NewConfig(4000, "testing", []models.ObaServer{removed, kept})
-			app := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ts.Client(), "test", nil, pool, nil)
+			app := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ts.Client(), "test", nil, pool, nil, nil)
 			initial := &metrics.OBAMetrics{}
 			initial.Data.Entry.AgencyIDs = []string{"removed"}
 			initial.Data.Entry.StopIDsUnmatched = map[string][]string{"removed": {"s1"}}
@@ -403,7 +403,7 @@ func TestReconcileHistoryAtStartup_WaitsForValidConfig(t *testing.T) {
 	history.NewHistoryService(pool, logger, "test", nil).RecordOBAMetrics(ctx, removed, []models.ObaServer{removed}, response, time.Now().UTC())
 
 	cfg := config.NewConfig(4000, "testing", nil)
-	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
 	app.ReconcileHistoryAtStartup(ctx, nil)
 	app.OnConfigUpdated(ctx, nil)
 	const openEpisodes = `SELECT count(*) FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL`
@@ -432,7 +432,7 @@ func TestReconcileHistoryAtStartup_RetriesAfterDatabaseFailure(t *testing.T) {
 
 	servers := []models.ObaServer{kept}
 	cfg := config.NewConfig(4000, "testing", servers)
-	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
 
 	// The startup pass fails on the database, so the departed server's
 	// episode is still open and the pass stays pending (#475).
@@ -465,7 +465,7 @@ func TestConfigRefresh_ClosesUnpolledRemovedServer(t *testing.T) {
 	// has recorded it, so history holds no entry for it.
 	initial := []models.ObaServer{scoped, kept}
 	cfg := config.NewConfig(4000, "testing", initial)
-	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
 	app.ReconcileHistoryAtStartup(ctx, initial)
 	if urls := app.HistoryService.TrackedServerURLs(); len(urls) != 0 {
 		t.Fatalf("tracked servers before any poll = %v, want none", urls)
