@@ -52,6 +52,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/http"
 	"strings"
 	"time"
 
@@ -74,99 +75,87 @@ const (
 	level0Dir = "0000"
 )
 
-// ErrPageCapReached means the level-0 prefix had more pages than one check is
+// errPageCapReached means the level-0 prefix had more pages than one check is
 // allowed to list, so the newest object could not be determined.
-var ErrPageCapReached = errors.New("sidecar backup listing reached the page cap")
+var errPageCapReached = errors.New("sidecar backup listing reached the page cap")
 
-// Object is the part of a listed object the check needs.
-type Object struct {
-	Key          string
-	LastModified time.Time
+// page is one ListObjectsV2 page, reduced to what the check needs: the
+// LastModified of each object. An empty nextToken means it is the last page.
+type page struct {
+	modified  []time.Time
+	nextToken string
 }
 
-// Page is one ListObjectsV2 page. An empty NextContinuationToken means it is
-// the last page.
-type Page struct {
-	Objects               []Object
-	NextContinuationToken string
-}
-
-// Lister lists one page of objects under prefix, continuing from token ("" for
+// lister lists one page of objects under prefix, continuing from token ("" for
 // the first page).
-type Lister interface {
-	ListPage(ctx context.Context, prefix, token string) (Page, error)
-}
-
-// Result summarizes a complete listing.
-type Result struct {
-	// Newest is the latest LastModified seen; meaningful only when Found.
-	Newest time.Time
-	Found  bool
-	// Objects and Pages count what was listed, for logging.
-	Objects int
-	Pages   int
+type lister interface {
+	listPage(ctx context.Context, prefix, token string) (page, error)
 }
 
 // findNewest lists every page under prefix, up to maxPages, and returns the
-// newest LastModified. It returns ErrPageCapReached when a further page
-// remains after maxPages.
-func findNewest(ctx context.Context, lister Lister, prefix string, maxPages int) (Result, error) {
-	var res Result
+// newest LastModified, or the zero time when the prefix is empty. It returns
+// errPageCapReached when a further page remains after maxPages.
+func findNewest(ctx context.Context, l lister, prefix string, maxPages int) (time.Time, error) {
+	var newest time.Time
 	token := ""
-	for {
-		if res.Pages >= maxPages {
-			return res, fmt.Errorf("%w (%d pages of up to %d keys under %q)", ErrPageCapReached, maxPages, pageSize, prefix)
+	for pages := 0; ; pages++ {
+		if pages >= maxPages {
+			return time.Time{}, fmt.Errorf("%w (%d pages of up to %d keys under %q)", errPageCapReached, maxPages, pageSize, prefix)
 		}
-		page, err := lister.ListPage(ctx, prefix, token)
+		p, err := l.listPage(ctx, prefix, token)
 		if err != nil {
-			return res, fmt.Errorf("list %q: %w", prefix, err)
+			return time.Time{}, fmt.Errorf("list %q: %w", prefix, err)
 		}
-		res.Pages++
-		for _, obj := range page.Objects {
-			res.Objects++
-			if !res.Found || obj.LastModified.After(res.Newest) {
-				res.Newest = obj.LastModified
-				res.Found = true
+		for _, m := range p.modified {
+			if m.After(newest) {
+				newest = m
 			}
 		}
-		if page.NextContinuationToken == "" {
-			return res, nil
+		if p.nextToken == "" {
+			return newest, nil
 		}
-		token = page.NextContinuationToken
+		token = p.nextToken
 	}
 }
 
 // Service runs the sidecar backup freshness check.
 type Service struct {
-	cfg      Config
-	logger   *slog.Logger
-	lister   Lister
-	now      func() time.Time
-	maxPages int
+	// bucket and prefix label the metrics; level0Prefix is what is listed.
+	// The credentials live only inside lister.
+	bucket       string
+	prefix       string
+	level0Prefix string
+	logger       *slog.Logger
+	lister       lister
+	now          func() time.Time
+	maxPages     int
 	// failing is whether the previous check failed, so a persistent failure
 	// is reported to Sentry once rather than every minute.
 	failing bool
 }
 
-// NewService returns a Service that lists cfg's bucket over S3.
-func NewService(cfg Config, logger *slog.Logger) *Service {
-	return newServiceWithLister(cfg, logger, NewS3Lister(cfg, nil))
+// NewService returns a Service that lists cfg's bucket over S3 using
+// httpClient (Watchdog's shared pooled client in production).
+func NewService(cfg Config, logger *slog.Logger, httpClient *http.Client) *Service {
+	return newServiceWithLister(cfg, logger, newS3Lister(cfg, httpClient))
 }
 
-func newServiceWithLister(cfg Config, logger *slog.Logger, lister Lister) *Service {
+func newServiceWithLister(cfg Config, logger *slog.Logger, l lister) *Service {
+	level0 := cfg.level0Prefix()
 	return &Service{
-		cfg:      cfg,
-		logger:   logger,
-		lister:   lister,
-		now:      time.Now,
-		maxPages: defaultMaxPages,
+		bucket:       cfg.Bucket,
+		prefix:       cfg.Prefix,
+		level0Prefix: level0,
+		logger:       logger.With("bucket", cfg.Bucket, "prefix", level0),
+		lister:       l,
+		now:          time.Now,
+		maxPages:     defaultMaxPages,
 	}
 }
 
 // Run checks immediately and then every interval until ctx is cancelled.
 func (s *Service) Run(ctx context.Context, interval time.Duration) {
-	s.logger.Info("Sidecar backup freshness check enabled",
-		"bucket", s.cfg.Bucket, "prefix", s.cfg.level0Prefix(), "interval", interval)
+	s.logger.Info("Sidecar backup freshness check enabled", "interval", interval)
 	s.Check(ctx)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -185,15 +174,14 @@ func (s *Service) Check(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 
-	labels := []string{s.cfg.Bucket, s.cfg.Prefix}
-	res, err := findNewest(ctx, s.lister, s.cfg.level0Prefix(), s.maxPages)
+	success := metrics.SidecarBackupCheckSuccess.WithLabelValues(s.bucket, s.prefix)
+	newest, err := findNewest(ctx, s.lister, s.level0Prefix, s.maxPages)
 	if err != nil {
-		metrics.SidecarBackupCheckSuccess.WithLabelValues(labels...).Set(0)
-		s.logger.Error("Sidecar backup freshness check failed",
-			"bucket", s.cfg.Bucket, "prefix", s.cfg.level0Prefix(), "err", err)
+		success.Set(0)
+		s.logger.Error("Sidecar backup freshness check failed", "err", err)
 		if !s.failing {
 			report.ReportErrorWithSentryOptions(fmt.Errorf("sidecar backup freshness check: %w", err), report.SentryReportOptions{
-				Tags:  map[string]string{"bucket": s.cfg.Bucket, "prefix": s.cfg.Prefix},
+				Tags:  map[string]string{"bucket": s.bucket, "prefix": s.prefix},
 				Level: sentry.LevelError,
 			})
 		}
@@ -203,20 +191,15 @@ func (s *Service) Check(ctx context.Context) {
 	s.failing = false
 
 	age := math.Inf(1)
-	if res.Found {
-		age = s.now().Sub(res.Newest).Seconds()
-		if age < 0 {
-			// Clock skew between Watchdog and the bucket.
-			age = 0
-		}
+	if newest.IsZero() {
+		s.logger.Warn("Sidecar backup level-0 prefix is empty; Litestream has not replicated here")
 	} else {
-		s.logger.Warn("Sidecar backup level-0 prefix is empty; Litestream has not replicated here",
-			"bucket", s.cfg.Bucket, "prefix", s.cfg.level0Prefix())
+		// Clamp clock skew between Watchdog and the bucket to zero.
+		age = max(s.now().Sub(newest).Seconds(), 0)
 	}
-	metrics.SidecarBackupCheckSuccess.WithLabelValues(labels...).Set(1)
-	metrics.SidecarBackupNewestObjectAge.WithLabelValues(labels...).Set(age)
-	s.logger.Debug("Sidecar backup freshness checked",
-		"bucket", s.cfg.Bucket, "objects", res.Objects, "pages", res.Pages, "age_seconds", age)
+	success.Set(1)
+	metrics.SidecarBackupNewestObjectAge.WithLabelValues(s.bucket, s.prefix).Set(age)
+	s.logger.Debug("Sidecar backup freshness checked", "age_seconds", age)
 }
 
 // Config locates the sidecar's Litestream replica.
@@ -253,10 +236,10 @@ const (
 
 // ConfigFromEnv reads the check's configuration. The check is enabled only
 // when the bucket, endpoint and both credentials are set. With none of them
-// set it is quietly disabled; with some but not all, it is disabled and err
-// names the missing variables (never their values).
-func ConfigFromEnv(getenv func(string) string) (cfg Config, enabled bool, err error) {
-	cfg = Config{
+// set it returns nil, nil (disabled); with some but not all, it returns nil
+// and an error naming the missing variables (never their values).
+func ConfigFromEnv(getenv func(string) string) (*Config, error) {
+	cfg := Config{
 		Bucket:          strings.TrimSpace(getenv(EnvBucket)),
 		Prefix:          strings.TrimSpace(getenv(EnvPrefix)),
 		Endpoint:        strings.TrimSpace(getenv(EnvEndpoint)),
@@ -285,10 +268,10 @@ func ConfigFromEnv(getenv func(string) string) (cfg Config, enabled bool, err er
 	}
 	switch len(missing) {
 	case 0:
-		return cfg, true, nil
+		return &cfg, nil
 	case len(required):
-		return cfg, false, nil
+		return nil, nil
 	default:
-		return cfg, false, fmt.Errorf("sidecar backup freshness check is partially configured; missing %s", strings.Join(missing, ", "))
+		return nil, fmt.Errorf("sidecar backup freshness check is partially configured; missing %s", strings.Join(missing, ", "))
 	}
 }

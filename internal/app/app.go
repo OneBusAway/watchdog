@@ -157,7 +157,7 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 
 	var backupService *backup.Service
 	if backupCfg != nil {
-		backupService = backup.NewService(*backupCfg, logger)
+		backupService = backup.NewService(*backupCfg, logger, client)
 	}
 
 	return &Application{

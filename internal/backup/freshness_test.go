@@ -13,12 +13,13 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"watchdog.onebusaway.org/internal/metrics"
+	"watchdog.onebusaway.org/internal/report"
 )
 
 // fakeLister serves canned pages keyed by continuation token ("" is the
 // first page) and records every request it receives.
 type fakeLister struct {
-	pages    map[string]Page
+	pages    map[string]page
 	err      error
 	requests []listRequest
 }
@@ -28,20 +29,16 @@ type listRequest struct {
 	token  string
 }
 
-func (f *fakeLister) ListPage(_ context.Context, prefix, token string) (Page, error) {
+func (f *fakeLister) listPage(_ context.Context, prefix, token string) (page, error) {
 	f.requests = append(f.requests, listRequest{prefix: prefix, token: token})
 	if f.err != nil {
-		return Page{}, f.err
+		return page{}, f.err
 	}
-	page, ok := f.pages[token]
+	p, ok := f.pages[token]
 	if !ok {
-		return Page{}, fmt.Errorf("unexpected continuation token %q", token)
+		return page{}, fmt.Errorf("unexpected continuation token %q", token)
 	}
-	return page, nil
-}
-
-func ltxKey(prefix string, txid int) string {
-	return fmt.Sprintf("%s/0000/%016x-%016x.ltx", prefix, txid, txid)
+	return p, nil
 }
 
 func discardLogger() *slog.Logger {
@@ -50,20 +47,20 @@ func discardLogger() *slog.Logger {
 
 func TestFindNewestPicksLatestLastModifiedAcrossPages(t *testing.T) {
 	base := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	lister := &fakeLister{pages: map[string]Page{
+	lister := &fakeLister{pages: map[string]page{
 		"": {
-			Objects: []Object{
-				{Key: ltxKey("sidecar", 1), LastModified: base},
-				{Key: ltxKey("sidecar", 2), LastModified: base.Add(3 * time.Second)},
+			modified: []time.Time{
+				base,
+				base.Add(3 * time.Second),
 			},
-			NextContinuationToken: "t1",
+			nextToken: "t1",
 		},
 		"t1": {
-			Objects: []Object{
+			modified: []time.Time{
 				// Deliberately out of key order: the newest LastModified wins,
 				// not the last key.
-				{Key: ltxKey("sidecar", 4), LastModified: base.Add(10 * time.Second)},
-				{Key: ltxKey("sidecar", 3), LastModified: base.Add(5 * time.Second)},
+				base.Add(10 * time.Second),
+				base.Add(5 * time.Second),
 			},
 		},
 	}}
@@ -72,14 +69,8 @@ func TestFindNewestPicksLatestLastModifiedAcrossPages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("findNewest: %v", err)
 	}
-	if !got.Found {
-		t.Fatal("expected an object to be found")
-	}
-	if want := base.Add(10 * time.Second); !got.Newest.Equal(want) {
-		t.Errorf("Newest = %v, want %v", got.Newest, want)
-	}
-	if got.Objects != 4 || got.Pages != 2 {
-		t.Errorf("Objects/Pages = %d/%d, want 4/2", got.Objects, got.Pages)
+	if want := base.Add(10 * time.Second); !got.Equal(want) {
+		t.Errorf("newest = %v, want %v", got, want)
 	}
 	if len(lister.requests) != 2 || lister.requests[0].prefix != "sidecar/0000/" || lister.requests[1].token != "t1" {
 		t.Errorf("unexpected requests: %+v", lister.requests)
@@ -87,14 +78,14 @@ func TestFindNewestPicksLatestLastModifiedAcrossPages(t *testing.T) {
 }
 
 func TestFindNewestEmptyPrefixIsNotFound(t *testing.T) {
-	lister := &fakeLister{pages: map[string]Page{"": {}}}
+	lister := &fakeLister{pages: map[string]page{"": {}}}
 
 	got, err := findNewest(context.Background(), lister, "sidecar/0000/", 5)
 	if err != nil {
 		t.Fatalf("findNewest: %v", err)
 	}
-	if got.Found {
-		t.Errorf("expected Found=false for an empty prefix, got %+v", got)
+	if !got.IsZero() {
+		t.Errorf("expected the zero time for an empty prefix, got %v", got)
 	}
 }
 
@@ -108,22 +99,22 @@ func TestFindNewestListErrorIsReturned(t *testing.T) {
 
 func TestFindNewestStopsAtPageCap(t *testing.T) {
 	base := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	pages := map[string]Page{}
+	pages := map[string]page{}
 	for i := 0; i < 10; i++ {
 		token := ""
 		if i > 0 {
 			token = fmt.Sprintf("t%d", i)
 		}
-		pages[token] = Page{
-			Objects:               []Object{{Key: ltxKey("sidecar", i+1), LastModified: base.Add(time.Duration(i) * time.Second)}},
-			NextContinuationToken: fmt.Sprintf("t%d", i+1),
+		pages[token] = page{
+			modified:  []time.Time{base.Add(time.Duration(i) * time.Second)},
+			nextToken: fmt.Sprintf("t%d", i+1),
 		}
 	}
 	lister := &fakeLister{pages: pages}
 
 	_, err := findNewest(context.Background(), lister, "sidecar/0000/", 3)
-	if !errors.Is(err, ErrPageCapReached) {
-		t.Fatalf("err = %v, want ErrPageCapReached", err)
+	if !errors.Is(err, errPageCapReached) {
+		t.Fatalf("err = %v, want errPageCapReached", err)
 	}
 	if len(lister.requests) != 3 {
 		t.Errorf("made %d requests, want exactly the cap of 3", len(lister.requests))
@@ -152,8 +143,8 @@ func gauges(cfg Config) (age, success float64) {
 func TestServiceCheckSetsAgeAndSuccess(t *testing.T) {
 	cfg := Config{Bucket: "bucket-fresh", Prefix: "sidecar"}
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	lister := &fakeLister{pages: map[string]Page{"": {Objects: []Object{
-		{Key: ltxKey("sidecar", 7), LastModified: now.Add(-42 * time.Second)},
+	lister := &fakeLister{pages: map[string]page{"": {modified: []time.Time{
+		now.Add(-42 * time.Second),
 	}}}}
 	svc := newServiceWithLister(cfg, discardLogger(), lister)
 	svc.now = func() time.Time { return now }
@@ -177,7 +168,7 @@ func TestServiceCheckSetsAgeAndSuccess(t *testing.T) {
 // success stays 1, and the age is +Inf so the staleness alert fires.
 func TestServiceCheckEmptyPrefixIsInfinitelyStale(t *testing.T) {
 	cfg := Config{Bucket: "bucket-empty", Prefix: "sidecar"}
-	svc := newServiceWithLister(cfg, discardLogger(), &fakeLister{pages: map[string]Page{"": {}}})
+	svc := newServiceWithLister(cfg, discardLogger(), &fakeLister{pages: map[string]page{"": {}}})
 
 	svc.Check(context.Background())
 
@@ -195,8 +186,8 @@ func TestServiceCheckEmptyPrefixIsInfinitelyStale(t *testing.T) {
 func TestServiceCheckListErrorSetsSuccessZeroAndKeepsAge(t *testing.T) {
 	cfg := Config{Bucket: "bucket-error", Prefix: "sidecar"}
 	now := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	lister := &fakeLister{pages: map[string]Page{"": {Objects: []Object{
-		{Key: ltxKey("sidecar", 1), LastModified: now.Add(-10 * time.Second)},
+	lister := &fakeLister{pages: map[string]page{"": {modified: []time.Time{
+		now.Add(-10 * time.Second),
 	}}}}
 	svc := newServiceWithLister(cfg, discardLogger(), lister)
 	svc.now = func() time.Time { return now }
@@ -222,11 +213,34 @@ func TestServiceCheckListErrorSetsSuccessZeroAndKeepsAge(t *testing.T) {
 	}
 }
 
+// A persistent failure is reported to Sentry once per failure streak, not on
+// every check; a recovery re-arms the report.
+func TestServiceCheckReportsFailureOncePerStreak(t *testing.T) {
+	rec := report.CaptureSentry(t)
+	cfg := Config{Bucket: "bucket-sentry", Prefix: "sidecar"}
+	lister := &fakeLister{pages: map[string]page{"": {modified: []time.Time{time.Now()}}}, err: errors.New("403 AccessDenied")}
+	svc := newServiceWithLister(cfg, discardLogger(), lister)
+
+	svc.Check(context.Background())
+	svc.Check(context.Background())
+	if n := len(rec.Events()); n != 1 {
+		t.Fatalf("Sentry events after two failed checks = %d, want 1", n)
+	}
+
+	lister.err = nil
+	svc.Check(context.Background())
+	lister.err = errors.New("403 AccessDenied")
+	svc.Check(context.Background())
+	if n := len(rec.Events()); n != 2 {
+		t.Errorf("Sentry events after recovery and a new failure = %d, want 2", n)
+	}
+}
+
 func TestServiceCheckPageCapIsFailure(t *testing.T) {
 	cfg := Config{Bucket: "bucket-cap", Prefix: "sidecar"}
-	lister := &fakeLister{pages: map[string]Page{
-		"":   {Objects: []Object{{Key: ltxKey("sidecar", 1), LastModified: time.Now()}}, NextContinuationToken: "t1"},
-		"t1": {Objects: []Object{{Key: ltxKey("sidecar", 2), LastModified: time.Now()}}, NextContinuationToken: "t2"},
+	lister := &fakeLister{pages: map[string]page{
+		"":   {modified: []time.Time{time.Now()}, nextToken: "t1"},
+		"t1": {modified: []time.Time{time.Now()}, nextToken: "t2"},
 	}}
 	svc := newServiceWithLister(cfg, discardLogger(), lister)
 	svc.maxPages = 2
@@ -250,16 +264,16 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 
 	t.Run("nothing set is disabled without error", func(t *testing.T) {
-		_, enabled, err := ConfigFromEnv(getenv(nil))
-		if enabled || err != nil {
-			t.Errorf("enabled=%v err=%v, want disabled and no error", enabled, err)
+		cfg, err := ConfigFromEnv(getenv(nil))
+		if cfg != nil || err != nil {
+			t.Errorf("cfg=%+v err=%v, want disabled and no error", cfg, err)
 		}
 	})
 
 	t.Run("full config applies defaults", func(t *testing.T) {
-		cfg, enabled, err := ConfigFromEnv(getenv(full))
-		if !enabled || err != nil {
-			t.Fatalf("enabled=%v err=%v", enabled, err)
+		cfg, err := ConfigFromEnv(getenv(full))
+		if cfg == nil || err != nil {
+			t.Fatalf("cfg=%v err=%v, want enabled", cfg, err)
 		}
 		if cfg.Prefix != "sidecar" || cfg.Region != "auto" {
 			t.Errorf("defaults not applied: prefix=%q region=%q", cfg.Prefix, cfg.Region)
@@ -271,19 +285,22 @@ func TestConfigFromEnv(t *testing.T) {
 		for k, v := range full {
 			env[k] = v
 		}
-		cfg, _, _ := ConfigFromEnv(getenv(env))
+		cfg, err := ConfigFromEnv(getenv(env))
+		if err != nil {
+			t.Fatal(err)
+		}
 		if cfg.Prefix != "other" || cfg.Region != "us-east-1" {
 			t.Errorf("overrides ignored: prefix=%q region=%q", cfg.Prefix, cfg.Region)
 		}
 	})
 
 	t.Run("partial config is disabled with an error naming what is missing", func(t *testing.T) {
-		_, enabled, err := ConfigFromEnv(getenv(map[string]string{
+		cfg, err := ConfigFromEnv(getenv(map[string]string{
 			"SIDECAR_BACKUP_BUCKET":            "b",
 			"SIDECAR_BACKUP_SECRET_ACCESS_KEY": "do-not-leak",
 		}))
-		if enabled || err == nil {
-			t.Fatalf("enabled=%v err=%v, want disabled with an error", enabled, err)
+		if cfg != nil || err == nil {
+			t.Fatalf("cfg=%+v err=%v, want disabled with an error", cfg, err)
 		}
 		msg := err.Error()
 		if !strings.Contains(msg, "SIDECAR_BACKUP_ENDPOINT") || !strings.Contains(msg, "SIDECAR_BACKUP_ACCESS_KEY_ID") {

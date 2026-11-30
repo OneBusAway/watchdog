@@ -337,15 +337,13 @@ func openInvestigationDB(ctx context.Context, databaseURL string, logger *slog.L
 // from the environment, or returns nil when the check is disabled. The
 // credentials are never logged.
 func sidecarBackupConfig(logger *slog.Logger) *backup.Config {
-	cfg, enabled, err := backup.ConfigFromEnv(os.Getenv)
-	if err != nil {
+	cfg, err := backup.ConfigFromEnv(os.Getenv)
+	switch {
+	case err != nil:
 		logger.Error("Sidecar backup freshness check disabled", "err", err)
 		report.ReportError(err, sentry.LevelWarning)
-		return nil
-	}
-	if !enabled {
+	case cfg == nil:
 		logger.Info("SIDECAR_BACKUP_* is not set; sidecar backup freshness check is disabled")
-		return nil
 	}
-	return &cfg
+	return cfg
 }

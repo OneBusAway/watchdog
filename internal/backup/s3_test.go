@@ -71,15 +71,15 @@ func TestS3ListerAgainstListObjectsV2(t *testing.T) {
 		AccessKeyID:     "test-id",
 		SecretAccessKey: "test-secret",
 	}
-	lister := NewS3Lister(cfg, srv.Client())
+	lister := newS3Lister(cfg, srv.Client())
 
 	got, err := findNewest(context.Background(), lister, cfg.level0Prefix(), 5)
 	if err != nil {
 		t.Fatalf("findNewest: %v", err)
 	}
 	want := time.Date(2026, 11, 30, 12, 0, 9, 0, time.UTC)
-	if !got.Found || !got.Newest.Equal(want) || got.Objects != 3 || got.Pages != 2 {
-		t.Errorf("got %+v, want newest %v over 3 objects in 2 pages", got, want)
+	if !got.Equal(want) {
+		t.Errorf("newest = %v, want %v", got, want)
 	}
 
 	if len(seen) != 2 {
@@ -116,7 +116,7 @@ func TestS3ListerReturnsErrorOnAccessDenied(t *testing.T) {
 	defer srv.Close()
 
 	cfg := Config{Bucket: "b", Prefix: "sidecar", Endpoint: srv.URL, Region: "auto", AccessKeyID: "id", SecretAccessKey: "secret"}
-	_, err := NewS3Lister(cfg, srv.Client()).ListPage(context.Background(), cfg.level0Prefix(), "")
+	_, err := newS3Lister(cfg, srv.Client()).listPage(context.Background(), cfg.level0Prefix(), "")
 	if err == nil {
 		t.Fatal("expected an error for a 403 response")
 	}
