@@ -522,7 +522,7 @@ func (h *HistoryService) recordEpisodeChanges(ctx context.Context, q *dbgen.Quer
 		for _, key := range plan.unlistedCloses {
 			episodes = append(episodes, open[key])
 		}
-		if err := closeDisappearedAgencyEpisodes(ctx, q, serverID, episodes, closeReasonAgencyUnlisted); err != nil {
+		if err := closeDisappearedAgencyEpisodes(ctx, q, serverID, episodes, nil, closeReasonAgencyUnlisted); err != nil {
 			return nil, fmt.Errorf("server %q: close unmatched stops of unlisted agencies: %w", server.ServerName, err)
 		}
 	}
@@ -714,6 +714,13 @@ func (h *HistoryService) closeRemovedAgenciesLocked(ctx context.Context, entry *
 		return departures[i].key.stopID < departures[j].key.stopID
 	})
 
+	agencyLastReported := make(map[int64]time.Time)
+	for _, dep := range departures {
+		if dep.episode.lastReportedAt.After(agencyLastReported[dep.episode.agencyID]) {
+			agencyLastReported[dep.episode.agencyID] = dep.episode.lastReportedAt
+		}
+	}
+
 	for start := 0; start < len(departures); start += unmatchedStopCloseBatchSize {
 		if ctx.Err() != nil {
 			entry.loaded = false
@@ -736,7 +743,7 @@ func (h *HistoryService) closeRemovedAgenciesLocked(ctx context.Context, entry *
 			if err != nil {
 				return err
 			}
-			return closeDisappearedAgencyEpisodes(batchCtx, q, serverID, batchEpisodes, closeReasonAgencyRemoved)
+			return closeDisappearedAgencyEpisodes(batchCtx, q, serverID, batchEpisodes, agencyLastReported, closeReasonAgencyRemoved)
 		})
 		batchCancel()
 
@@ -758,8 +765,10 @@ func ptr[T any](v T) *T { return &v }
 
 // closeDisappearedAgencyEpisodes closes episodes whose agency no longer has
 // complete responses, grouping them by agency so each agency's episodes close
-// against one shared closing response.
-func closeDisappearedAgencyEpisodes(ctx context.Context, q *dbgen.Queries, serverID int64, episodes []*openStopEpisode, reason string) error {
+// against one shared closing response. When agencyLastReported is provided,
+// each agency's closing response is picked using the newest last_reported_at
+// across all departures of that agency (#487).
+func closeDisappearedAgencyEpisodes(ctx context.Context, q *dbgen.Queries, serverID int64, episodes []*openStopEpisode, agencyLastReported map[int64]time.Time, reason string) error {
 	byAgency := make(map[int64][]*openStopEpisode)
 	var order []int64
 	for _, episode := range episodes {
@@ -770,7 +779,15 @@ func closeDisappearedAgencyEpisodes(ctx context.Context, q *dbgen.Queries, serve
 	}
 	for _, agencyID := range order {
 		group := byAgency[agencyID]
-		closingID, err := disappearanceClosingResponse(ctx, q, serverID, agencyID, group)
+		lastReported := agencyLastReported[agencyID]
+		if lastReported.IsZero() {
+			for _, episode := range group {
+				if episode.lastReportedAt.After(lastReported) {
+					lastReported = episode.lastReportedAt
+				}
+			}
+		}
+		closingID, err := disappearanceClosingResponse(ctx, q, serverID, agencyID, lastReported)
 		if err != nil {
 			return err
 		}
@@ -795,23 +812,17 @@ func closeDisappearedAgencyEpisodes(ctx context.Context, q *dbgen.Queries, serve
 // complete and reports the stop — that quiet polls never store, so it is
 // recorded now and the episodes close against it. Without that, closed_at
 // (the closing response's time) could precede an episode's last_reported_at.
-func disappearanceClosingResponse(ctx context.Context, q *dbgen.Queries, serverID, agencyID int64, episodes []*openStopEpisode) (int64, error) {
+func disappearanceClosingResponse(ctx context.Context, q *dbgen.Queries, serverID, agencyID int64, newestLastReported time.Time) (int64, error) {
 	last, err := q.GetLastCompleteResponseAgency(ctx, agencyID)
 	if err != nil {
 		return 0, fmt.Errorf("last complete response of agency %d: %w", agencyID, err)
 	}
-	lastSeen := last.ObservedAt
-	for _, episode := range episodes {
-		if episode.lastReportedAt.After(lastSeen) {
-			lastSeen = episode.lastReportedAt
-		}
-	}
-	if !lastSeen.After(last.ObservedAt) {
+	if !newestLastReported.After(last.ObservedAt) {
 		return last.ResponseAgencyID, nil
 	}
 	responseID, err := q.InsertOBAMetricsResponse(ctx, dbgen.InsertOBAMetricsResponseParams{
 		ServerID:   serverID,
-		ObservedAt: lastSeen,
+		ObservedAt: newestLastReported,
 	})
 	if err != nil {
 		return 0, fmt.Errorf("record the last complete observation of agency %d: %w", agencyID, err)
