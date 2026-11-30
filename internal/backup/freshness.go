@@ -141,12 +141,15 @@ func NewService(cfg Config, logger *slog.Logger, httpClient *http.Client) *Servi
 }
 
 func newServiceWithLister(cfg Config, logger *slog.Logger, l lister) *Service {
-	level0 := cfg.level0Prefix()
+	// Label with the same slash-trimmed prefix that is listed, so the metric
+	// label, Sentry tag and log attribute all name one path, and the alert's
+	// "<prefix>/0000/" annotation never renders a doubled slash.
+	prefix := strings.Trim(cfg.Prefix, "/")
 	return &Service{
 		bucket:       cfg.Bucket,
-		prefix:       cfg.Prefix,
-		level0Prefix: level0,
-		logger:       logger.With("bucket", cfg.Bucket, "prefix", level0),
+		prefix:       prefix,
+		level0Prefix: cfg.level0Prefix(),
+		logger:       logger.With("bucket", cfg.Bucket, "prefix", prefix),
 		lister:       l,
 		now:          time.Now,
 		maxPages:     defaultMaxPages,
@@ -171,11 +174,18 @@ func (s *Service) Run(ctx context.Context, interval time.Duration) {
 
 // Check lists the level-0 prefix once and updates the metrics.
 func (s *Service) Check(ctx context.Context) {
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 
 	success := metrics.SidecarBackupCheckSuccess.WithLabelValues(s.bucket, s.prefix)
 	newest, err := findNewest(ctx, s.lister, s.level0Prefix, s.maxPages)
+	if err != nil && parent.Err() != nil {
+		// Watchdog is shutting down: the listing was cancelled, not refused.
+		// Reporting it would send a spurious error to Sentry on every
+		// shutdown that overlaps a check.
+		return
+	}
 	if err != nil {
 		success.Set(0)
 		s.logger.Error("Sidecar backup freshness check failed", "err", err)

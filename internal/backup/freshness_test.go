@@ -311,3 +311,34 @@ func TestConfigFromEnv(t *testing.T) {
 		}
 	})
 }
+
+// A check cancelled by shutdown is not a failed check: it must not flip
+// success to 0 or send an error to Sentry.
+func TestServiceCheckCancelledByShutdownIsNotReported(t *testing.T) {
+	rec := report.CaptureSentry(t)
+	cfg := Config{Bucket: "bucket-shutdown", Prefix: "sidecar"}
+	lister := &fakeLister{pages: map[string]page{"": {modified: []time.Time{time.Now()}}}}
+	svc := newServiceWithLister(cfg, discardLogger(), lister)
+	svc.Check(context.Background())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	lister.err = context.Canceled
+	svc.Check(ctx)
+
+	if n := len(rec.Events()); n != 0 {
+		t.Errorf("Sentry events after a shutdown-cancelled check = %d, want 0", n)
+	}
+	if _, success := gauges(cfg); success != 1 {
+		t.Errorf("success = %v, want it left at 1", success)
+	}
+}
+
+// A trailing slash on the configured prefix must not leak into the metric
+// label, where the alert annotation would render "<prefix>//0000/".
+func TestServiceLabelsWithTrimmedPrefix(t *testing.T) {
+	svc := newServiceWithLister(Config{Bucket: "bucket-trim", Prefix: "sidecar/"}, discardLogger(), &fakeLister{pages: map[string]page{"": {}}})
+	if svc.prefix != "sidecar" || svc.level0Prefix != "sidecar/0000/" {
+		t.Errorf("prefix=%q level0Prefix=%q, want sidecar and sidecar/0000/", svc.prefix, svc.level0Prefix)
+	}
+}
