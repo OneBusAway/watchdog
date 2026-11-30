@@ -1,0 +1,78 @@
+rule_files:
+  - ../rules/sidecar_backup.yml
+evaluation_interval: 1m
+tests:
+  # Fresh backups never alert.
+  - interval: 1m
+    input_series:
+      - series: 'sidecar_backup_newest_object_age_seconds{bucket="b",prefix="sidecar"}'
+        values: '5+0x30'
+      - series: 'sidecar_backup_check_success{bucket="b",prefix="sidecar"}'
+        values: '1+0x30'
+    alert_rule_test:
+      - alertname: SidecarBackupStale
+        eval_time: 30m
+        exp_alerts: []
+      - alertname: SidecarBackupCheckFailing
+        eval_time: 30m
+        exp_alerts: []
+
+  # Age crosses 15 minutes at t=10m (60s per minute from 360s) and must stay
+  # over it for 5m before firing.
+  - interval: 1m
+    input_series:
+      - series: 'sidecar_backup_newest_object_age_seconds{bucket="b",prefix="sidecar"}'
+        values: '300+60x30'
+      - series: 'sidecar_backup_check_success{bucket="b",prefix="sidecar"}'
+        values: '1+0x30'
+    alert_rule_test:
+      - alertname: SidecarBackupStale
+        eval_time: 14m
+        exp_alerts: []
+      - alertname: SidecarBackupStale
+        eval_time: 16m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              bucket: b
+              prefix: sidecar
+            exp_annotations:
+              summary: "Sidecar Litestream backup is stale (b/sidecar)"
+              description: "The newest Litestream level-0 object under b/sidecar/0000/ is 21m 0s old (threshold 15m). The sidecar writes continuously (Live Activities, alarms, registrations) even during its overnight quiet periods, so this means replication has stopped. The sidecar's /healthz stays green when Litestream uploads fail; check the sidecar's logs for Litestream upload errors and the R2 token and bucket policy Litestream uses. +Inf means the prefix holds no level-0 objects."
+
+  # An empty level-0 prefix is exported as +Inf and alerts as stale.
+  - interval: 1m
+    input_series:
+      - series: 'sidecar_backup_newest_object_age_seconds{bucket="b",prefix="sidecar"}'
+        values: '+Inf+0x10'
+    alert_rule_test:
+      - alertname: SidecarBackupStale
+        eval_time: 6m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              bucket: b
+              prefix: sidecar
+            exp_annotations:
+              summary: "Sidecar Litestream backup is stale (b/sidecar)"
+              description: "The newest Litestream level-0 object under b/sidecar/0000/ is +Inf old (threshold 15m). The sidecar writes continuously (Live Activities, alarms, registrations) even during its overnight quiet periods, so this means replication has stopped. The sidecar's /healthz stays green when Litestream uploads fail; check the sidecar's logs for Litestream upload errors and the R2 token and bucket policy Litestream uses. +Inf means the prefix holds no level-0 objects."
+
+  # The check failing for 10m alerts; a shorter blip does not.
+  - interval: 1m
+    input_series:
+      - series: 'sidecar_backup_check_success{bucket="b",prefix="sidecar"}'
+        values: '1 0 0 0 1 0+0x15'
+    alert_rule_test:
+      - alertname: SidecarBackupCheckFailing
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: SidecarBackupCheckFailing
+        eval_time: 16m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              bucket: b
+              prefix: sidecar
+            exp_annotations:
+              summary: "Watchdog cannot check the sidecar backup (b/sidecar)"
+              description: "Watchdog has failed to list b/sidecar/0000/ for 10m+, so sidecar backup freshness is unknown: sidecar_backup_newest_object_age_seconds stays frozen at its last successful value. Check Watchdog's logs and Sentry for the error; likely causes are a revoked or expired read-only R2 token (SIDECAR_BACKUP_* on Watchdog), a wrong endpoint or bucket, or more level-0 objects than the listing page cap (which itself means Litestream compaction is broken)."
