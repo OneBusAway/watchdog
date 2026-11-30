@@ -86,7 +86,8 @@ func legacySource(endpointID int64) string {
 // vehicleFacts is what a vehicle's evidence row records beyond the rule
 // inputs.
 type vehicleFacts struct {
-	vehicle remoteGtfs.Vehicle
+	vehicle      remoteGtfs.Vehicle
+	feedEntityID string
 	// latitude and longitude are the raw values, kept even when invalid.
 	latitude  *float64
 	longitude *float64
@@ -492,7 +493,7 @@ func vehicleObservations(server models.ObaServer, snapshot *models.RealtimeData,
 		if !ok || vehicleID == "" || !vehicle.IsEntityInMessage {
 			continue
 		}
-		observations = append(observations, observeVehicle(server, source, realtimeVehicle.FeedID, vehicle, judges))
+		observations = append(observations, observeVehicle(server, source, realtimeVehicle, judges))
 	}
 	return feeds, observations
 }
@@ -500,7 +501,8 @@ func vehicleObservations(server models.ObaServer, snapshot *models.RealtimeData,
 // observeVehicle judges one vehicle the way trackInvalidVehiclesAndStoppedOutOfBounds
 // does: coordinates first, then the agency box when the vehicle is
 // attributed and its agency has one, otherwise the server box.
-func observeVehicle(server models.ObaServer, source, feedID string, vehicle remoteGtfs.Vehicle, judges vehicleJudges) vehicleObservation {
+func observeVehicle(server models.ObaServer, source string, realtimeVehicle models.RealtimeVehicle, judges vehicleJudges) vehicleObservation {
+	vehicle := realtimeVehicle.Vehicle
 	lat, lon, positionReason := geo.VehiclePosition(vehicle)
 	agency, attributionReason := judges.attributor.Attribute(vehicle)
 
@@ -512,6 +514,7 @@ func observeVehicle(server models.ObaServer, source, feedID string, vehicle remo
 		stoppedAtStop:  vehicle.CurrentStatus != nil && *vehicle.CurrentStatus == gtfsrt.VehiclePosition_STOPPED_AT,
 		facts: vehicleFacts{
 			vehicle:           vehicle,
+			feedEntityID:      realtimeVehicle.FeedEntityID,
 			agency:            agency,
 			attributionReason: attributionReason,
 		},
@@ -528,7 +531,7 @@ func observeVehicle(server models.ObaServer, source, feedID string, vehicle remo
 	}
 
 	if judges.lastSeen != nil {
-		if seen, ok := judges.lastSeen.Get(judges.attributor.LastSeenKey(agency), feedID, obs.vehicleID); ok {
+		if seen, ok := judges.lastSeen.Get(judges.attributor.LastSeenKey(agency), realtimeVehicle.FeedID, obs.vehicleID); ok {
 			obs.facts.computedSpeedMps = seen.ComputedSpeedMps
 			obs.facts.speedDiscrepancyRatio = seen.SpeedDiscrepancyRatio
 		}
@@ -857,6 +860,7 @@ func (h *HistoryService) scheduleStore() *gtfs.ScheduleStore {
 func evidenceParams(obs vehicleObservation, observedAt time.Time, schedules *gtfs.ScheduleStore) dbgen.InsertVehiclePositionEvidenceParams {
 	vehicle := obs.facts.vehicle
 	params := dbgen.InsertVehiclePositionEvidenceParams{
+		FeedEntityID:          nonEmpty(obs.facts.feedEntityID),
 		VehicleSourceTime:     vehicle.Timestamp,
 		Latitude:              obs.facts.latitude,
 		Longitude:             obs.facts.longitude,

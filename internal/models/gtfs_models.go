@@ -42,11 +42,13 @@ func NewStaticData(GtfsStaticBundle *remoteGtfs.Static) *StaticData {
 //
 // FeedID remains "0" for the single configured source so existing metric
 // labels and internal freshness keys remain compatible. Vehicle IDs are the
-// final IDs from the upstream feed.
+// final IDs from the upstream feed. FeedEntityID is the FeedEntity.id of the
+// enclosing GTFS-RT entity, if present in the feed.
 type RealtimeVehicle struct {
-	Vehicle   remoteGtfs.Vehicle
-	FeedID    string
-	StateHash string
+	Vehicle      remoteGtfs.Vehicle
+	FeedID       string
+	FeedEntityID string
+	StateHash    string
 }
 
 // RealtimeFeed describes the accepted upstream realtime
