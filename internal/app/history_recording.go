@@ -12,7 +12,7 @@ import (
 )
 
 // historyFlushTimeout bounds a flush of investigation history run outside a
-// collection step: on server removal and on shutdown.
+// collection step: on shutdown.
 const historyFlushTimeout = 5 * time.Second
 
 // obaMetricsRecorder records one OBA metrics response in investigation

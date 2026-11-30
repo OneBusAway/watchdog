@@ -13,6 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"watchdog.onebusaway.org/internal/config"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/geo"
@@ -525,10 +528,37 @@ func TestCollectVehicleMetrics_NoSnapshotNoRecording(t *testing.T) {
 	}
 }
 
+type beginDeadlines struct {
+	mu        sync.Mutex
+	deadlines []time.Time
+}
+
+func (d *beginDeadlines) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if strings.EqualFold(data.SQL, "begin") {
+		deadline, _ := ctx.Deadline()
+		d.mu.Lock()
+		d.deadlines = append(d.deadlines, deadline)
+		d.mu.Unlock()
+	}
+	return ctx
+}
+
+func (d *beginDeadlines) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (d *beginDeadlines) list() []time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]time.Time(nil), d.deadlines...)
+}
+
+func (d *beginDeadlines) reset() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.deadlines = nil
+}
+
 func TestFlushRemovedServerHistory_BacklogAcrossMultipleBatches(t *testing.T) {
 	pool := dbtest.NewMigratedPool(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	t0 := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
 
@@ -556,26 +586,117 @@ func TestFlushRemovedServerHistory_BacklogAcrossMultipleBatches(t *testing.T) {
 	response.Data.Entry.AgencyIDs = []string{"agency-a"}
 	response.Data.Entry.StopIDsUnmatched = map[string][]string{"agency-a": stopIDs}
 
-	hs := history.NewHistoryService(pool, logger, "test", nil)
-	hs.RecordOBAMetrics(ctx, removed, []models.ObaServer{removed}, response, t0)
+	tracer := &beginDeadlines{}
+	cfg := pool.Config().Copy()
+	cfg.ConnConfig.Tracer = tracer
+	tracedPool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("traced pool: %v", err)
+	}
+	t.Cleanup(tracedPool.Close)
+
+	hs := history.NewHistoryService(tracedPool, logger, "test", nil)
+	hs.RecordOBAMetrics(context.Background(), removed, []models.ObaServer{removed}, response, t0)
 
 	const openEpisodesQuery = `SELECT count(*) FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL`
-	if got := dbtest.ID(t, pool, openEpisodesQuery); got != totalStops {
+	if got := dbtest.ID(t, tracedPool, openEpisodesQuery); got != totalStops {
 		t.Fatalf("opened episodes = %d, want %d", got, totalStops)
 	}
 
-	cfg := config.NewConfig(4000, "testing", []models.ObaServer{removed, kept})
-	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil)
+	tracer.reset()
+
+	appCfg := config.NewConfig(4000, "testing", []models.ObaServer{removed, kept})
+	app := New(appCfg, logger, &http.Client{}, "test", nil, tracedPool, nil)
 	app.HistoryService = hs
 
 	// Update configuration keeping only "kept", removing "removed".
 	updated := []models.ObaServer{kept}
-	cfg.UpdateConfig(updated)
-	app.OnConfigUpdated(ctx, updated)
+	appCfg.UpdateConfig(updated)
+	app.OnConfigUpdated(context.Background(), updated)
+
+	deadlines := tracer.list()
+	if len(deadlines) != 2 {
+		t.Fatalf("recorded %d transaction deadlines, want 2", len(deadlines))
+	}
+	if !deadlines[1].After(deadlines[0]) {
+		t.Fatalf("second batch deadline %v is not after first batch deadline %v", deadlines[1], deadlines[0])
+	}
 
 	// All 52 episodes across all batches must close in this single refresh pass.
-	if got := dbtest.ID(t, pool, openEpisodesQuery); got != 0 {
+	if got := dbtest.ID(t, tracedPool, openEpisodesQuery); got != 0 {
 		t.Fatalf("remaining open episodes after refresh = %d, want 0", got)
+	}
+}
+
+func TestReconcileUnmatchedStopsAtStartup_BacklogAcrossMultipleBatches(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	t0 := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+	removed := models.ObaServer{
+		ObaBaseURL: "https://startup-backlog.example.org",
+		ServerName: "StartupBacklog",
+		AgencyID:   "agency-a",
+		AgencyName: "Agency A",
+	}
+	kept := models.ObaServer{
+		ObaBaseURL: "https://kept.example.org",
+		ServerName: "Kept",
+		AgencyID:   "agency-b",
+		AgencyName: "Agency B",
+	}
+
+	const totalStops = 52
+	stopIDs := make([]string, totalStops)
+	for i := 0; i < totalStops; i++ {
+		stopIDs[i] = fmt.Sprintf("stop-%03d", i)
+	}
+
+	response := &metrics.OBAMetrics{CurrentTime: t0.UnixMilli(), Version: 2}
+	response.Data.Entry.AgencyIDs = []string{"agency-a"}
+	response.Data.Entry.StopIDsUnmatched = map[string][]string{"agency-a": stopIDs}
+
+	tracer := &beginDeadlines{}
+	cfg := pool.Config().Copy()
+	cfg.ConnConfig.Tracer = tracer
+	tracedPool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("traced pool: %v", err)
+	}
+	t.Cleanup(tracedPool.Close)
+
+	// Open 52 episodes in the database.
+	hs := history.NewHistoryService(tracedPool, logger, "test", nil)
+	hs.RecordOBAMetrics(context.Background(), removed, []models.ObaServer{removed}, response, t0)
+
+	const openEpisodesQuery = `SELECT count(*) FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL`
+	if got := dbtest.ID(t, tracedPool, openEpisodesQuery); got != totalStops {
+		t.Fatalf("opened episodes = %d, want %d", got, totalStops)
+	}
+
+	tracer.reset()
+
+	// Simulate Watchdog startup with a secondary New(...) instance over the same pool:
+	// in-memory state is empty and "removed" was removed while Watchdog was down.
+	appCfg := config.NewConfig(4000, "testing", []models.ObaServer{kept})
+	app := New(appCfg, logger, &http.Client{}, "test", nil, tracedPool, nil)
+	app.HistoryService = history.NewHistoryService(tracedPool, logger, "test", nil)
+
+	if !app.reconcileUnmatchedStopsAtStartup(context.Background(), []models.ObaServer{kept}) {
+		t.Fatal("reconcileUnmatchedStopsAtStartup reported failure")
+	}
+
+	deadlines := tracer.list()
+	if len(deadlines) != 2 {
+		t.Fatalf("recorded %d transaction deadlines, want 2", len(deadlines))
+	}
+	if !deadlines[1].After(deadlines[0]) {
+		t.Fatalf("second batch deadline %v is not after first batch deadline %v", deadlines[1], deadlines[0])
+	}
+
+	// All 52 episodes across all batches must close during startup reconciliation.
+	if got := dbtest.ID(t, tracedPool, openEpisodesQuery); got != 0 {
+		t.Fatalf("remaining open episodes after startup reconcile = %d, want 0", got)
 	}
 }
 
