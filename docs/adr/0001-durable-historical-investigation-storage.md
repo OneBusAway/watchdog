@@ -253,7 +253,7 @@ Vehicle-feed absence history and PostgreSQL-outage history are deferred question
 
 - [x] Finalize PostgreSQL DDL, indexes, endpoint URL uniqueness, and episode constraints; choose the PostgreSQL driver and migration tool. Implemented in `internal/db/migrations/00001_create_investigation_schema.sql`.
 - [x] Record each published static GTFS version with its server, source hashes, agencies and bounding boxes, in `internal/history`. The helpers that create feed URL, vehicle and reported stop and trip identities are there too; episode recording will call them.
-- [ ] Implement retention cleanup.
+- [x] Implement retention cleanup.
 - [ ] Implement snapshot records and unmatched stop/trip episodes with versioned stop metadata and compact trip-schedule context.
 - [ ] Implement vehicle stale-source, invalid-coordinate, and stopped-out-of-bounds episodes with opening/resolution evidence.
 - [x] Extend the in-memory schedule index to retain compact per-trip time windows at startup and successful static GTFS refresh; add a code comment about a future versioned PostgreSQL schedule projection if historical recalculation is required.

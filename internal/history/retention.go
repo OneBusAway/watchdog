@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/getsentry/sentry-go"
+
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/models"
+	"watchdog.onebusaway.org/internal/report"
 	"watchdog.onebusaway.org/internal/utils"
 )
 
@@ -306,4 +309,65 @@ func wrapRetention(step string, err error) error {
 		return nil
 	}
 	return fmt.Errorf("%s: %w", step, err)
+}
+
+// retentionInterval is how often RetentionRoutine runs after its first run.
+const retentionInterval = 24 * time.Hour
+
+// RetentionRoutine runs retention once straight away and then every 24 hours
+// until ctx is done. getServers is read on every run, because the configured
+// servers change while Watchdog runs. It returns at once when investigation
+// storage is disabled.
+func (h *HistoryService) RetentionRoutine(ctx context.Context, getServers func() []models.ObaServer) {
+	if h == nil || h.pool == nil {
+		return
+	}
+	h.retentionRoutine(ctx, getServers, retentionInterval)
+}
+
+func (h *HistoryService) retentionRoutine(ctx context.Context, getServers func() []models.ObaServer, interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		h.retain(ctx, getServers())
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+// retain runs retention once and logs what it deleted. A failure is logged
+// and reported to Sentry; the next run retries from where this one stopped.
+func (h *HistoryService) retain(ctx context.Context, servers []models.ObaServer) {
+	if ctx.Err() != nil {
+		return
+	}
+	counts, err := runRetention(ctx, h.pool, newRetentionWindow(time.Now().UTC(), servers, retentionBatchSize))
+	attrs := counts.logAttrs()
+	if err != nil && ctx.Err() != nil {
+		// Shutdown interrupted the run; that is not a failure to report.
+		h.logger.Info("Investigation history retention stopped", attrs...)
+		return
+	}
+	if err != nil {
+		h.logger.Error("Investigation history retention failed", append(attrs, "error", err)...)
+		report.ReportErrorWithSentryOptions(fmt.Errorf("investigation history retention: %w", err), report.SentryReportOptions{
+			Level: sentry.LevelError,
+		})
+		return
+	}
+	h.logger.Info("Investigation history retention finished", attrs...)
+}
+
+// logAttrs returns the episode batch count and the rows deleted per table,
+// as slog key-value pairs.
+func (c *retentionCounts) logAttrs() []any {
+	attrs := make([]any, 0, 2+2*len(c.tables))
+	attrs = append(attrs, "episode_batches", c.batches)
+	for _, table := range c.tables {
+		attrs = append(attrs, table, c.rows[table])
+	}
+	return attrs
 }

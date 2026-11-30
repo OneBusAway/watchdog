@@ -1,7 +1,11 @@
 package history
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -438,5 +442,77 @@ func TestRetention_Unreferenced(t *testing.T) {
 	}
 	if counts.rows["s2_cell"] != 2 {
 		t.Errorf("counted s2_cell deletions = %d, want 2", counts.rows["s2_cell"])
+	}
+}
+
+func TestRetentionRoutine_NoDatabase(t *testing.T) {
+	h := NewHistoryService(nil, discardLogger(), "test", nil)
+	done := make(chan struct{})
+	go func() {
+		h.RetentionRoutine(context.Background(), func() []models.ObaServer { return configuredServers })
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("RetentionRoutine did not return without a database")
+	}
+}
+
+// syncBuffer is a bytes.Buffer safe to read while a goroutine logs to it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestRetentionRoutine_RunsAtStartupUntilCancelled(t *testing.T) {
+	pool := newMigratedPool(t)
+	f := &retentionFixture{t: t, pool: pool}
+	agency := f.agency(f.server(configuredBaseURL), "1")
+	// Expired whatever the real clock reads.
+	expired := f.stopEpisode(agency, "stop", time.Unix(0, 0), ptr(time.Unix(1, 0)), time.Unix(1, 0))
+
+	var logs syncBuffer
+	h := NewHistoryService(pool, slog.New(slog.NewTextHandler(&logs, nil)), "test", configuredServers)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		// The interval is far longer than the test, so only the startup run
+		// can finish.
+		h.retentionRoutine(ctx, func() []models.ObaServer { return configuredServers }, time.Hour)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(10 * time.Second)
+	for !strings.Contains(logs.String(), "Investigation history retention finished") {
+		if time.Now().After(deadline) {
+			t.Fatalf("startup run did not finish; logs:\n%s", logs.String())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if f.exists("unmatched_stop_episode", "unmatched_stop_episode_id", expired) {
+		t.Error("startup run did not delete the expired episode")
+	}
+	if !strings.Contains(logs.String(), "unmatched_stop_episode=1") {
+		t.Errorf("retention log missing per-table counts:\n%s", logs.String())
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RetentionRoutine did not stop when its context was cancelled")
 	}
 }
