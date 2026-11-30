@@ -31,8 +31,9 @@ go.work.sum
 
 profile.cov
 
-# ignore the binary
+# ignore the binaries
 /watchdog
+/feedsim
 
 # Avoid Committing Configuration File
 config.json

@@ -17,7 +17,7 @@ PROMETHEUS_TEST_FILES := $(wildcard prometheus/tests/*.yml)
 PROMETHEUS_RULE_FILES := $(wildcard prometheus/rules/*.yml)
 
 compile:
-	CGO_ENABLED=0 go build -v $(LDFLAGS) -o . ./...
+	CGO_ENABLED=0 go build -v $(LDFLAGS) -o . ./cmd/watchdog
 
 docker:
 	docker build --build-arg VERSION=$(VERSION) -t watchdog .
