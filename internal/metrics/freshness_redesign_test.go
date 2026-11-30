@@ -6,12 +6,19 @@ import (
 	"time"
 
 	remoteGtfs "github.com/OneBusAway/go-gtfs"
+	"github.com/prometheus/client_golang/prometheus"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/models"
 )
 
 func TestVehicleFreshnessTransitions(t *testing.T) {
 	server := models.ObaServer{AgencyID: "fresh-agency", AgencyName: "Fresh Agency", ServerName: "fresh-server", ObaBaseURL: "https://freshness.example.com"}
+	// The counters below are global and the test checks their exact values,
+	// so remove this server's series first; otherwise a repeated run (-count)
+	// starts from the values the previous run left behind.
+	seriesLabels := prometheus.Labels{"server_url": server.ObaBaseURL}
+	GtfsRtVehicleSourceTimestampAdvances.DeletePartialMatch(seriesLabels)
+	GtfsRtVehicleStateChanges.DeletePartialMatch(seriesLabels)
 	store := gtfs.NewRealtimeStore()
 	lastSeen := NewVehicleLastSeen()
 	lat, lon := float32(47), float32(-122)
