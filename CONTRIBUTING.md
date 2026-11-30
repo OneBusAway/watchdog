@@ -38,8 +38,9 @@ targets, so a green local run and a green CI run mean the same thing.
   make vet
 ```
 
-  This vets with `-tags=integration` so the integration tests are type-checked
-  too. A bare `go vet ./...` skips them entirely, and they will rot unnoticed.
+  This vets with `-tags=integration,e2e` so the integration and end-to-end
+  tests are type-checked too. A bare `go vet ./...` skips them entirely, and
+  they will rot unnoticed.
 
 - **Testing**:
   - Write unit tests for new functionality.
