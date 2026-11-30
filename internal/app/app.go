@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"watchdog.onebusaway.org/internal/backup"
 	"watchdog.onebusaway.org/internal/config"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/gtfs"
@@ -49,6 +50,10 @@ type Application struct {
 	// HistoryService records observations in InvestigationDB. It is always
 	// set, and does nothing when InvestigationDB is nil.
 	HistoryService *history.HistoryService
+	// BackupService watches the sidecar's Litestream replica in object
+	// storage. It is nil when the SIDECAR_BACKUP_* variables are not all set,
+	// and main.go starts it only when non-nil.
+	BackupService *backup.Service
 	// obaMetricsHistory records each successful OBA metrics response. It is
 	// HistoryService when InvestigationDB is set, and nil otherwise.
 	obaMetricsHistory obaMetricsRecorder
@@ -95,7 +100,10 @@ type Application struct {
 //
 // investigationTokens are the bearer tokens the Investigation API accepts,
 // from investigation.AcceptedTokens. When empty, the API is disabled.
-func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version string, droppedStore *config.DroppedServersStore, investigationDB *pgxpool.Pool, investigationTokens []string) *Application {
+//
+// backupCfg configures the sidecar backup freshness check, from
+// backup.ConfigFromEnv. nil disables it.
+func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version string, droppedStore *config.DroppedServersStore, investigationDB *pgxpool.Pool, investigationTokens []string, backupCfg *backup.Config) *Application {
 
 	staticStore := gtfs.NewStaticStore()
 	staticStore.SetConfiguredServers(cfg.GetServers())
@@ -147,6 +155,11 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 		vehicleHistory = historyService
 	}
 
+	var backupService *backup.Service
+	if backupCfg != nil {
+		backupService = backup.NewService(*backupCfg, logger)
+	}
+
 	return &Application{
 		ConfigService:  configService,
 		GtfsService:    gtfsService,
@@ -161,6 +174,7 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 		InvestigationDB:      investigationDB,
 		InvestigationService: investigationService,
 		HistoryService:       historyService,
+		BackupService:        backupService,
 		obaMetricsHistory:    obaMetricsHistory,
 		vehicleHistory:       vehicleHistory,
 		Logger:               logger,
