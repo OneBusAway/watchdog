@@ -12,7 +12,7 @@ Watchdog is a Go service that monitors [OneBusAway](https://onebusaway.org/) (OB
 make test          # go test ./...   (unit tests; same as CI minus coverage)
 make vet           # go vet ./...
 make fmt           # gofmt -w .  (run before committing)
-make compile       # CGO_ENABLED=0 go build -v -o . ./...
+make compile       # CGO_ENABLED=0 go build -v -o . ./cmd/watchdog
 make sqlc          # regenerate internal/db/dbgen from queries + migrations
 make sqlc-check    # fail if internal/db/dbgen is stale (CI runs this)
 make test-db       # PostgreSQL tests; needs WATCHDOG_TEST_DATABASE_URL
