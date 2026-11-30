@@ -1157,3 +1157,157 @@ func TestFlushAgencies_NoDepartures(t *testing.T) {
 		t.Error("kept episode was dropped from memory")
 	}
 }
+
+func TestFlushAgencies_BatchingSharesClosingResponse(t *testing.T) {
+	h, pool, counter := newCountedHistory(t)
+	agencies := stopAgencies("a")
+
+	totalStops := unmatchedStopCloseBatchSize + 2 // 52 stops across 2 batches
+	stopIDs := make([]string, totalStops)
+	for i := 0; i < totalStops; i++ {
+		stopIDs[i] = fmt.Sprintf("stop-%03d", i)
+	}
+
+	reported := stopsResponse([]string{"a"}, map[string][]string{"a": stopIDs})
+	h.RecordOBAMetrics(ctx, stopServer, agencies, reported, stopT0)
+
+	if n := count(t, pool, "unmatched_stop_episode"); n != totalStops {
+		t.Fatalf("opened %d episodes, want %d", n, totalStops)
+	}
+
+	// Advance last_reported_at on stop-051 (which falls into the second batch).
+	newestTime := stopT0.Add(10 * time.Minute)
+	lastStopKey := unmatchedStopKey{agencyID: "a", stopID: "stop-051"}
+	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry.mu.Lock()
+	ep, ok := entry.open[lastStopKey]
+	if !ok {
+		entry.mu.Unlock()
+		t.Fatal("stop-051 not found in open episodes")
+	}
+	ep.lastReportedAt = newestTime
+	entry.mu.Unlock()
+
+	counter.reset()
+
+	// Agency "a" is removed.
+	h.FlushAgencies(ctx, stopServer.ObaBaseURL, map[string]bool{})
+
+	if n := counter.count("GetLastCompleteResponseAgency"); n != 2 {
+		t.Errorf("got %d closing batches, want 2", n)
+	}
+
+	// Check closing responses for all 52 episodes.
+	rows, err := pool.Query(ctx, `
+		SELECT s.oba_stop_id, e.closing_response_agency_id, closing.observed_at
+		FROM unmatched_stop_episode e
+		JOIN reported_stop s ON s.reported_stop_id = e.reported_stop_id
+		JOIN onebusaway_metrics_response_agency ca ON ca.response_agency_id = e.closing_response_agency_id
+		JOIN onebusaway_metrics_response closing ON closing.response_id = ca.response_id
+		ORDER BY s.oba_stop_id`)
+	if err != nil {
+		t.Fatalf("query closed episodes: %v", err)
+	}
+	defer rows.Close()
+
+	var sharedClosingAgencyID *int64
+	var countEpisodes int
+	for rows.Next() {
+		var stopID string
+		var closingAgencyID int64
+		var observedAt time.Time
+		if err := rows.Scan(&stopID, &closingAgencyID, &observedAt); err != nil {
+			t.Fatalf("scan episode: %v", err)
+		}
+		countEpisodes++
+		if sharedClosingAgencyID == nil {
+			sharedClosingAgencyID = &closingAgencyID
+		} else if closingAgencyID != *sharedClosingAgencyID {
+			t.Fatalf("stop %s closed against response_agency_id %d, want shared %d", stopID, closingAgencyID, *sharedClosingAgencyID)
+		}
+		if !observedAt.Equal(newestTime) {
+			t.Fatalf("stop %s closed_at = %v, want newest %v", stopID, observedAt, newestTime)
+		}
+	}
+	if countEpisodes != totalStops {
+		t.Fatalf("got %d closed episodes, want %d", countEpisodes, totalStops)
+	}
+
+	if totalResponses := count(t, pool, "onebusaway_metrics_response"); totalResponses != 2 {
+		t.Errorf("total responses = %d, want 2", totalResponses)
+	}
+}
+
+func TestReconcileConfiguredAgencies_BatchingSharesClosingResponse(t *testing.T) {
+	h, pool, counter := newCountedHistory(t)
+	agencies := stopAgencies("a")
+
+	totalStops := unmatchedStopCloseBatchSize + 2 // 52 stops
+	stopIDs := make([]string, totalStops)
+	for i := 0; i < totalStops; i++ {
+		stopIDs[i] = fmt.Sprintf("stop-%03d", i)
+	}
+
+	reported := stopsResponse([]string{"a"}, map[string][]string{"a": stopIDs})
+	h.RecordOBAMetrics(ctx, stopServer, agencies, reported, stopT0)
+
+	// Advance last_reported_at on stop-051 in the database.
+	newestTime := stopT0.Add(10 * time.Minute)
+	_, err := pool.Exec(ctx, `
+		UPDATE unmatched_stop_episode
+		SET last_reported_at = $1
+		WHERE reported_stop_id = (SELECT reported_stop_id FROM reported_stop WHERE oba_stop_id = 'stop-051')`,
+		newestTime)
+	if err != nil {
+		t.Fatalf("update stop-051 last_reported_at: %v", err)
+	}
+
+	// Create a fresh HistoryService simulating startup (unloaded entry).
+	hStartup := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	counter.reset()
+
+	// Reconcile removing agency "a".
+	if !hStartup.ReconcileConfiguredAgencies(ctx, stopServer, map[string]bool{}) {
+		t.Fatal("ReconcileConfiguredAgencies failed")
+	}
+
+	// Verify all episodes share the same closing response at newestTime.
+	rows, err := pool.Query(ctx, `
+		SELECT s.oba_stop_id, e.closing_response_agency_id, closing.observed_at
+		FROM unmatched_stop_episode e
+		JOIN reported_stop s ON s.reported_stop_id = e.reported_stop_id
+		JOIN onebusaway_metrics_response_agency ca ON ca.response_agency_id = e.closing_response_agency_id
+		JOIN onebusaway_metrics_response closing ON closing.response_id = ca.response_id
+		ORDER BY s.oba_stop_id`)
+	if err != nil {
+		t.Fatalf("query closed episodes: %v", err)
+	}
+	defer rows.Close()
+
+	var sharedClosingAgencyID *int64
+	var countEpisodes int
+	for rows.Next() {
+		var stopID string
+		var closingAgencyID int64
+		var observedAt time.Time
+		if err := rows.Scan(&stopID, &closingAgencyID, &observedAt); err != nil {
+			t.Fatalf("scan episode: %v", err)
+		}
+		countEpisodes++
+		if sharedClosingAgencyID == nil {
+			sharedClosingAgencyID = &closingAgencyID
+		} else if closingAgencyID != *sharedClosingAgencyID {
+			t.Fatalf("stop %s closed against response_agency_id %d, want shared %d", stopID, closingAgencyID, *sharedClosingAgencyID)
+		}
+		if !observedAt.Equal(newestTime) {
+			t.Fatalf("stop %s closed_at = %v, want newest %v", stopID, observedAt, newestTime)
+		}
+	}
+	if countEpisodes != totalStops {
+		t.Fatalf("got %d closed episodes, want %d", countEpisodes, totalStops)
+	}
+
+	if totalResponses := count(t, pool, "onebusaway_metrics_response"); totalResponses != 2 {
+		t.Errorf("total responses = %d, want 2", totalResponses)
+	}
+}
