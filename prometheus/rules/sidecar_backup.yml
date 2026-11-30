@@ -40,6 +40,6 @@ groups:
             Watchdog has failed to list {{ $labels.bucket }}/{{ $labels.prefix }}/0000/ for 10m+,
             so sidecar backup freshness is unknown: sidecar_backup_newest_object_age_seconds stays frozen at its last successful value.
             Check Watchdog's logs and Sentry for the error; likely causes are a revoked
-            or expired read-only R2 token (SIDECAR_BACKUP_* on Watchdog), a wrong
+            or expired read-only R2 token (WATCHDOG_SIDECAR_BACKUP_* on Watchdog), a wrong
             endpoint or bucket, or more level-0 objects than the listing page cap
             (which itself means Litestream compaction is broken).

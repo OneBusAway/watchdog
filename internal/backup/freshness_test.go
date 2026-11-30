@@ -254,10 +254,10 @@ func TestServiceCheckPageCapIsFailure(t *testing.T) {
 
 func TestConfigFromEnv(t *testing.T) {
 	full := map[string]string{
-		"SIDECAR_BACKUP_BUCKET":            "oba-sidecar-backups",
-		"SIDECAR_BACKUP_ENDPOINT":          "https://acct.r2.cloudflarestorage.com",
-		"SIDECAR_BACKUP_ACCESS_KEY_ID":     "id",
-		"SIDECAR_BACKUP_SECRET_ACCESS_KEY": "secret",
+		"WATCHDOG_SIDECAR_BACKUP_BUCKET":            "oba-sidecar-backups",
+		"WATCHDOG_SIDECAR_BACKUP_ENDPOINT":          "https://acct.r2.cloudflarestorage.com",
+		"WATCHDOG_SIDECAR_BACKUP_ACCESS_KEY_ID":     "id",
+		"WATCHDOG_SIDECAR_BACKUP_SECRET_ACCESS_KEY": "secret",
 	}
 	getenv := func(env map[string]string) func(string) string {
 		return func(k string) string { return env[k] }
@@ -281,7 +281,7 @@ func TestConfigFromEnv(t *testing.T) {
 	})
 
 	t.Run("overrides", func(t *testing.T) {
-		env := map[string]string{"SIDECAR_BACKUP_PREFIX": "other", "SIDECAR_BACKUP_REGION": "us-east-1"}
+		env := map[string]string{"WATCHDOG_SIDECAR_BACKUP_PREFIX": "other", "WATCHDOG_SIDECAR_BACKUP_REGION": "us-east-1"}
 		for k, v := range full {
 			env[k] = v
 		}
@@ -294,16 +294,34 @@ func TestConfigFromEnv(t *testing.T) {
 		}
 	})
 
+	// The sidecar's Litestream config uses the unprefixed SIDECAR_BACKUP_*
+	// names with a read-write token. Watchdog must never pick those up, even
+	// when a copied env group sets every one of them.
+	t.Run("the sidecar's own SIDECAR_BACKUP_* names are ignored", func(t *testing.T) {
+		cfg, err := ConfigFromEnv(getenv(map[string]string{
+			"SIDECAR_BACKUP_BUCKET":            "oba-sidecar-backups",
+			"SIDECAR_BACKUP_ENDPOINT":          "https://acct.r2.cloudflarestorage.com",
+			"SIDECAR_BACKUP_ACCESS_KEY_ID":     "litestream-id",
+			"SIDECAR_BACKUP_SECRET_ACCESS_KEY": "litestream-secret",
+			"SIDECAR_BACKUP_PREFIX":            "sidecar",
+			"SIDECAR_BACKUP_PATH":              "sidecar",
+			"SIDECAR_BACKUP_REGION":            "auto",
+		}))
+		if cfg != nil || err != nil {
+			t.Errorf("cfg=%+v err=%v, want disabled with no error", cfg, err)
+		}
+	})
+
 	t.Run("partial config is disabled with an error naming what is missing", func(t *testing.T) {
 		cfg, err := ConfigFromEnv(getenv(map[string]string{
-			"SIDECAR_BACKUP_BUCKET":            "b",
-			"SIDECAR_BACKUP_SECRET_ACCESS_KEY": "do-not-leak",
+			"WATCHDOG_SIDECAR_BACKUP_BUCKET":            "b",
+			"WATCHDOG_SIDECAR_BACKUP_SECRET_ACCESS_KEY": "do-not-leak",
 		}))
 		if cfg != nil || err == nil {
 			t.Fatalf("cfg=%+v err=%v, want disabled with an error", cfg, err)
 		}
 		msg := err.Error()
-		if !strings.Contains(msg, "SIDECAR_BACKUP_ENDPOINT") || !strings.Contains(msg, "SIDECAR_BACKUP_ACCESS_KEY_ID") {
+		if !strings.Contains(msg, "WATCHDOG_SIDECAR_BACKUP_ENDPOINT") || !strings.Contains(msg, "WATCHDOG_SIDECAR_BACKUP_ACCESS_KEY_ID") {
 			t.Errorf("error should name the missing variables: %v", err)
 		}
 		if strings.Contains(msg, "do-not-leak") {

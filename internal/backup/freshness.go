@@ -236,12 +236,12 @@ func (c Config) level0Prefix() string {
 
 // Environment variables read by ConfigFromEnv.
 const (
-	EnvBucket          = "SIDECAR_BACKUP_BUCKET"
-	EnvPrefix          = "SIDECAR_BACKUP_PREFIX"
-	EnvEndpoint        = "SIDECAR_BACKUP_ENDPOINT"
-	EnvRegion          = "SIDECAR_BACKUP_REGION"
-	EnvAccessKeyID     = "SIDECAR_BACKUP_ACCESS_KEY_ID"
-	EnvSecretAccessKey = "SIDECAR_BACKUP_SECRET_ACCESS_KEY"
+	EnvBucket          = "WATCHDOG_SIDECAR_BACKUP_BUCKET"
+	EnvPrefix          = "WATCHDOG_SIDECAR_BACKUP_PREFIX"
+	EnvEndpoint        = "WATCHDOG_SIDECAR_BACKUP_ENDPOINT"
+	EnvRegion          = "WATCHDOG_SIDECAR_BACKUP_REGION"
+	EnvAccessKeyID     = "WATCHDOG_SIDECAR_BACKUP_ACCESS_KEY_ID"
+	EnvSecretAccessKey = "WATCHDOG_SIDECAR_BACKUP_SECRET_ACCESS_KEY"
 )
 
 // ConfigFromEnv reads the check's configuration. The check is enabled only

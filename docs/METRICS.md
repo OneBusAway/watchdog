@@ -302,7 +302,7 @@ Static primary-ID collisions use `stage="parse"` and `reason="duplicate_id"`. Th
 ---
 ## 8. Sidecar Backup Freshness
 
-Emitted only when the `SIDECAR_BACKUP_*` environment variables are set (see the README). The OneBusAway sidecar streams its SQLite database to an S3-compatible bucket (Cloudflare R2) with Litestream 0.5; these metrics come from Watchdog listing that bucket once a minute.
+Emitted only when the `WATCHDOG_SIDECAR_BACKUP_*` environment variables are set (see the README). The OneBusAway sidecar streams its SQLite database to an S3-compatible bucket (Cloudflare R2) with Litestream 0.5; these metrics come from Watchdog listing that bucket once a minute.
 
 | Metric Name | Type | Labels | Unit | Description |
 | --- | --- | --- | --- | --- |

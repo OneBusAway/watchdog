@@ -51,7 +51,7 @@ type Application struct {
 	// set, and does nothing when InvestigationDB is nil.
 	HistoryService *history.HistoryService
 	// BackupService watches the sidecar's Litestream replica in object
-	// storage. It is nil when the SIDECAR_BACKUP_* variables are not all set,
+	// storage. It is nil when the WATCHDOG_SIDECAR_BACKUP_* variables are not all set,
 	// and main.go starts it only when non-nil.
 	BackupService *backup.Service
 	// obaMetricsHistory records each successful OBA metrics response. It is

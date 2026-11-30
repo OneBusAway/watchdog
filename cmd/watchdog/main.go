@@ -186,7 +186,7 @@ func main() {
 	)
 
 	// The sidecar backup freshness check is enabled only when every required
-	// SIDECAR_BACKUP_* variable is set. A partial configuration is logged and
+	// WATCHDOG_SIDECAR_BACKUP_* variable is set. A partial configuration is logged and
 	// reported (by variable name, never value) and leaves it disabled.
 	backupCfg := sidecarBackupConfig(logger)
 
@@ -343,7 +343,7 @@ func sidecarBackupConfig(logger *slog.Logger) *backup.Config {
 		logger.Error("Sidecar backup freshness check disabled", "err", err)
 		report.ReportError(err, sentry.LevelWarning)
 	case cfg == nil:
-		logger.Info("SIDECAR_BACKUP_* is not set; sidecar backup freshness check is disabled")
+		logger.Info("WATCHDOG_SIDECAR_BACKUP_* is not set; sidecar backup freshness check is disabled")
 	}
 	return cfg
 }

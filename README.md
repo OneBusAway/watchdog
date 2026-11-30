@@ -233,12 +233,12 @@ To rotate the token without downtime:
 - **Sidecar backup freshness check (optional)**
 
 ```bash
-    export SIDECAR_BACKUP_BUCKET="<bucket name>"
-    export SIDECAR_BACKUP_ENDPOINT="https://<account id>.r2.cloudflarestorage.com"
-    export SIDECAR_BACKUP_ACCESS_KEY_ID="<read-only access key id>"
-    export SIDECAR_BACKUP_SECRET_ACCESS_KEY="<read-only secret access key>"
-    export SIDECAR_BACKUP_PREFIX="sidecar"   # optional; the Litestream replica path, default "sidecar"
-    export SIDECAR_BACKUP_REGION="auto"      # optional; default "auto" (Cloudflare R2)
+    export WATCHDOG_SIDECAR_BACKUP_BUCKET="<bucket name>"
+    export WATCHDOG_SIDECAR_BACKUP_ENDPOINT="https://<account id>.r2.cloudflarestorage.com"
+    export WATCHDOG_SIDECAR_BACKUP_ACCESS_KEY_ID="<read-only access key id>"
+    export WATCHDOG_SIDECAR_BACKUP_SECRET_ACCESS_KEY="<read-only secret access key>"
+    export WATCHDOG_SIDECAR_BACKUP_PREFIX="sidecar"   # optional; the Litestream replica path, default "sidecar"
+    export WATCHDOG_SIDECAR_BACKUP_REGION="auto"      # optional; default "auto" (Cloudflare R2)
 ```
 
 The OneBusAway sidecar streams its SQLite database to an S3-compatible bucket with [Litestream](https://litestream.io/). If uploads fail (a revoked key, a changed bucket policy), Litestream only logs, and the sidecar's health check stays green. With these variables set, Watchdog lists the replica's level-0 prefix (`<prefix>/0000/`) every minute and exports `sidecar_backup_newest_object_age_seconds` and `sidecar_backup_check_success`; the `SidecarBackupStale` and `SidecarBackupCheckFailing` rules in `prometheus/rules/sidecar_backup.yml` alert on them. See [METRICS.md](docs/METRICS.md#8-sidecar-backup-freshness) for the listing strategy.
@@ -247,7 +247,7 @@ Setting these variables only produces the metrics. Production Prometheus does no
 
 The check is enabled only when the bucket, endpoint and both credentials are set. If none are set it is disabled; if only some are, Watchdog logs which variables are missing (never their values), reports it to Sentry and leaves the check disabled. It never stops Watchdog from starting.
 
-Give Watchdog its own **read-only** credentials (on Cloudflare R2, an API token with *Object Read only* permission, scoped to the sidecar backup bucket). It only lists objects, and it must not share Litestream's read-write token: revoking that token is one of the failures this check exists to catch. These variables are environment-only rather than part of `config.json`, because `config.json` is a list of OBA servers and may be served from a remote URL; the secret belongs in the environment, like `DATABASE_URL`.
+Give Watchdog its own **read-only** credentials (on Cloudflare R2, an API token with *Object Read only* permission, scoped to the sidecar backup bucket). It only lists objects, and it must not share Litestream's read-write token: revoking that token is one of the failures this check exists to catch. The variables carry a `WATCHDOG_` prefix for the same reason: the sidecar configures Litestream with the unprefixed `SIDECAR_BACKUP_*` names and its read-write token, and Watchdog deliberately ignores those, so copying the sidecar's environment into Watchdog cannot hand it that token. These variables are environment-only rather than part of `config.json`, because `config.json` is a list of OBA servers and may be served from a remote URL; the secret belongs in the environment, like `DATABASE_URL`.
 
 ## Running
 
