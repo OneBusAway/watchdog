@@ -77,16 +77,40 @@ func TestCollector_NotCalledOnFailure(t *testing.T) {
 	recorder := &fakeOBAMetricsRecorder{}
 	app.obaMetricsHistory = recorder
 
-	app.CollectMetricsForServer(context.Background(), models.ObaServer{
+	server := models.ObaServer{
 		ServerName: "failing",
 		AgencyID:   "agency-x",
 		AgencyName: "Agency X",
 		ObaBaseURL: ts.URL,
 		ObaApiKey:  "test-key",
-	})
+	}
+	app.ConfigService.Config.UpdateConfig([]models.ObaServer{server})
+	app.CollectMetricsForServer(context.Background(), server)
 
 	if calls := recorder.recorded(); len(calls) != 0 {
 		t.Fatalf("a failed fetch recorded history %d times, want 0", len(calls))
+	}
+}
+
+func TestRecordOBAMetricsHistoryRequiresConfiguredServer(t *testing.T) {
+	app := newTestApplication(t)
+	recorder := &fakeOBAMetricsRecorder{}
+	app.obaMetricsHistory = recorder
+
+	configured := models.ObaServer{ServerName: "configured", ObaBaseURL: "https://configured.example.org", AgencyID: "a"}
+	unconfigured := models.ObaServer{ServerName: "unconfigured", ObaBaseURL: "https://unconfigured.example.org", AgencyID: "b"}
+	app.ConfigService.Config.UpdateConfig([]models.ObaServer{configured})
+	response := &metrics.OBAMetrics{CurrentTime: time.Now().UnixMilli(), Version: 2}
+	ctx := context.Background()
+
+	app.recordOBAMetricsHistory(ctx, unconfigured, []models.ObaServer{unconfigured}, response, time.Now())
+	if calls := recorder.recorded(); len(calls) != 0 {
+		t.Fatalf("unconfigured server recorded history %d times, want 0", len(calls))
+	}
+
+	app.recordOBAMetricsHistory(ctx, configured, []models.ObaServer{configured}, response, time.Now())
+	if calls := recorder.recorded(); len(calls) != 1 {
+		t.Fatalf("configured server recorded history %d times, want 1", len(calls))
 	}
 }
 
@@ -102,6 +126,7 @@ func TestCollector_AgencyModeRecordsResponse(t *testing.T) {
 		ObaBaseURL: ts.URL,
 		ObaApiKey:  "test-key",
 	}
+	app.ConfigService.Config.UpdateConfig([]models.ObaServer{server})
 
 	before := time.Now().UTC()
 	app.CollectMetricsForServer(context.Background(), server)
@@ -142,6 +167,7 @@ func TestCollector_ServerModeRecordsOncePerTick(t *testing.T) {
 	recorder := &fakeOBAMetricsRecorder{}
 	app.obaMetricsHistory = recorder
 	server := models.ObaServer{ServerName: "multi", ObaBaseURL: ts.URL, ObaApiKey: "test-key"}
+	app.ConfigService.Config.UpdateConfig([]models.ObaServer{server})
 	for _, agencyID := range []string{"agency-a", "agency-b"} {
 		app.GtfsService.StaticStore.Set(models.ServerKey(ts.URL, agencyID), &models.StaticData{})
 	}
