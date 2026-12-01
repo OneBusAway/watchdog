@@ -1,0 +1,45 @@
+groups:
+  - name: sidecar-backup
+    rules:
+      # The newest Litestream level-0 object is older than 15 minutes. Litestream
+      # uploads an L0 file on every sync that has writes; the sidecar has quiet
+      # periods overnight, but Live Activity updates, alarms and device
+      # registrations write continuously, so 15 minutes without a new object
+      # means replication has stopped (revoked or rotated R2 key, changed bucket
+      # policy, Litestream crashed), not that the sidecar was idle. +Inf means
+      # the level-0 prefix is empty: nothing has ever been replicated there, or
+      # the configured prefix is wrong.
+      - alert: SidecarBackupStale
+        expr: sidecar_backup_newest_object_age_seconds > 900
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Sidecar Litestream backup is stale ({{ $labels.bucket }}/{{ $labels.prefix }})"
+          description: >-
+            The newest Litestream level-0 object under {{ $labels.bucket }}/{{ $labels.prefix }}/0000/
+            is {{ $value | humanizeDuration }} old (threshold 15m). The sidecar writes
+            continuously (Live Activities, alarms, registrations) even during its
+            overnight quiet periods, so this means replication has stopped. The
+            sidecar's /healthz stays green when Litestream uploads fail; check the
+            sidecar's logs for Litestream upload errors and the R2 token and bucket
+            policy Litestream uses. +Inf means the prefix holds no level-0 objects.
+
+      # Watchdog itself cannot list the backup bucket, so backup freshness is
+      # unknown. This is Watchdog's read-only token, not Litestream's. Critical,
+      # like WatchdogDown: a blind backup check is as bad as a stale backup,
+      # because nothing else notices either.
+      - alert: SidecarBackupCheckFailing
+        expr: sidecar_backup_check_success == 0
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Watchdog cannot check the sidecar backup ({{ $labels.bucket }}/{{ $labels.prefix }})"
+          description: >-
+            Watchdog has failed to list {{ $labels.bucket }}/{{ $labels.prefix }}/0000/ for 10m+,
+            so sidecar backup freshness is unknown: sidecar_backup_newest_object_age_seconds stays frozen at its last successful value.
+            Check Watchdog's logs and Sentry for the error; likely causes are a revoked
+            or expired read-only R2 token (WATCHDOG_SIDECAR_BACKUP_* on Watchdog), a wrong
+            endpoint or bucket, or more level-0 objects than the listing page cap
+            (which itself means Litestream compaction is broken).

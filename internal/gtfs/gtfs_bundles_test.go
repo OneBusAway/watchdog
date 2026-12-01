@@ -1900,3 +1900,104 @@ func TestStoreStaticSnapshotServerModeDropsBoxesWithoutUsableCoordinates(t *test
 		t.Errorf("published boxes = %+v, want none", published.boxes)
 	}
 }
+
+func TestVehicleFeedEntityIDs(t *testing.T) {
+	entities := []*gtfsrt.FeedEntity{
+		{
+			Id: proto.String("entity-1"),
+			Vehicle: &gtfsrt.VehiclePosition{
+				Vehicle: &gtfsrt.VehicleDescriptor{Id: proto.String("bus-1")},
+			},
+		},
+		{
+			Id: proto.String("entity-2"),
+			Vehicle: &gtfsrt.VehiclePosition{
+				Vehicle: &gtfsrt.VehicleDescriptor{Id: proto.String("bus-2")},
+			},
+		},
+		{
+			// Entity with no vehicle should be skipped.
+			Id: proto.String("entity-alert"),
+		},
+		{
+			// Entity with nil Id should map to empty string.
+			Vehicle: &gtfsrt.VehiclePosition{
+				Vehicle: &gtfsrt.VehicleDescriptor{Id: proto.String("bus-3")},
+			},
+		},
+		{
+			// Repeated vehicle ID preserves entity IDs in order.
+			Id: proto.String("entity-1-repeat"),
+			Vehicle: &gtfsrt.VehiclePosition{
+				Vehicle: &gtfsrt.VehicleDescriptor{Id: proto.String("bus-1")},
+			},
+		},
+	}
+	ids := vehicleFeedEntityIDs(entities)
+	if got := ids["bus-1"]; len(got) != 2 || got[0] != "entity-1" || got[1] != "entity-1-repeat" {
+		t.Errorf("bus-1 = %v, want [entity-1, entity-1-repeat]", got)
+	}
+	if got := ids["bus-2"]; len(got) != 1 || got[0] != "entity-2" {
+		t.Errorf("bus-2 = %v, want [entity-2]", got)
+	}
+	if got := ids["bus-3"]; len(got) != 1 || got[0] != "" {
+		t.Errorf("bus-3 = %v, want []string{\x22\x22}", got)
+	}
+	if _, ok := ids["entity-alert"]; ok {
+		t.Errorf("expected entity-alert to be excluded from vehicle feed entity IDs")
+	}
+}
+
+func TestFetchAndStoreGTFSRTFeedPopulatesFeedEntityID(t *testing.T) {
+	feed := &gtfsrt.FeedMessage{
+		Header: &gtfsrt.FeedHeader{GtfsRealtimeVersion: proto.String("2.0")},
+		Entity: []*gtfsrt.FeedEntity{
+			{
+				Id: proto.String("entity-1"),
+				Vehicle: &gtfsrt.VehiclePosition{
+					Vehicle:  &gtfsrt.VehicleDescriptor{Id: proto.String("bus-1")},
+					Position: &gtfsrt.Position{Latitude: proto.Float32(47.6), Longitude: proto.Float32(-122.3)},
+				},
+			},
+			{
+				Id: proto.String(""),
+				Vehicle: &gtfsrt.VehiclePosition{
+					Vehicle:  &gtfsrt.VehicleDescriptor{Id: proto.String("bus-2")},
+					Position: &gtfsrt.Position{Latitude: proto.Float32(47.6), Longitude: proto.Float32(-122.3)},
+				},
+			},
+		},
+	}
+	data, err := proto.Marshal(feed)
+	if err != nil {
+		t.Fatalf("marshal feed: %v", err)
+	}
+	rtServer := serveBytes(t, data)
+	defer rtServer.Close()
+
+	server := models.ObaServer{
+		ServerName: "server-1", ObaBaseURL: "https://example.com",
+		GtfsRTFeeds: []models.GtfsRTFeed{{VehiclePositionURL: rtServer.URL}},
+	}
+	store := NewRealtimeStore()
+	if err := fetchAndStoreGTFSRTFeed(context.Background(), server, store, &http.Client{}, NewRouteAgencyIndex()); err != nil {
+		t.Fatalf("fetch feed: %v", err)
+	}
+	snapshot := store.Get(server.ServerKey())
+	if snapshot == nil || len(snapshot.Vehicles) != 2 {
+		t.Fatalf("expected 2 vehicles in store, got %+v", snapshot)
+	}
+
+	got := make(map[string]string)
+	for _, v := range snapshot.Vehicles {
+		if v.Vehicle.ID != nil {
+			got[v.Vehicle.ID.ID] = v.FeedEntityID
+		}
+	}
+	if got["bus-1"] != "entity-1" {
+		t.Errorf("bus-1 FeedEntityID = %q, want entity-1", got["bus-1"])
+	}
+	if got["bus-2"] != "" {
+		t.Errorf("bus-2 FeedEntityID = %q, want empty string", got["bus-2"])
+	}
+}

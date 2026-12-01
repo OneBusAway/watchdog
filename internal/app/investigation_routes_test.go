@@ -31,7 +31,7 @@ func newAppWithTokens(t *testing.T, current, next string) (*Application, string)
 
 	cfg := config.NewConfig(4000, "testing", nil)
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-	app := New(cfg, quiet, &http.Client{Timeout: 5 * time.Second}, "test", config.NewDroppedServersStore(), nil, tokens)
+	app := New(cfg, quiet, &http.Client{Timeout: 5 * time.Second}, "test", config.NewDroppedServersStore(), nil, tokens, nil)
 	return app, logs.String()
 }
 
@@ -108,7 +108,7 @@ func TestRoutes_InvestigationServiceFetchInterval(t *testing.T) {
 	cfg := config.NewConfig(4000, "testing", nil)
 	cfg.FetchInterval = 12
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-	app := New(cfg, quiet, &http.Client{Timeout: 5 * time.Second}, "test", config.NewDroppedServersStore(), nil, []string{"test-token"})
+	app := New(cfg, quiet, &http.Client{Timeout: 5 * time.Second}, "test", config.NewDroppedServersStore(), nil, []string{"test-token"}, nil)
 
 	if got := app.InvestigationService.FetchInterval(); got != 12*time.Second {
 		t.Errorf("FetchInterval = %v, want 12s", got)

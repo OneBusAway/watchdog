@@ -10,7 +10,7 @@ RUN go mod download && go mod verify
 ARG VERSION=dev
 
 COPY . .
-RUN CGO_ENABLED=0 go build -v -ldflags="-X main.version=${VERSION}" -o . ./...
+RUN CGO_ENABLED=0 go build -v -ldflags="-X main.version=${VERSION}" -o . ./cmd/watchdog
 
 # Final stage
 FROM debian:bookworm-slim

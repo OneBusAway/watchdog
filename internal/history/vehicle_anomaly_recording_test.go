@@ -11,6 +11,7 @@ import (
 	gtfsrt "github.com/OneBusAway/go-gtfs/proto"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
@@ -648,6 +649,83 @@ func TestRecordVehiclePositions_EvidenceCarriesComputedSpeed(t *testing.T) {
 	}
 }
 
+func TestRecordVehiclePositions_EvidenceCarriesFeedEntityID(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	attributor := metrics.NewVehicleAttributor(vehicleServer, nil, nil)
+	snapshot := &models.RealtimeData{
+		ObservationAt: vehicleT0,
+		Vehicles: []models.RealtimeVehicle{
+			{
+				Vehicle:      zeroCoordinates(testVehicle("bus-1", vehicleT0)),
+				FeedID:       "0",
+				FeedEntityID: "entity-bus-1",
+			},
+			{
+				Vehicle:      zeroCoordinates(testVehicle("bus-2", vehicleT0)),
+				FeedID:       "0",
+				FeedEntityID: "",
+			},
+		},
+		Feeds: []models.RealtimeFeed{{
+			FeedID:             "0",
+			FeedURL:            utils.SanitizeServerURL(vehicleFeedURL),
+			FullDataset:        true,
+			SourceKey:          models.FeedSourceKey(vehicleFeedURL),
+			ReportedVehicleIDs: map[string]struct{}{"bus-1": {}, "bus-2": {}},
+		}},
+	}
+
+	h.RecordVehiclePositions(ctx, vehicleServer, snapshot, attributor, testBoxes(vehicleServer), nil)
+
+	rows, err := pool.Query(ctx, `
+		SELECT v.external_vehicle_id, pe.vehicle_position_evidence_id, pe.feed_entity_id
+		FROM vehicle_position_evidence pe
+		JOIN vehicle_entity v ON v.vehicle_entity_id = pe.vehicle_entity_id
+		ORDER BY v.external_vehicle_id`)
+	if err != nil {
+		t.Fatalf("read evidence: %v", err)
+	}
+	defer rows.Close()
+	type evResult struct {
+		id           int64
+		feedEntityID *string
+	}
+	got := map[string]evResult{}
+	for rows.Next() {
+		var extID string
+		var evID int64
+		var feedEntityID *string
+		if err := rows.Scan(&extID, &evID, &feedEntityID); err != nil {
+			t.Fatalf("scan evidence: %v", err)
+		}
+		got[extID] = evResult{id: evID, feedEntityID: feedEntityID}
+	}
+	if r, ok := got["bus-1"]; !ok || r.feedEntityID == nil || *r.feedEntityID != "entity-bus-1" {
+		t.Errorf("bus-1 feed_entity_id = %v; want entity-bus-1", r.feedEntityID)
+	}
+	if r, ok := got["bus-2"]; !ok || r.feedEntityID != nil {
+		t.Errorf("bus-2 feed_entity_id = %v; want nil", r.feedEntityID)
+	}
+
+	// Verify that GetVehiclePositionEvidence (the query backing E27 /v1/vehicle-position-evidence)
+	// returns the populated and null feed_entity_id values.
+	q := dbgen.New(pool)
+	apiRows, err := q.GetVehiclePositionEvidence(ctx, []int64{got["bus-1"].id, got["bus-2"].id})
+	if err != nil {
+		t.Fatalf("GetVehiclePositionEvidence: %v", err)
+	}
+	byID := map[int64]*string{}
+	for _, row := range apiRows {
+		byID[row.VehiclePositionEvidenceID] = row.FeedEntityID
+	}
+	if id := byID[got["bus-1"].id]; id == nil || *id != "entity-bus-1" {
+		t.Errorf("bus-1 API row feed_entity_id = %v; want entity-bus-1", id)
+	}
+	if id := byID[got["bus-2"].id]; id != nil {
+		t.Errorf("bus-2 API row feed_entity_id = %v; want nil", id)
+	}
+}
+
 // Feeds that select the agency by query string share one sanitized feed URL.
 // Each entry's full dataset holds only its own agency's vehicles, so it must
 // leave the other entry's open episode alone, every tick.
@@ -1048,7 +1126,7 @@ func TestCloseDepartedVehicleEpisodes_FallbackLookupWhenEndpointIDZero(t *testin
 		t.Fatalf("want 1 seeded episode, got %d", len(episodes))
 	}
 
-	if !h.closeDepartedVehicleEpisodes(ctx, vehicleServer, vehicleDeparture{episodeID: episodes[0].id, endpointID: 0}) {
+	if !h.closeDepartedVehicleEpisodes(ctx, vehicleServer, nil, time.Time{}, vehicleDeparture{episodeID: episodes[0].id, endpointID: 0}) {
 		t.Fatal("closeDepartedVehicleEpisodes failed with endpointID: 0")
 	}
 
@@ -1058,7 +1136,8 @@ func TestCloseDepartedVehicleEpisodes_FallbackLookupWhenEndpointIDZero(t *testin
 }
 
 // Departures are committed in bounded batches of 50. When closing more than 50
-// episodes, each batch commits incrementally (#480).
+// episodes, each batch commits incrementally (#480) and all batches share one
+// synthetic closing response per endpoint (#490).
 func TestCloseOpenVehicleEpisodes_Batching(t *testing.T) {
 	h, pool, _ := newCountedHistory(t)
 	vehicles := make([]remoteGtfs.Vehicle, 52)
@@ -1081,5 +1160,46 @@ func TestCloseOpenVehicleEpisodes_Batching(t *testing.T) {
 		if ep.closeReason == nil || *ep.closeReason != string(closeFeedRemoved) {
 			t.Fatalf("episode %+v did not close with feed_removed", ep)
 		}
+	}
+
+	rows, err := pool.Query(ctx, `
+		SELECT e.vehicle_anomaly_episode_id, e.closing_response_id, r.observed_at
+		FROM vehicle_anomaly_episode e
+		JOIN vehicle_position_response r ON r.vehicle_position_response_id = e.closing_response_id
+		ORDER BY e.vehicle_anomaly_episode_id`)
+	if err != nil {
+		t.Fatalf("query closed episodes: %v", err)
+	}
+	defer rows.Close()
+
+	var sharedClosingID *int64
+	var sharedObservedAt *time.Time
+	countEpisodes := 0
+	for rows.Next() {
+		var epID int64
+		var closingID int64
+		var observedAt time.Time
+		if err := rows.Scan(&epID, &closingID, &observedAt); err != nil {
+			t.Fatalf("scan episode: %v", err)
+		}
+		countEpisodes++
+		if sharedClosingID == nil {
+			sharedClosingID = &closingID
+			sharedObservedAt = &observedAt
+		} else {
+			if closingID != *sharedClosingID {
+				t.Fatalf("episode %d closed with response %d, want shared %d", epID, closingID, *sharedClosingID)
+			}
+			if !observedAt.Equal(*sharedObservedAt) {
+				t.Fatalf("episode %d closed_at = %v, want shared %v", epID, observedAt, *sharedObservedAt)
+			}
+		}
+	}
+	if countEpisodes != 52 {
+		t.Fatalf("got %d closed episodes, want 52", countEpisodes)
+	}
+
+	if totalResponses := count(t, pool, "vehicle_position_response"); totalResponses != 2 {
+		t.Errorf("total responses = %d, want 2", totalResponses)
 	}
 }

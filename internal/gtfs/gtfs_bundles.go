@@ -1134,6 +1134,7 @@ func parseGTFSRTFeed(ctx context.Context, server models.ObaServer, client *http.
 
 	payloadHash := canonicalEntityHash(raw.Entity)
 	stateHashes := vehicleStateHashes(entities)
+	feedEntityIDs := vehicleFeedEntityIDs(entities)
 	vehicleEntities := 0
 	missingTimestamps := 0
 	reportedVehicleIDs := make(map[string]struct{})
@@ -1192,7 +1193,17 @@ func parseGTFSRTFeed(ctx context.Context, server models.ObaServer, client *http.
 			stateHash = hashes[0]
 			stateHashes[id] = hashes[1:]
 		}
-		snapshot.Vehicles = append(snapshot.Vehicles, models.RealtimeVehicle{Vehicle: vehicle, FeedID: feedID, StateHash: stateHash})
+		feedEntityID := ""
+		if ids := feedEntityIDs[id]; len(ids) > 0 {
+			feedEntityID = ids[0]
+			feedEntityIDs[id] = ids[1:]
+		}
+		snapshot.Vehicles = append(snapshot.Vehicles, models.RealtimeVehicle{
+			Vehicle:      vehicle,
+			FeedID:       feedID,
+			FeedEntityID: feedEntityID,
+			StateHash:    stateHash,
+		})
 	}
 	return snapshot, observation, nil
 }
@@ -1210,6 +1221,21 @@ func canonicalEntityHash(entities []*gtfsrt.FeedEntity) string {
 	sort.Strings(hashes)
 	sum := sha256.Sum256([]byte(strings.Join(hashes, "\n")))
 	return hex.EncodeToString(sum[:])
+}
+
+// vehicleFeedEntityIDs extracts GTFS-RT feed entity IDs for each vehicle
+// position, keyed by vehicle ID. Repeated vehicle IDs in the same message
+// preserve their entity IDs in appearance order.
+func vehicleFeedEntityIDs(entities []*gtfsrt.FeedEntity) map[string][]string {
+	ids := make(map[string][]string)
+	for _, entity := range entities {
+		if entity.GetVehicle() == nil {
+			continue
+		}
+		id := entity.GetVehicle().GetVehicle().GetId()
+		ids[id] = append(ids[id], entity.GetId())
+	}
+	return ids
 }
 
 func vehicleStateHashes(entities []*gtfsrt.FeedEntity) map[string][]string {

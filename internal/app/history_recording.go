@@ -27,12 +27,28 @@ type obaMetricsRecorder interface {
 // collection: HistoryService logs and reports them. A server-scoped response
 // is recorded even when no agency check ran: OBA listing no agency at all is
 // exactly what closes the open episodes of agencies it stopped listing
-// (#438).
+// (#438). The membership check skips entries removed since the tick began;
+// this is best-effort because a refresh may remove an entry after the check.
+// refreshHistory serializes its flush via collectMu, which guarantees nothing
+// survives that flush.
 func (app *Application) recordOBAMetricsHistory(ctx context.Context, server models.ObaServer, agencies []models.ObaServer, response *metrics.OBAMetrics, observedAt time.Time) {
 	if app.obaMetricsHistory == nil || response == nil {
 		return
 	}
 	if len(agencies) == 0 && !server.IsServerScoped() {
+		return
+	}
+	config := app.ConfigService.Config
+	config.Mu.RLock()
+	configured := false
+	for _, current := range config.Servers {
+		if current.ServerKey() == server.ServerKey() {
+			configured = true
+			break
+		}
+	}
+	config.Mu.RUnlock()
+	if !configured {
 		return
 	}
 	app.obaMetricsHistory.RecordOBAMetrics(ctx, server, agencies, response, observedAt)

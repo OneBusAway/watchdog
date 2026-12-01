@@ -17,7 +17,7 @@ PROMETHEUS_TEST_FILES := $(wildcard prometheus/tests/*.yml)
 PROMETHEUS_RULE_FILES := $(wildcard prometheus/rules/*.yml)
 
 compile:
-	CGO_ENABLED=0 go build -v $(LDFLAGS) -o . ./...
+	CGO_ENABLED=0 go build -v $(LDFLAGS) -o . ./cmd/watchdog
 
 docker:
 	docker build --build-arg VERSION=$(VERSION) -t watchdog .
@@ -73,12 +73,12 @@ sqlc:
 sqlc-check:
 	$(SQLC) diff
 
-# The integration tests are behind a build tag and never run in CI, so nothing
-# else type-checks them and they rot silently. The tagged run is a superset of
-# the untagged one for as long as no file carries a !integration constraint --
-# add one and this stops covering it.
+# The integration and e2e tests are behind build tags and never run in CI, so
+# nothing else type-checks them and they rot silently. The tagged run is a
+# superset of the untagged one for as long as no file carries a !integration or
+# !e2e constraint -- add one and this stops covering it.
 vet:
-	go vet -tags=integration ./...
+	go vet -tags=integration,e2e ./...
 
 # End-to-end tests: Watchdog, PostgreSQL and the feedsim feed simulator in
 # Docker. feedsim serves scenarios that inject incidents on demand, and the

@@ -23,17 +23,16 @@ func newEmptyApplication(t *testing.T) *Application {
 	cfg := config.NewConfig(4000, "testing", nil)
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 	client := &http.Client{Timeout: 5 * time.Second}
-	return New(cfg, logger, client, "test", config.NewDroppedServersStore(), nil, nil)
+	return New(cfg, logger, client, "test", config.NewDroppedServersStore(), nil, nil, nil)
 }
 
 // TestEmptyStartPicksUpFirstServersOnRefresh pins the 0 -> N transition: a
 // process that booted with no servers must treat the first non-empty refresh
 // exactly like any other newcomer and download its static bundle at once.
 func TestEmptyStartPicksUpFirstServersOnRefresh(t *testing.T) {
-	bundle, err := os.ReadFile("../../testdata/gtfs.zip")
-	if err != nil {
-		t.Fatal(err)
-	}
+	// A minimal feed: parsing the full testdata bundle takes seconds under
+	// -race, which is too close to the deadline below on a busy machine.
+	bundle := backendHashTestFeed(t)
 	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/zip")
 		_, _ = w.Write(bundle)

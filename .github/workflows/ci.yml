@@ -68,8 +68,8 @@ jobs:
       - name: Test Prometheus rules and panel freshness
         run: make promtool-test
 
-      # make vet runs go vet with -tags=integration; see the Makefile for why
-      # that tag matters and what would invalidate it.
+      # make vet runs go vet with -tags=integration,e2e; see the Makefile for
+      # why those tags matter and what would invalidate them.
       - name: Vet
         run: make vet
 
