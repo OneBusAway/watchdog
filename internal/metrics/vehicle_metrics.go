@@ -341,6 +341,13 @@ func trackVehicleTelemetry(server models.ObaServer, agencies []models.ObaServer,
 			vehicleLastSeen.RemoveVehicleFromOtherAgencies(server, feedID, vehicleID, agencyKey)
 		}
 		prev, ok := vehicleLastSeen.Get(agencyKey, feedID, vehicleID)
+		if ok && (prev.AgencyID != agency.AgencyID || prev.AgencyName != agency.AgencyName || prev.ServerName != serverName || prev.ServerURL != serverURL) {
+			// The agency or server was renamed under the same server key. The
+			// last-seen entry is about to take the new labels, so nothing would
+			// ever delete the series emitted under the old ones.
+			deleteVehicleSeries([]LastSeen{prev})
+			prev.clearComputedSpeed()
+		}
 		labels := []string{vehicleID, agency.AgencyID, agency.AgencyName, serverName, serverURL, feedID}
 		stateHash := realtimeVehicle.StateHash
 		if stateHash == "" {

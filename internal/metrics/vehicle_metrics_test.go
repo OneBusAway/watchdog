@@ -10,6 +10,7 @@ import (
 	remoteGtfs "github.com/OneBusAway/go-gtfs"
 	onebusaway "github.com/OneBusAway/go-sdk"
 	"github.com/OneBusAway/go-sdk/option"
+	"github.com/prometheus/client_golang/prometheus"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/models"
@@ -548,5 +549,52 @@ func TestVehicleAttributorLastSeenKey(t *testing.T) {
 	}
 	if got := attributor.LastSeenKey(models.ObaServer{}); got != serverMode.ServerKey() {
 		t.Errorf("unattributed key = %q, want %q", got, serverMode.ServerKey())
+	}
+}
+
+func TestTrackVehicleTelemetryRetiresSeriesOnRename(t *testing.T) {
+	// A config refresh can rename the agency or server while the server key
+	// (base URL + agency ID) stays the same. The vehicle's series under the
+	// old labels must go, or they sit on /metrics frozen until restart: the
+	// last-seen entry now carries the new labels, so no sweep deletes them.
+	server := models.ObaServer{AgencyID: "agency-r", ObaBaseURL: "https://rename.example.com", AgencyName: "Old Agency", ServerName: "old-server"}
+	lat, lon := float32(47.6), float32(-122.3)
+	ts := time.Now().UTC().Add(-time.Minute)
+	store := gtfs.NewRealtimeStore()
+	store.Set(server.ServerKey(), &models.RealtimeData{
+		Vehicles: []models.RealtimeVehicle{{FeedID: "0", StateHash: "h1", Vehicle: remoteGtfs.Vehicle{
+			ID:        &remoteGtfs.VehicleID{ID: "v-1"},
+			Position:  &remoteGtfs.Position{Latitude: &lat, Longitude: &lon},
+			Timestamp: &ts,
+		}}},
+		ObservationAt: time.Now().UTC(),
+	})
+	lastSeen := NewVehicleLastSeen()
+	if err := trackVehicleTelemetry(server, nil, lastSeen, store, gtfs.NewRouteAgencyIndex()); err != nil {
+		t.Fatalf("first track: %v", err)
+	}
+
+	renamed := server
+	renamed.AgencyName = "New Agency"
+	renamed.ServerName = "new-server"
+	if err := trackVehicleTelemetry(renamed, nil, lastSeen, store, gtfs.NewRouteAgencyIndex()); err != nil {
+		t.Fatalf("second track: %v", err)
+	}
+
+	old := map[string]string{"vehicle_id": "v-1", "server_url": server.ObaBaseURL, "agency_name": "Old Agency"}
+	for name, vec := range map[string]prometheus.Collector{
+		"gtfs_rt_vehicle_source_timestamp_seconds":             GtfsRtVehicleSourceTimestamp,
+		"gtfs_rt_vehicle_state_last_changed_timestamp_seconds": GtfsRtVehicleStateLastChangedTimestamp,
+	} {
+		if got := seriesMatching(vec, old); len(got) != 0 {
+			t.Errorf("%s: old-name series was not retired on rename: %d series", name, len(got))
+		}
+	}
+
+	// The sweep then retires the current labels, leaving nothing behind.
+	lastSeen.RemoveAgency(renamed.ServerKey())
+	all := map[string]string{"vehicle_id": "v-1", "server_url": server.ObaBaseURL}
+	if got := seriesMatching(GtfsRtVehicleStateLastChangedTimestamp, all); len(got) != 0 {
+		t.Fatalf("expected no vehicle series after RemoveAgency, got %d", len(got))
 	}
 }
