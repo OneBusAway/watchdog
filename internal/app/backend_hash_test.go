@@ -220,7 +220,7 @@ func TestBackendHashGaugeLifecycleAndAPIHealth(t *testing.T) {
 	assertGauge(1, true)
 }
 
-// backendHashTestFeed builds a minimal valid feed for the gauge publication test.
+// backendHashTestFeed builds a minimal valid feed for agency 40.
 // Its service runs until 2099, so the bundle never expires under the real clock.
 func backendHashTestFeed(t *testing.T) []byte {
 	t.Helper()
