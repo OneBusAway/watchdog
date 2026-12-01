@@ -225,7 +225,7 @@ Static primary-ID collisions use `stage="parse"` and `reason="duplicate_id"`. Th
   ```
   In agency-mode (an entry with an `agency_id`) only vehicles uniquely resolved to the configured agency reach these passes, so no empty-`agency_id`, aggregate unattributed, reason, or candidate-association series is published.
 - **Bounding box accuracy depends on attribution:** `gtfs_rt_stopped_out_of_bounds_vehicles` is attributed per agency. Agency-mode uses the box calculated from its owned static snapshot and does not fall back to a server union. In server-mode, attributed vehicles use their agency box when available and otherwise use the server-wide union; unattributed vehicles use that server-scoped union box.
-- **Series cleanup:** Successful `FULL_DATASET` snapshots retire per-vehicle state/source/speed series for entities that left the feed. The expiry routine also retires both in-memory state and Prometheus series. Differential feeds do not trigger absence cleanup.
+- **Series cleanup:** Successful `FULL_DATASET` snapshots retire per-vehicle state/source/speed series for entities that left the feed. The expiry routine also retires both in-memory state and Prometheus series. Differential feeds do not trigger absence cleanup. When an agency or server is renamed under the same server key, the vehicle's series under the old labels are retired on its next observation.
 - **Speed discrepancy ratio:** Persistent high ratios may mean faulty onboard GPS.
 - **Invalid coordinates:** If >0, indicates bad GPS or malformed feed data.
 - **Spec reference:**
