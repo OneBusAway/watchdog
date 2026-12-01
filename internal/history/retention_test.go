@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"watchdog.onebusaway.org/internal/db/dbtest"
@@ -227,31 +228,11 @@ func TestRetention_ClosedAfter90Days(t *testing.T) {
 	}
 }
 
-func TestRetention_OpenConfiguredKept(t *testing.T) {
+func TestRetention_OpenConfiguredAfter90Days(t *testing.T) {
 	f := newRetentionFixture(t)
 	server := f.server(configuredBaseURL)
 	agency := f.agency(server, "1")
 	endpoint := f.endpoint(server, "https://configured.example.com/vehicles")
-
-	stop := f.stopEpisode(agency, "stop", daysAgo(400), nil, daysAgo(200))
-	vehicle := f.vehicleEpisode(endpoint, "bus", daysAgo(400), nil, daysAgo(200))
-
-	f.run(configuredServers, retentionBatchSize)
-
-	if !f.exists("unmatched_stop_episode", "unmatched_stop_episode_id", stop) {
-		t.Error("open stop episode of a configured server was deleted")
-	}
-	if !f.exists("vehicle_anomaly_episode", "vehicle_anomaly_episode_id", vehicle) {
-		t.Error("open vehicle episode of a configured server was deleted")
-	}
-}
-
-func TestRetention_OpenRemovedServer(t *testing.T) {
-	f := newRetentionFixture(t)
-	f.server(configuredBaseURL)
-	removed := f.server(removedBaseURL)
-	agency := f.agency(removed, "1")
-	endpoint := f.endpoint(removed, "https://removed.example.com/vehicles")
 
 	expiredStop := f.stopEpisode(agency, "stop-91", daysAgo(120), nil, daysAgo(91))
 	keptStop := f.stopEpisode(agency, "stop-89", daysAgo(120), nil, daysAgo(89))
@@ -279,6 +260,28 @@ func TestRetention_OpenRemovedServer(t *testing.T) {
 		if got := f.exists(c.table, c.column, c.id); got != c.want {
 			t.Errorf("%s: exists = %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// Recording closes a removed server's open episodes; until it does,
+// retention leaves them alone however old they are.
+func TestRetention_OpenUnconfiguredKept(t *testing.T) {
+	f := newRetentionFixture(t)
+	f.server(configuredBaseURL)
+	removed := f.server(removedBaseURL)
+	agency := f.agency(removed, "1")
+	endpoint := f.endpoint(removed, "https://removed.example.com/vehicles")
+
+	stop := f.stopEpisode(agency, "stop", daysAgo(400), nil, daysAgo(200))
+	vehicle := f.vehicleEpisode(endpoint, "bus", daysAgo(400), nil, daysAgo(200))
+
+	f.run(configuredServers, retentionBatchSize)
+
+	if !f.exists("unmatched_stop_episode", "unmatched_stop_episode_id", stop) {
+		t.Error("open stop episode of an unconfigured server was deleted")
+	}
+	if !f.exists("vehicle_anomaly_episode", "vehicle_anomaly_episode_id", vehicle) {
+		t.Error("open vehicle episode of an unconfigured server was deleted")
 	}
 }
 
@@ -383,6 +386,10 @@ func TestRetention_Unreferenced(t *testing.T) {
 		RETURNING response_agency_id`, keptFirst, agencyB)
 	oldUnreferenced := f.responseAgency(agencyB, daysAgo(100))
 	recentUnreferenced := f.responseAgency(agencyB, daysAgo(5))
+	parentOf := func(responseAgencyID int64) int64 {
+		return f.id("SELECT response_id FROM onebusaway_metrics_response_agency WHERE response_agency_id = $1", responseAgencyID)
+	}
+	siblingResponse, oldResponse, recentResponse := parentOf(siblingRow), parentOf(oldUnreferenced), parentOf(recentUnreferenced)
 
 	counts := f.run(configuredServers, retentionBatchSize)
 
@@ -416,6 +423,9 @@ func TestRetention_Unreferenced(t *testing.T) {
 		{"referenced response's sibling agency row", "onebusaway_metrics_response_agency", "response_agency_id", siblingRow, true},
 		{"old unreferenced response", "onebusaway_metrics_response_agency", "response_agency_id", oldUnreferenced, false},
 		{"recent unreferenced response", "onebusaway_metrics_response_agency", "response_agency_id", recentUnreferenced, true},
+		{"referenced response", "onebusaway_metrics_response", "response_id", siblingResponse, true},
+		{"old unreferenced response's parent", "onebusaway_metrics_response", "response_id", oldResponse, false},
+		{"recent unreferenced response's parent", "onebusaway_metrics_response", "response_id", recentResponse, true},
 	} {
 		if got := f.exists(c.table, c.column, c.id); got != c.want {
 			t.Errorf("%s: exists = %v, want %v", c.name, got, c.want)
@@ -427,12 +437,16 @@ func TestRetention_Unreferenced(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list s2 cells: %v", err)
 	}
+	defer rows.Close()
 	for rows.Next() {
 		var cell string
 		if err := rows.Scan(&cell); err != nil {
 			t.Fatalf("scan s2 cell: %v", err)
 		}
 		cells = append(cells, cell)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("list s2 cells: %v", err)
 	}
 	if len(cells) != 1 || cells[0] != "cell-kept" {
 		t.Errorf("s2 cells left = %v, want [cell-kept]", cells)
@@ -487,6 +501,7 @@ func TestRetentionRoutine_RunsAtStartupUntilCancelled(t *testing.T) {
 	var logs syncBuffer
 	h := NewHistoryService(pool, slog.New(slog.NewTextHandler(&logs, nil)), "test", configuredServers)
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	done := make(chan struct{})
 	go func() {
 		// The interval is far longer than the test, so only the startup run
@@ -514,5 +529,83 @@ func TestRetentionRoutine_RunsAtStartupUntilCancelled(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("RetentionRoutine did not stop when its context was cancelled")
+	}
+}
+
+func TestRetentionRoutine_SkipsWithoutServers(t *testing.T) {
+	f := newRetentionFixture(t)
+	agency := f.agency(f.server(configuredBaseURL), "1")
+	expired := f.stopEpisode(agency, "stop", time.Unix(0, 0), ptr(time.Unix(1, 0)), time.Unix(1, 0))
+	current := f.staticVersion(f.id("SELECT server_id FROM agency WHERE agency_id = $1", agency), time.Unix(0, 0), true)
+
+	var logs syncBuffer
+	h := NewHistoryService(f.pool, slog.New(slog.NewTextHandler(&logs, nil)), "test", nil)
+	h.retain(context.Background(), nil)
+
+	if !f.exists("unmatched_stop_episode", "unmatched_stop_episode_id", expired) {
+		t.Error("retention ran without configured servers")
+	}
+	if !f.exists("gtfs_static_version", "gtfs_static_version_id", current) {
+		t.Error("retention deleted a static version without configured servers")
+	}
+	if !strings.Contains(logs.String(), "retention skipped: no configured servers") {
+		t.Errorf("skip not logged:\n%s", logs.String())
+	}
+}
+
+// publishingDB commits a new static version, once, right after the static
+// step reads its keep list and before it deletes against it.
+type publishingDB struct {
+	*pgxpool.Pool
+	publish func()
+	once    sync.Once
+}
+
+func (d *publishingDB) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := d.Pool.Begin(ctx)
+	return &publishingTx{Tx: tx, db: d}, err
+}
+
+func (d *publishingDB) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
+	tx, err := d.Pool.BeginTx(ctx, opts)
+	return &publishingTx{Tx: tx, db: d}, err
+}
+
+type publishingTx struct {
+	pgx.Tx
+	db *publishingDB
+}
+
+func (tx *publishingTx) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
+	rows, err := tx.Tx.Query(ctx, sql, args...)
+	if strings.Contains(sql, "ListNewestServerScopedGTFSStaticVersions") {
+		tx.db.once.Do(tx.db.publish)
+	}
+	return rows, err
+}
+
+func TestRetention_StaticVersionPublishedDuringCleanup(t *testing.T) {
+	f := newRetentionFixture(t)
+	server := f.server(configuredBaseURL)
+	f.staticVersion(server, daysAgo(30), true)
+
+	var published, publishedBox int64
+	db := &publishingDB{Pool: f.pool}
+	db.publish = func() {
+		published = f.staticVersion(server, daysAgo(1), true)
+		publishedBox = f.boundingBox(published, server)
+	}
+	if _, err := runRetention(context.Background(), db, newRetentionWindow(retentionNow, configuredServers, retentionBatchSize)); err != nil {
+		t.Fatalf("runRetention: %v", err)
+	}
+
+	if published == 0 {
+		t.Fatal("the static step never read its keep list")
+	}
+	if !f.exists("gtfs_static_version", "gtfs_static_version_id", published) {
+		t.Error("a static version published during cleanup was deleted")
+	}
+	if !f.exists("bounding_box_version", "bounding_box_version_id", publishedBox) {
+		t.Error("the bounding box of a static version published during cleanup was deleted")
 	}
 }

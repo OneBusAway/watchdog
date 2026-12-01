@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/getsentry/sentry-go"
+	"github.com/jackc/pgx/v5"
 
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/models"
@@ -14,9 +15,10 @@ import (
 )
 
 // Retention follows D16 in docs/investigation-api.md: closed episodes are
-// deleted 90 days after closed_at, and open episodes of servers no longer in
-// the configuration 90 days after their last observation. Rows nothing
-// references any more are deleted afterwards.
+// deleted 90 days after closed_at, and open episodes of configured servers 90
+// days after their last observation. Episodes of a removed server or feed are
+// closed when it leaves the configuration, so the closed rule covers them.
+// Rows nothing references any more are deleted afterwards.
 const (
 	retentionPeriod    = 90 * 24 * time.Hour
 	retentionBatchSize = 1000
@@ -69,7 +71,7 @@ func (c *retentionCounts) merge(other retentionCounts) {
 	c.batches += other.batches
 }
 
-func runRetention(ctx context.Context, db txBeginner, window retentionWindow) (retentionCounts, error) {
+func runRetention(ctx context.Context, db retentionDB, window retentionWindow) (retentionCounts, error) {
 	var counts retentionCounts
 	if err := deleteExpiredEpisodes(ctx, db, window, &counts); err != nil {
 		return counts, err
@@ -194,21 +196,46 @@ func deleteExpiredTripEpisodes(ctx context.Context, q *dbgen.Queries, window ret
 	return len(ids), nil
 }
 
-type unreferencedStep func(context.Context, *dbgen.Queries, retentionWindow, *retentionCounts) error
+// retentionDB is the pool retention runs against. BeginTx lets a step pick
+// its isolation level.
+type retentionDB interface {
+	txBeginner
+	BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error)
+}
 
-func deleteUnreferenced(ctx context.Context, db txBeginner, window retentionWindow, counts *retentionCounts) error {
+// repeatableRead begins its transactions at REPEATABLE READ, so every
+// statement in one reads the same snapshot.
+type repeatableRead struct{ db retentionDB }
+
+func (r repeatableRead) Begin(ctx context.Context) (pgx.Tx, error) {
+	return r.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead})
+}
+
+type unreferencedStep struct {
+	run func(context.Context, *dbgen.Queries, retentionWindow, *retentionCounts) error
+	// snapshot runs the step at REPEATABLE READ. The static step needs it:
+	// it reads its keep list, then deletes against it, and a version
+	// published in between must not be a candidate.
+	snapshot bool
+}
+
+func deleteUnreferenced(ctx context.Context, db retentionDB, window retentionWindow, counts *retentionCounts) error {
 	steps := []unreferencedStep{
-		deleteUnreferencedResponses,
-		deleteUnlinkedMetadata,
-		deleteUnreferencedStatic,
-		deleteUnreferencedIdentities,
-		deleteUnreferencedS2Cells,
+		{run: deleteUnreferencedResponses},
+		{run: deleteUnlinkedMetadata},
+		{run: deleteUnreferencedStatic, snapshot: true},
+		{run: deleteUnreferencedIdentities},
+		{run: deleteUnreferencedS2Cells},
 	}
 	for _, step := range steps {
 		var local retentionCounts
+		var begin txBeginner = db
+		if step.snapshot {
+			begin = repeatableRead{db}
+		}
 		txCtx, cancel := context.WithTimeout(ctx, retentionTxTimeout)
-		err := runInTx(txCtx, db, func(q *dbgen.Queries) error {
-			return step(txCtx, q, window, &local)
+		err := runInTx(txCtx, begin, func(q *dbgen.Queries) error {
+			return step.run(txCtx, q, window, &local)
 		})
 		cancel()
 		if err != nil {
@@ -344,7 +371,15 @@ func (h *HistoryService) retain(ctx context.Context, servers []models.ObaServer)
 	if ctx.Err() != nil {
 		return
 	}
-	counts, err := runRetention(ctx, h.pool, newRetentionWindow(time.Now().UTC(), servers, retentionBatchSize))
+	window := newRetentionWindow(time.Now().UTC(), servers, retentionBatchSize)
+	if len(window.configured) == 0 {
+		// No servers means the configuration has not loaded, not that every
+		// server was removed: a run now would treat recording's current
+		// static versions and identities as deletable.
+		h.logger.Warn("Investigation history retention skipped: no configured servers")
+		return
+	}
+	counts, err := runRetention(ctx, h.pool, window)
 	attrs := counts.logAttrs()
 	if err != nil && ctx.Err() != nil {
 		// Shutdown interrupted the run; that is not a failure to report.

@@ -8,7 +8,7 @@ JOIN vehicle_position_response opening ON opening.vehicle_position_response_id =
 LEFT JOIN vehicle_position_response closing ON closing.vehicle_position_response_id = e.closing_response_id
 WHERE closing.observed_at < @cutoff::timestamptz
    OR (e.closing_response_id IS NULL
-       AND s.normalized_base_url <> ALL(@configured_base_urls::text[])
+       AND s.normalized_base_url = ANY(@configured_base_urls::text[])
        AND coalesce((
            SELECT max(r.observed_at)
            FROM vehicle_anomaly_episode_evidence l
@@ -45,7 +45,7 @@ LEFT JOIN onebusaway_metrics_response_agency closing_agency ON closing_agency.re
 LEFT JOIN onebusaway_metrics_response closing ON closing.response_id = closing_agency.response_id
 WHERE closing.observed_at < @cutoff::timestamptz
    OR (e.closing_response_agency_id IS NULL
-       AND s.normalized_base_url <> ALL(@configured_base_urls::text[])
+       AND s.normalized_base_url = ANY(@configured_base_urls::text[])
        AND e.last_reported_at < @cutoff::timestamptz)
 ORDER BY e.unmatched_stop_episode_id
 LIMIT @batch_size::integer;
@@ -67,7 +67,7 @@ LEFT JOIN onebusaway_metrics_response_agency closing_agency ON closing_agency.re
 LEFT JOIN onebusaway_metrics_response closing ON closing.response_id = closing_agency.response_id
 WHERE closing.observed_at < @cutoff::timestamptz
    OR (e.closing_response_agency_id IS NULL
-       AND s.normalized_base_url <> ALL(@configured_base_urls::text[])
+       AND s.normalized_base_url = ANY(@configured_base_urls::text[])
        AND e.last_reported_at < @cutoff::timestamptz)
 ORDER BY e.unmatched_trip_episode_id
 LIMIT @batch_size::integer;
