@@ -239,8 +239,8 @@ Vehicle-feed absence history and PostgreSQL-outage history are deferred question
 | Stale episode resolution | One successful fresh observation closes the episode | Failed collection cannot confirm recovery. |
 | Speed source | Trust optional reported GTFS-RT speed; validate plausibility | No legal road speed limit exists in GTFS or the reviewed OBA endpoints. |
 | Speed plausibility threshold | Not selected | Inspect historical values before setting it; add Watchdog configuration if anomalous vehicles will be persisted. |
-| Retention | 90 days for closed events; open episodes retained | Initial bounded period; revisit after measuring actual traffic and event volume. |
-| Server removed from the configuration | Keep its history queryable; its open episodes stay open and are deleted 90 days after their last observation | Removing a server must not erase the evidence of past incidents; open episodes without new observations still need a bound. See D16 in [investigation-api.md](../investigation-api.md#6-implementation-decisions). |
+| Retention | Closed episodes 90 days after `closed_at`; open episodes 90 days after their last observation | Initial bounded period; revisit after measuring actual traffic and event volume. |
+| Server removed from the configuration | Keep its history queryable; close its open episodes (`feed_removed`, `agency_removed`), which retention deletes 90 days after closure | Removing a server must not erase the evidence of past incidents, and its episodes cannot stay open once nothing observes them. See D16 in [investigation-api.md](../investigation-api.md#6-implementation-decisions). |
 | Record which OBA implementation (Java or Maglev) produced a report? | No; treat both as one system | Their known classification differences have been reported upstream for alignment. See D13 in [investigation-api.md](../investigation-api.md#6-implementation-decisions). |
 | Historical Prometheus backfill | No; PostgreSQL history starts at rollout | Existing samples lack the complete event semantics/metadata needed by the new store. |
 | Vehicle-feed absence persistence | Deferred; no separate absence rows or new absence metric initially | Absence from a complete snapshot does not establish vehicle failure. If reconsidered, persist transition evidence and use only a bounded aggregate metric (proposal above). |
@@ -253,7 +253,7 @@ Vehicle-feed absence history and PostgreSQL-outage history are deferred question
 
 - [x] Finalize PostgreSQL DDL, indexes, endpoint URL uniqueness, and episode constraints; choose the PostgreSQL driver and migration tool. Implemented in `internal/db/migrations/00001_create_investigation_schema.sql`.
 - [x] Record each published static GTFS version with its server, source hashes, agencies and bounding boxes, in `internal/history`. The helpers that create feed URL, vehicle and reported stop and trip identities are there too; episode recording will call them.
-- [ ] Implement retention cleanup.
+- [x] Implement retention cleanup.
 - [ ] Implement snapshot records and unmatched stop/trip episodes with versioned stop metadata and compact trip-schedule context.
 - [ ] Implement vehicle stale-source, invalid-coordinate, and stopped-out-of-bounds episodes with opening/resolution evidence.
 - [x] Extend the in-memory schedule index to retain compact per-trip time windows at startup and successful static GTFS refresh; add a code comment about a future versioned PostgreSQL schedule projection if historical recalculation is required.
