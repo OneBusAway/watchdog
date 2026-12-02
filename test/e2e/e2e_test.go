@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -173,29 +174,50 @@ type runner struct {
 	c    *Case
 	vars map[string]string
 	fail []string
+
+	// activations counts the phase activations this case started, to give
+	// each one its own ID.
+	activations int
+	// unsaved maps a variable to the failed check that should have saved it.
+	// A check that uses one of these can only fail as a side effect of that
+	// failure, so it is skipped instead of adding noise to the report.
+	unsaved map[string]string
+	skipped []string
+	notRun  []string
 }
 
+// runID keeps the activation IDs of different runs apart, since feedsim
+// keeps running between them.
+var runID = strconv.FormatInt(time.Now().UnixNano(), 36)
+
 func runCase(t *testing.T, c *Case) {
-	r := &runner{t: t, c: c, vars: map[string]string{}}
+	r := &runner{t: t, c: c, vars: map[string]string{}, unsaved: map[string]string{}}
 	start := time.Now().UTC().Add(-time.Second)
 	r.vars["case_start"] = start.Format(time.RFC3339)
 	r.vars["scenario"] = c.Scenario
 	r.vars["base_url"] = "http://" + c.Scenario + "." + *feedHost
 
-	r.control("reset", "")
+	r.control("reset", "", r.newActivationID("reset"))
 	r.resolveIDs()
 
 	for i, step := range c.Steps {
-		label := step.Name
-		if label == "" {
-			label = fmt.Sprintf("step%d-%s", i+1, step.Phase)
-		}
+		label := stepLabel(i, step)
+		// A step that switches phase waits until Watchdog has fetched the
+		// new phase's data before checking anything. Without this, a check
+		// could pass on the previous phase's data, and the case could move on
+		// before Watchdog ever saw the phase.
 		if step.Phase != "" {
-			r.control("phase", step.Phase)
+			id := r.newActivationID(label)
+			r.control("phase", step.Phase, id)
+			if !r.waitCollected(label, id) {
+				r.stopAfter(i, label+": every check, because Watchdog didn't fetch the phase")
+				break
+			}
 		}
 		r.vars["now"] = time.Now().UTC().Format(time.RFC3339)
 		r.vars["hour_ago"] = time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
 		r.vars["hour_ahead"] = time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+		failed := len(r.fail)
 		for j, check := range step.Checks {
 			name := check.Name
 			if name == "" {
@@ -203,16 +225,60 @@ func runCase(t *testing.T, c *Case) {
 			}
 			r.runCheck(label, name, check)
 		}
+		// Later steps build on this one, through saved values and because a
+		// recovered phase checks what the faulty phase opened. After a
+		// failure they could only fail as side effects, so the case stops.
+		if len(r.fail) > failed {
+			r.stopAfter(i, "")
+			break
+		}
 	}
 
+	report := r.report()
 	switch {
 	case c.Pending != "" && len(r.fail) > 0:
-		t.Skipf("pending %s; %d check(s) fail as expected:\n%s", c.Pending, len(r.fail), strings.Join(r.fail, "\n"))
+		t.Skipf("pending %s; %d failure(s) as expected:\n%s", c.Pending, len(r.fail), report)
 	case c.Pending != "":
 		t.Errorf("case is marked pending %s but every check passed; remove the pending marker", c.Pending)
 	case len(r.fail) > 0:
-		t.Errorf("%d check(s) failed:\n%s", len(r.fail), strings.Join(r.fail, "\n\n"))
+		t.Errorf("%d failure(s):\n%s", len(r.fail), report)
 	}
+}
+
+func stepLabel(i int, step Step) string {
+	if step.Name != "" {
+		return step.Name
+	}
+	return fmt.Sprintf("step%d-%s", i+1, step.Phase)
+}
+
+// stopAfter records that the case stops at step i. why, when set, describes
+// what was not run in step i itself.
+func (r *runner) stopAfter(i int, why string) {
+	if why != "" {
+		r.notRun = append(r.notRun, why)
+	}
+	for j, step := range r.c.Steps[i+1:] {
+		r.notRun = append(r.notRun, stepLabel(i+1+j, step))
+	}
+}
+
+// report lists the failures, then what was skipped or not run because of
+// them, so the real failure is the first thing to read.
+func (r *runner) report() string {
+	out := strings.Join(r.fail, "\n\n")
+	if len(r.skipped) > 0 {
+		out += "\n\nSkipped, because they depend on a failed check:\n  - " + strings.Join(r.skipped, "\n  - ")
+	}
+	if len(r.notRun) > 0 {
+		out += "\n\nNot run, because the case stopped:\n  - " + strings.Join(r.notRun, "\n  - ")
+	}
+	return out
+}
+
+func (r *runner) newActivationID(label string) string {
+	r.activations++
+	return fmt.Sprintf("e2e-%s-%s-%d-%s", runID, r.c.file, r.activations, slug(label))
 }
 
 // resolveIDs looks up the scenario's server and agency IDs once Watchdog has
@@ -246,13 +312,16 @@ func (r *runner) resolveIDs() {
 	}
 }
 
-func (r *runner) control(action, phase string) {
+// control resets the scenario or switches its phase, as a new activation
+// named id, so the case can later ask feedsim about that exact activation.
+func (r *runner) control(action, phase, id string) {
 	u := *feedsimURL + "/_sim/scenarios/" + r.c.Scenario + "/" + action
-	var body io.Reader
+	req := map[string]string{"activation_id": id}
 	if phase != "" {
-		body = strings.NewReader(`{"phase":"` + phase + `"}`)
+		req["phase"] = phase
 	}
-	res, err := http.Post(u, "application/json", body)
+	body, _ := json.Marshal(req)
+	res, err := http.Post(u, "application/json", bytes.NewReader(body))
 	if err != nil {
 		r.t.Fatalf("feedsim %s: %v", action, err)
 	}
@@ -304,6 +373,12 @@ func (r *runner) get(path, auth string) (int, http.Header, []byte) {
 
 func (r *runner) runCheck(step, name string, c Check) {
 	label := step + " / " + name
+	if dep := r.failedDependency(c); dep != "" {
+		r.skipped = append(r.skipped, label+": "+dep)
+		r.t.Logf("skip %s: %s", label, dep)
+		r.markUnsaved(c, r.unsaved[firstVar(dep)])
+		return
+	}
 	path, err := r.expand(c.Get)
 	if err != nil {
 		r.fail = append(r.fail, label+": "+err.Error())
@@ -342,6 +417,7 @@ func (r *runner) runCheck(step, name string, c Check) {
 	}
 	r.saveResponse(step, name, path, status, body)
 	if len(problems) > 0 {
+		r.markUnsaved(c, label)
 		r.fail = append(r.fail, fmt.Sprintf("%s\n  GET %s (waited %s)\n  - %s\n  response: %s",
 			label, path, within, strings.Join(problems, "\n  - "), truncate(body, 800)))
 		return
@@ -354,6 +430,7 @@ func (r *runner) runCheck(step, name string, c Check) {
 		v, ok := lookup(doc, p)
 		if !ok {
 			r.fail = append(r.fail, fmt.Sprintf("%s: save %s: nothing at %s", label, k, p))
+			r.unsaved[k] = label
 			continue
 		}
 		r.vars[k] = fmt.Sprint(v)
@@ -626,4 +703,120 @@ var slugPattern = regexp.MustCompile(`[^a-z0-9]+`)
 
 func slug(s string) string {
 	return strings.Trim(slugPattern.ReplaceAllString(strings.ToLower(s), "-"), "-")
+}
+
+// failedDependency reports which variable a check uses that a failed check
+// should have saved, or "" when it depends on nothing that failed.
+func (r *runner) failedDependency(c Check) string {
+	text := c.Get + fmt.Sprintf("%v", c.Expect)
+	for _, m := range varPattern.FindAllStringSubmatch(text, -1) {
+		if from, ok := r.unsaved[m[1]]; ok {
+			return fmt.Sprintf("{%s} was not saved, because %q failed", m[1], from)
+		}
+	}
+	return ""
+}
+
+// markUnsaved records that a check didn't save its values, because it failed
+// or was skipped, so checks that use them are skipped in turn. from is the
+// check that failed first.
+func (r *runner) markUnsaved(c Check, from string) {
+	for k := range c.Save {
+		r.unsaved[k] = from
+	}
+}
+
+// firstVar returns the first variable name in s.
+func firstVar(s string) string {
+	if m := varPattern.FindStringSubmatch(s); m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+// collectionTimeout is how long a step waits for Watchdog to fetch the phase
+// it activated. Watchdog collects every 5 seconds in this stack, so this
+// leaves room for slow collections.
+const collectionTimeout = 60 * time.Second
+
+// collectionStatus is the part of feedsim's requests status the runner uses.
+type collectionStatus struct {
+	Version   int      `json:"version"`
+	Requires  []string `json:"requires"`
+	Complete  bool     `json:"complete"`
+	Resources map[string]struct {
+		State      string `json:"state"`
+		Requests   int    `json:"requests"`
+		LastStatus int    `json:"last_status"`
+		LastError  string `json:"last_error"`
+	} `json:"resources"`
+}
+
+// waitCollected waits until feedsim reports that Watchdog has been served
+// every resource the activation's phase requires. It long-polls feedsim's
+// requests status, so it learns about each request as soon as it is served
+// instead of asking on an interval. A served response proves Watchdog received
+// the data, not that it processed it; the checks that follow verify that.
+func (r *runner) waitCollected(step, id string) bool {
+	start := time.Now()
+	deadline := start.Add(collectionTimeout)
+	client := &http.Client{Timeout: 20 * time.Second}
+	base := *feedsimURL + "/_sim/scenarios/" + r.c.Scenario + "/requests?activation_id=" + url.QueryEscape(id)
+	u := base
+	label := step + " / collection"
+	for {
+		res, err := client.Get(u)
+		if err != nil {
+			r.fail = append(r.fail, fmt.Sprintf("%s: feedsim: %v", label, err))
+			return false
+		}
+		body, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		switch res.StatusCode {
+		case http.StatusOK:
+		case http.StatusConflict:
+			// Cases on one scenario run one at a time, so another
+			// activation means something outside this case switched it.
+			var cur struct {
+				ActivationID string `json:"activation_id"`
+			}
+			json.Unmarshal(body, &cur)
+			r.fail = append(r.fail, fmt.Sprintf("%s: activation %s was replaced by %s; something else switched scenario %s", label, id, cur.ActivationID, r.c.Scenario))
+			return false
+		default:
+			r.fail = append(r.fail, fmt.Sprintf("%s: feedsim answered %d: %s", label, res.StatusCode, truncate(body, 300)))
+			return false
+		}
+		var st collectionStatus
+		if err := json.Unmarshal(body, &st); err != nil {
+			r.fail = append(r.fail, fmt.Sprintf("%s: decoding feedsim's status: %v", label, err))
+			return false
+		}
+		if st.Complete {
+			r.t.Logf("ok   %s  %s served after %s", label, strings.Join(st.Requires, ", "), time.Since(start).Round(100*time.Millisecond))
+			return true
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			r.fail = append(r.fail, collectionFailure(label, id, st))
+			return false
+		}
+		u = fmt.Sprintf("%s&version=%d&wait=%s", base, st.Version, min(left, 10*time.Second).Round(time.Millisecond))
+	}
+}
+
+// collectionFailure says which required resources Watchdog didn't fetch, and
+// what feedsim answered for the ones that failed.
+func collectionFailure(label, id string, st collectionStatus) string {
+	var lines []string
+	for _, name := range st.Requires {
+		res := st.Resources[name]
+		line := fmt.Sprintf("%s: %s", name, res.State)
+		if res.Requests > 0 && res.State != "served" {
+			line += fmt.Sprintf(" (%d request(s), last status %d: %s)", res.Requests, res.LastStatus, res.LastError)
+		}
+		lines = append(lines, line)
+	}
+	return fmt.Sprintf("%s: Watchdog didn't fetch the phase within %s (activation %s)\n  - %s",
+		label, collectionTimeout, id, strings.Join(lines, "\n  - "))
 }
