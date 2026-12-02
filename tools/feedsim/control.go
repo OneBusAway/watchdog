@@ -38,6 +38,7 @@ type scenarioInfo struct {
 //	GET  /_sim/scenarios/{name}          one scenario
 //	POST /_sim/scenarios/{name}/phase    {"phase": "faulty"} switches phase
 //	POST /_sim/scenarios/{name}/reset    back to the first phase, counters cleared
+//	GET  /_sim/scenarios/{name}/requests what the current activation has served
 //
 // Both POSTs take an optional "activation_id" in the body, or in the query
 // string, to name the activation they start. Without one, feedsim generates
@@ -92,6 +93,8 @@ func (sim *Simulator) serveControl(w http.ResponseWriter, r *http.Request, p str
 		id := sim.setPhase(s, i, false, req.ActivationID)
 		sim.logger.Info("phase changed", "scenario", s.Name, "phase", req.Phase, "activation_id", id)
 		writeJSON(w, http.StatusOK, sim.info(s))
+	case len(parts) == 3 && parts[2] == "requests" && r.Method == http.MethodGet:
+		sim.serveRequests(w, r, s)
 	case len(parts) == 3 && parts[2] == "reset" && r.Method == http.MethodPost:
 		var req controlRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
@@ -129,6 +132,7 @@ func (sim *Simulator) setPhase(s *Scenario, i int, clearCounts bool, id string) 
 	st.phase = i
 	st.since = sim.now()
 	st.act = sim.newActivation(i, id, st.since)
+	st.bump()
 	if clearCounts {
 		st.requests = map[string]int{}
 	}

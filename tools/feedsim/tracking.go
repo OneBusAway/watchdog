@@ -117,12 +117,19 @@ func (sim *Simulator) newActivation(i int, id string, since time.Time) *activati
 // from, which the caller took at the start of the request. A resource stays
 // served once any of its requests was served: the consumer did receive the
 // phase's data, and a later failed request doesn't take that back.
-func (sim *Simulator) record(act *activation, resource string, o outcome) {
+//
+// A request recorded for the current activation wakes the status requests
+// waiting on the scenario. One recorded for an older activation doesn't,
+// since the status only reports the current activation.
+func (sim *Simulator) record(s *Scenario, act *activation, resource string, o outcome) {
 	if resource == "" {
 		return
 	}
 	sim.mu.Lock()
 	defer sim.mu.Unlock()
+	if st := sim.state[s.Name]; st.act == act {
+		defer st.bump()
+	}
 	r := act.resources[resource]
 	if r == nil {
 		r = &resourceOutcome{State: statePending}

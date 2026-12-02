@@ -18,6 +18,21 @@ type runState struct {
 	since    time.Time
 	requests map[string]int // per endpoint, for the control API
 	act      *activation    // the current activation of phase; see activation
+
+	// version and changed let a status request wait for the tracking to
+	// change instead of asking again and again; see serveRequests.
+	version int
+	changed chan struct{}
+}
+
+// bump marks the scenario's tracking as changed: it moves the version on and
+// wakes every status request waiting for a change, by closing the channel
+// they wait on and making a new one for the next change. The caller holds
+// sim.mu.
+func (st *runState) bump() {
+	st.version++
+	close(st.changed)
+	st.changed = make(chan struct{})
 }
 
 // Simulator serves every loaded scenario. A request picks its scenario by the
@@ -45,7 +60,7 @@ func NewSimulator(scenarios map[string]*Scenario, logger *slog.Logger) *Simulato
 	}
 	for _, name := range sortedNames(scenarios) {
 		now := sim.now()
-		sim.state[name] = &runState{since: now, requests: map[string]int{}, act: sim.newActivation(0, "", now)}
+		sim.state[name] = &runState{since: now, requests: map[string]int{}, act: sim.newActivation(0, "", now), changed: make(chan struct{})}
 	}
 	return sim
 }
@@ -113,6 +128,7 @@ func (sim *Simulator) begin(s *Scenario, endpoint string) (*Phase, *activation) 
 		st.since = st.since.Add(hold)
 		st.phase++
 		st.act = sim.newActivation(st.phase, "", st.since)
+		st.bump()
 	}
 	if endpoint != "" {
 		st.requests[endpoint]++
@@ -181,7 +197,7 @@ func (sim *Simulator) serveFeed(w http.ResponseWriter, r *http.Request, s *Scena
 	phase, act := sim.begin(s, endpoint)
 	tw := &trackingWriter{ResponseWriter: w}
 	err := sim.serveResource(tw, r, s, phase, p)
-	sim.record(act, resource, tw.outcome(err))
+	sim.record(s, act, resource, tw.outcome(err))
 }
 
 // serveResource writes the response for p from phase. It returns errGaveUp

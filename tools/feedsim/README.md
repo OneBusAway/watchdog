@@ -50,6 +50,7 @@ API keys and GTFS-RT auth headers are accepted and ignored.
 | `GET /_sim/scenarios/{name}` | One scenario |
 | `POST /_sim/scenarios/{name}/phase` with `{"phase": "faulty"}` | Switch phase |
 | `POST /_sim/scenarios/{name}/reset` | Back to the first phase, counters cleared |
+| `GET /_sim/scenarios/{name}/requests` | What the current activation has served; see [Waiting for requests](#waiting-for-requests) |
 
 ```sh
 curl -X POST localhost:8080/_sim/scenarios/vehicle-anomalies/phase -d '{"phase":"faulty","activation_id":"run-1-faulty"}'
@@ -72,6 +73,38 @@ A resource stays `served` once any of its requests was served. Each one also kee
 A request is recorded against the activation that was current when it arrived. If the phase changes while it's in flight, it still counts for the old activation, since that's the data it carried.
 
 The resources are `vehicle_positions`, `trip_updates`, `static`, `oba_current_time`, `oba_metrics`, `oba_vehicles` and `oba_metadata`. Each OBA call is its own resource. The request counts in the scenario state still use the older endpoint names, with one `oba` count for every OBA call.
+
+### Waiting for requests
+
+`GET /_sim/scenarios/{name}/requests` returns the current activation's tracking:
+
+```json
+{
+  "scenario": "vehicle-anomalies",
+  "activation_id": "run-1-faulty",
+  "phase": "faulty",
+  "version": 7,
+  "requires": ["vehicle_positions"],
+  "complete": true,
+  "resources": {
+    "vehicle_positions": {"state": "served", "requests": 1, "last_status": 200, "last_at": "..."},
+    "oba_metrics": {"state": "pending", "requests": 0, "last_at": "0001-01-01T00:00:00Z"}
+  }
+}
+```
+
+`resources` lists every resource, pending ones included. `complete` is true once every resource in `requires` is `served`.
+
+| Query | Effect |
+|---|---|
+| `activation_id=run-1-faulty` | Answer `409`, with the current `activation_id`, if that isn't the current activation |
+| `version=7&wait=10s` | Long polling: hold the request while the status is still at version 7, until it changes or 10 seconds pass, then answer with the current status. `wait` is capped at 30 seconds |
+
+`version` moves on with every request recorded for the current activation and with every new activation, so a held request also returns when the phase changes. Without `version` and `wait`, the answer comes at once.
+
+```sh
+curl 'localhost:8080/_sim/scenarios/vehicle-anomalies/requests?activation_id=run-1-faulty&version=7&wait=10s'
+```
 
 ## Scenario files
 
