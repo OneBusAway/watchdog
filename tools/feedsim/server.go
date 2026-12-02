@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,7 @@ type runState struct {
 	phase    int
 	since    time.Time
 	requests map[string]int // per endpoint, for the control API
+	act      *activation    // the current activation of phase; see activation
 }
 
 // Simulator serves every loaded scenario. A request picks its scenario by the
@@ -28,6 +30,7 @@ type Simulator struct {
 	logger    *slog.Logger
 
 	mu     sync.Mutex
+	seq    int // numbers activations, for generated IDs
 	state  map[string]*runState
 	static map[string][]byte // zip per scenario, rebuilt when the day changes
 	day    string
@@ -40,8 +43,9 @@ func NewSimulator(scenarios map[string]*Scenario, logger *slog.Logger) *Simulato
 		logger:    logger,
 		state:     make(map[string]*runState),
 	}
-	for name := range scenarios {
-		sim.state[name] = &runState{since: sim.now(), requests: map[string]int{}}
+	for _, name := range sortedNames(scenarios) {
+		now := sim.now()
+		sim.state[name] = &runState{since: now, requests: map[string]int{}, act: sim.newActivation(0, "", now)}
 	}
 	return sim
 }
@@ -83,6 +87,20 @@ func (sim *Simulator) route(host, p string) (scenario, rest string) {
 // current returns the scenario's active phase, advancing any phases whose
 // hold has run out.
 func (sim *Simulator) current(s *Scenario, endpoint string) *Phase {
+	p, _ := sim.begin(s, endpoint)
+	return p
+}
+
+// begin takes the snapshot a request is served from: the active phase and
+// its activation, read together under one lock. If they were read separately,
+// a phase switch could land between the two reads, and a response built from
+// the old phase would be recorded for the new activation, telling a test the
+// consumer fetched data it never received.
+//
+// It also advances any phases whose hold has run out. Each of those starts a
+// new activation, since the data changes just as it does on a manual switch.
+// The request is counted under endpoint for the control API.
+func (sim *Simulator) begin(s *Scenario, endpoint string) (*Phase, *activation) {
 	sim.mu.Lock()
 	defer sim.mu.Unlock()
 	st := sim.state[s.Name]
@@ -94,11 +112,12 @@ func (sim *Simulator) current(s *Scenario, endpoint string) *Phase {
 		}
 		st.since = st.since.Add(hold)
 		st.phase++
+		st.act = sim.newActivation(st.phase, "", st.since)
 	}
 	if endpoint != "" {
 		st.requests[endpoint]++
 	}
-	return &s.Phases[st.phase]
+	return &s.Phases[st.phase], st.act
 }
 
 func (sim *Simulator) staticZip(s *Scenario) ([]byte, error) {
@@ -121,62 +140,108 @@ func (sim *Simulator) staticZip(s *Scenario) ([]byte, error) {
 	return b, nil
 }
 
-func (sim *Simulator) serveFeed(w http.ResponseWriter, r *http.Request, s *Scenario, p string) {
-	now := sim.now()
+// feedResource maps a feed path to the resource it's tracked under and the
+// endpoint it's counted under for the control API. The two differ because the
+// older endpoint counts lump every OBA call together, and they're kept as they
+// were for the feedsim page. Unknown /api/ paths have no resource, since no
+// phase serves data on them, but they're still counted and still get the OBA
+// fault, the way a failing OBA server would answer them.
+func feedResource(p string) (resource, endpoint string) {
 	switch {
 	case p == "/gtfs.zip":
-		phase := sim.current(s, "static")
-		if applyFault(w, phase.Faults.Static, "application/zip") {
-			return
-		}
-		b, err := sim.staticZip(s)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeBody(w, phase.Faults.Static, "application/zip", b)
+		return resStatic, "static"
 	case p == "/vehicle-positions.pb":
-		phase := sim.current(s, "vehicle_positions")
-		if applyFault(w, phase.Faults.VehiclePositions, "application/x-protobuf") {
-			return
-		}
-		b, err := buildVehiclePositions(s, phase, now)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeBody(w, phase.Faults.VehiclePositions, "application/x-protobuf", b)
+		return resVehiclePositions, "vehicle_positions"
 	case p == "/trip-updates.pb":
-		phase := sim.current(s, "trip_updates")
-		if applyFault(w, phase.Faults.TripUpdates, "application/x-protobuf") {
-			return
-		}
-		b, err := buildTripUpdates(s, phase, now)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-		writeBody(w, phase.Faults.TripUpdates, "application/x-protobuf", b)
+		return resTripUpdates, "trip_updates"
+	case p == "/api/where/current-time.json":
+		return resOBACurrentTime, "oba"
+	case p == "/api/where/metrics.json":
+		return resOBAMetrics, "oba"
+	case strings.HasPrefix(p, "/api/where/vehicles-for-agency/"):
+		return resOBAVehicles, "oba"
+	case p == "/api/v2/metadata.json":
+		return resOBAMetadata, "oba"
 	case strings.HasPrefix(p, "/api/"):
-		sim.serveOBA(w, r, s, p, now)
-	default:
-		http.NotFound(w, r)
+		return "", "oba"
 	}
+	return "", ""
+}
+
+// serveFeed serves one data request and records its outcome against the
+// activation it was built from. A slow request can still be running when a
+// test switches phase, and it carries the old phase's data, so it must count
+// for the old activation, not the one that's current when it finishes.
+func (sim *Simulator) serveFeed(w http.ResponseWriter, r *http.Request, s *Scenario, p string) {
+	resource, endpoint := feedResource(p)
+	if endpoint == "" {
+		http.NotFound(w, r)
+		return
+	}
+	phase, act := sim.begin(s, endpoint)
+	tw := &trackingWriter{ResponseWriter: w}
+	err := sim.serveResource(tw, r, s, phase, p)
+	sim.record(act, resource, tw.outcome(err))
+}
+
+// serveResource writes the response for p from phase. It returns errGaveUp
+// when the client left during an injected delay, and feedsim's own error
+// after answering 500 with it.
+func (sim *Simulator) serveResource(w http.ResponseWriter, r *http.Request, s *Scenario, phase *Phase, p string) error {
+	now := sim.now()
+	var (
+		fault       Fault
+		contentType string
+		build       func() ([]byte, error)
+	)
+	switch p {
+	case "/gtfs.zip":
+		fault, contentType = phase.Faults.Static, "application/zip"
+		build = func() ([]byte, error) { return sim.staticZip(s) }
+	case "/vehicle-positions.pb":
+		fault, contentType = phase.Faults.VehiclePositions, "application/x-protobuf"
+		build = func() ([]byte, error) { return buildVehiclePositions(s, phase, now) }
+	case "/trip-updates.pb":
+		fault, contentType = phase.Faults.TripUpdates, "application/x-protobuf"
+		build = func() ([]byte, error) { return buildTripUpdates(s, phase, now) }
+	default:
+		return sim.serveOBA(w, r, s, phase, p, now)
+	}
+	if written, err := applyFault(r.Context(), w, fault); written {
+		return err
+	}
+	b, err := build()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return err
+	}
+	writeBody(w, fault, contentType, b)
+	return nil
 }
 
 // applyFault waits for the fault's delay and, when the fault sets a status,
-// answers with it. It reports whether the response was written.
-func applyFault(w http.ResponseWriter, f Fault, contentType string) bool {
+// answers with it. It reports whether the request is finished: because the
+// status was written, or because the client gave up during the delay, which
+// returns errGaveUp. The delay stops when the client leaves so that the
+// outcome is recorded when it happens; otherwise a test would only learn that
+// the consumer timed out once the whole delay had run.
+func applyFault(ctx context.Context, w http.ResponseWriter, f Fault) (bool, error) {
 	if f.Delay > 0 {
-		time.Sleep(f.Delay.D())
+		t := time.NewTimer(f.Delay.D())
+		defer t.Stop()
+		select {
+		case <-t.C:
+		case <-ctx.Done():
+			return true, errGaveUp
+		}
 	}
 	if f.Status != 0 && f.Status != http.StatusOK {
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(f.Status)
 		fmt.Fprintf(w, "feedsim: injected status %d\n", f.Status)
-		return true
+		return true, nil
 	}
-	return false
+	return false, nil
 }
 
 // writeBody sends body, or the broken body the fault asks for.

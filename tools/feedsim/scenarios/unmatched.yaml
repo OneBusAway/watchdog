@@ -20,6 +20,8 @@ vehicles:
   - {id: V1, trip: T1, lat: 47.6020, lon: -122.3320, status: IN_TRANSIT_TO, stop: S2}
   - {id: V2, trip: T2, lat: 47.6120, lon: -122.3420, status: IN_TRANSIT_TO, stop: S3}
   - {id: V3, trip: T3, lat: 47.6050, lon: -122.3350, status: STOPPED_AT, stop: S2}
+# OBA reports unmatched stops and trips in metrics.json.
+requires: [oba_metrics]
 phases:
   - name: healthy
     description: Everything matches.

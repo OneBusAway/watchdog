@@ -22,10 +22,10 @@ func obaEnvelope(now time.Time, data any) map[string]any {
 
 // serveOBA fakes the parts of the OBA REST API that feed consumers call:
 // current-time, metrics, vehicles-for-agency and v2 metadata.
-func (sim *Simulator) serveOBA(w http.ResponseWriter, r *http.Request, s *Scenario, p string, now time.Time) {
-	phase := sim.current(s, "oba")
-	if applyFault(w, phase.Faults.OBA, "application/json") {
-		return
+// It returns what serveResource returns.
+func (sim *Simulator) serveOBA(w http.ResponseWriter, r *http.Request, s *Scenario, phase *Phase, p string, now time.Time) error {
+	if written, err := applyFault(r.Context(), w, phase.Faults.OBA); written {
+		return err
 	}
 	var body any
 	switch {
@@ -45,17 +45,18 @@ func (sim *Simulator) serveOBA(w http.ResponseWriter, r *http.Request, s *Scenar
 	case p == "/api/v2/metadata.json":
 		// Answer like a backend without static-hash metadata.
 		http.NotFound(w, r)
-		return
+		return nil
 	default:
 		http.NotFound(w, r)
-		return
+		return nil
 	}
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(body); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		return err
 	}
 	writeBody(w, phase.Faults.OBA, "application/json", buf.Bytes())
+	return nil
 }
 
 // metricsResponse builds /api/where/metrics.json from the scenario and the

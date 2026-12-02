@@ -3,6 +3,8 @@ package main
 import (
 	_ "embed"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -12,9 +14,10 @@ import (
 var uiPage []byte
 
 type phaseInfo struct {
-	Name        string `json:"name"`
-	Description string `json:"description,omitempty"`
-	HoldSeconds int    `json:"hold_seconds,omitempty"`
+	Name        string   `json:"name"`
+	Description string   `json:"description,omitempty"`
+	HoldSeconds int      `json:"hold_seconds,omitempty"`
+	Requires    []string `json:"requires"`
 }
 
 type scenarioInfo struct {
@@ -22,6 +25,7 @@ type scenarioInfo struct {
 	Description  string         `json:"description,omitempty"`
 	AgencyID     string         `json:"agency_id"`
 	Phase        string         `json:"phase"`
+	ActivationID string         `json:"activation_id"`
 	PhaseSince   time.Time      `json:"phase_since"`
 	Phases       []phaseInfo    `json:"phases"`
 	Requests     map[string]int `json:"requests"`
@@ -34,6 +38,10 @@ type scenarioInfo struct {
 //	GET  /_sim/scenarios/{name}          one scenario
 //	POST /_sim/scenarios/{name}/phase    {"phase": "faulty"} switches phase
 //	POST /_sim/scenarios/{name}/reset    back to the first phase, counters cleared
+//
+// Both POSTs take an optional "activation_id" in the body, or in the query
+// string, to name the activation they start. Without one, feedsim generates
+// it.
 func (sim *Simulator) serveControl(w http.ResponseWriter, r *http.Request, p string) {
 	if p == "" || p == "/" {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -66,41 +74,65 @@ func (sim *Simulator) serveControl(w http.ResponseWriter, r *http.Request, p str
 	case len(parts) == 2 && r.Method == http.MethodGet:
 		writeJSON(w, http.StatusOK, sim.info(s))
 	case len(parts) == 3 && parts[2] == "phase" && r.Method == http.MethodPost:
-		var req struct {
-			Phase string `json:"phase"`
-		}
+		var req controlRequest
 		if q := r.URL.Query().Get("phase"); q != "" {
 			req.Phase = q
 		} else if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "body must be {\"phase\": \"name\"}"})
 			return
 		}
+		if q := r.URL.Query().Get("activation_id"); q != "" {
+			req.ActivationID = q
+		}
 		i := s.phaseIndex(req.Phase)
 		if i < 0 {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "unknown phase " + req.Phase})
 			return
 		}
-		sim.setPhase(s, i, false)
-		sim.logger.Info("phase changed", "scenario", s.Name, "phase", req.Phase)
+		id := sim.setPhase(s, i, false, req.ActivationID)
+		sim.logger.Info("phase changed", "scenario", s.Name, "phase", req.Phase, "activation_id", id)
 		writeJSON(w, http.StatusOK, sim.info(s))
 	case len(parts) == 3 && parts[2] == "reset" && r.Method == http.MethodPost:
-		sim.setPhase(s, 0, true)
-		sim.logger.Info("scenario reset", "scenario", s.Name)
+		var req controlRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "body must be empty or {\"activation_id\": \"id\"}"})
+			return
+		}
+		if q := r.URL.Query().Get("activation_id"); q != "" {
+			req.ActivationID = q
+		}
+		id := sim.setPhase(s, 0, true, req.ActivationID)
+		sim.logger.Info("scenario reset", "scenario", s.Name, "activation_id", id)
 		writeJSON(w, http.StatusOK, sim.info(s))
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "unsupported request"})
 	}
 }
 
-func (sim *Simulator) setPhase(s *Scenario, i int, clearCounts bool) {
+// controlRequest is the body of a phase or reset request. ActivationID lets a
+// test name the activation it starts, so it can later ask about that exact
+// activation and ignore records from any other.
+type controlRequest struct {
+	Phase        string `json:"phase"`
+	ActivationID string `json:"activation_id"`
+}
+
+// setPhase activates phase i and starts a new activation with the given ID,
+// or a generated one when id is empty. It returns the activation's ID.
+// Activating the phase that is already active starts a new activation too:
+// the test asked for a fresh start, and requests served before it must not
+// count as the consumer fetching the phase again.
+func (sim *Simulator) setPhase(s *Scenario, i int, clearCounts bool, id string) string {
 	sim.mu.Lock()
 	defer sim.mu.Unlock()
 	st := sim.state[s.Name]
 	st.phase = i
 	st.since = sim.now()
+	st.act = sim.newActivation(i, id, st.since)
 	if clearCounts {
 		st.requests = map[string]int{}
 	}
+	return st.act.id
 }
 
 func (sim *Simulator) info(s *Scenario) scenarioInfo {
@@ -114,11 +146,11 @@ func (sim *Simulator) info(s *Scenario) scenarioInfo {
 	}
 	info := scenarioInfo{
 		Name: s.Name, Description: s.Description, AgencyID: s.Agency.ID,
-		Phase: phase.Name, PhaseSince: st.since.UTC(), Requests: reqs,
+		Phase: phase.Name, ActivationID: st.act.id, PhaseSince: st.since.UTC(), Requests: reqs,
 		FeedPathRoot: "/s/" + s.Name,
 	}
 	for _, p := range s.Phases {
-		info.Phases = append(info.Phases, phaseInfo{Name: p.Name, Description: p.Description, HoldSeconds: int(p.Hold.D().Seconds())})
+		info.Phases = append(info.Phases, phaseInfo{Name: p.Name, Description: p.Description, HoldSeconds: int(p.Hold.D().Seconds()), Requires: p.Requires})
 	}
 	return info
 }

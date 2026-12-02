@@ -149,7 +149,7 @@ func TestHoldAdvancesPhase(t *testing.T) {
 	s.Phases = []Phase{{Name: "a", Hold: Duration(time.Minute)}, {Name: "b"}}
 	clock := time.Now()
 	sim.now = func() time.Time { return clock }
-	sim.setPhase(s, 0, true)
+	sim.setPhase(s, 0, true, "")
 	if p := sim.current(s, ""); p.Name != "a" {
 		t.Fatalf("phase %s", p.Name)
 	}
