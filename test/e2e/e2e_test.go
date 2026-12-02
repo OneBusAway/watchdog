@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -58,9 +59,13 @@ type Case struct {
 }
 
 type Step struct {
-	Name   string  `yaml:"name"`
-	Phase  string  `yaml:"phase"`
-	Checks []Check `yaml:"checks"`
+	Name  string `yaml:"name"`
+	Phase string `yaml:"phase"`
+	// CollectWithin is how long the step waits for Watchdog to fetch the
+	// phase before its checks run; see waitCollected. The default is
+	// defaultCollectWithin.
+	CollectWithin string  `yaml:"collect_within"`
+	Checks        []Check `yaml:"checks"`
 }
 
 type Check struct {
@@ -68,8 +73,9 @@ type Check struct {
 	Get  string `yaml:"get"`
 	// Auth is "token" (default), "none" or "wrong".
 	Auth string `yaml:"auth"`
-	// Within is how long the check may retry before it fails; Watchdog
-	// records on its collection tick, so most checks wait for one.
+	// Within is the processing timeout: how long the check may retry, once
+	// Watchdog has fetched the step's phase, for Watchdog to process the data
+	// into the expected result. The default is defaultWithin.
 	Within string            `yaml:"within"`
 	Expect Expect            `yaml:"expect"`
 	Save   map[string]string `yaml:"save"`
@@ -175,6 +181,10 @@ type runner struct {
 	vars map[string]string
 	fail []string
 
+	// collection describes how the current step's collection went, for the
+	// failure message of a processing timeout.
+	collection string
+
 	// activations counts the phase activations this case started, to give
 	// each one its own ID.
 	activations int
@@ -206,10 +216,21 @@ func runCase(t *testing.T, c *Case) {
 		// new phase's data before checking anything. Without this, a check
 		// could pass on the previous phase's data, and the case could move on
 		// before Watchdog ever saw the phase.
+		r.collection = "this step doesn't switch phase, so nothing waited for a collection"
 		if step.Phase != "" {
+			collectWithin := defaultCollectWithin
+			if step.CollectWithin != "" {
+				d, err := time.ParseDuration(step.CollectWithin)
+				if err != nil {
+					r.fail = append(r.fail, label+": bad collect_within: "+err.Error())
+					r.stopAfter(i, label+": every check, because collect_within is invalid")
+					break
+				}
+				collectWithin = d
+			}
 			id := r.newActivationID(label)
 			r.control("phase", step.Phase, id)
-			if !r.waitCollected(label, id) {
+			if !r.waitCollected(label, id, collectWithin) {
 				r.stopAfter(i, label+": every check, because Watchdog didn't fetch the phase")
 				break
 			}
@@ -267,7 +288,7 @@ func (r *runner) cleanUp() {
 		label := fmt.Sprintf("cleanup %d of 2", i)
 		id := r.newActivationID(label)
 		r.control("reset", "", id)
-		if !r.waitCollected(label, id) {
+		if !r.waitCollected(label, id, defaultCollectWithin) {
 			// Report it even for a pending case, since it can make the
 			// next case fail.
 			msg := r.fail[len(r.fail)-1]
@@ -417,7 +438,7 @@ func (r *runner) runCheck(step, name string, c Check) {
 		r.fail = append(r.fail, label+": "+err.Error())
 		return
 	}
-	within := 30 * time.Second
+	within := defaultWithin
 	if c.Within != "" {
 		if within, err = time.ParseDuration(c.Within); err != nil {
 			r.fail = append(r.fail, label+": bad within: "+err.Error())
@@ -435,7 +456,16 @@ func (r *runner) runCheck(step, name string, c Check) {
 		return
 	}
 
-	deadline := time.Now().Add(within)
+	// When the processing timeout runs out, the check gets one extension of
+	// the same length, with the phase still active. There's no signal for
+	// when Watchdog has finished processing, so a fixed timeout can't tell a
+	// slow machine from a missing result. The extension lets a slow run pass,
+	// and reporting the check as slow keeps a regression that makes Watchdog
+	// slower from hiding. Pending cases are expected to fail, so they don't
+	// get one.
+	start := time.Now()
+	deadline := start.Add(within)
+	extended := false
 	var problems []string
 	var status int
 	var body []byte
@@ -443,19 +473,37 @@ func (r *runner) runCheck(step, name string, c Check) {
 		var header http.Header
 		status, header, body = r.get(path, c.Auth)
 		problems = evaluate(want, status, header, body, expect)
-		if len(problems) == 0 || time.Now().After(deadline) {
+		if len(problems) == 0 {
 			break
+		}
+		if time.Now().After(deadline) {
+			if extended || r.c.Pending != "" {
+				break
+			}
+			extended = true
+			deadline = deadline.Add(within)
+			r.t.Logf("slow %s: not there after %s, waiting %s more", label, within, within)
 		}
 		time.Sleep(time.Second)
 	}
 	r.saveResponse(step, name, path, status, body)
 	if len(problems) > 0 {
 		r.markUnsaved(c, label)
-		r.fail = append(r.fail, fmt.Sprintf("%s\n  GET %s (waited %s)\n  - %s\n  response: %s",
-			label, path, within, strings.Join(problems, "\n  - "), truncate(body, 800)))
+		waited := within.String()
+		if extended {
+			waited = fmt.Sprintf("%s, then %s more", within, within)
+		}
+		r.fail = append(r.fail, fmt.Sprintf("%s: processing timeout\n  %s, but the expected result didn't appear (waited %s)\n  GET %s\n  - %s\n  response: %s",
+			label, r.collection, waited, path, strings.Join(problems, "\n  - "), truncate(body, 800)))
 		return
 	}
-	r.t.Logf("ok   %s  GET %s", label, path)
+	if extended {
+		took := time.Since(start).Round(time.Second)
+		r.t.Logf("slow %s  GET %s passed after %s, beyond its %s timeout", label, path, took, within)
+		recordSlow(fmt.Sprintf("%s / %s: passed after %s, beyond its %s timeout", r.c.file, label, took, within))
+	} else {
+		r.t.Logf("ok   %s  GET %s", label, path)
+	}
 
 	var doc any
 	json.Unmarshal(body, &doc)
@@ -767,10 +815,18 @@ func firstVar(s string) string {
 	return ""
 }
 
-// collectionTimeout is how long a step waits for Watchdog to fetch the phase
-// it activated. Watchdog collects every 5 seconds in this stack, so this
-// leaves room for slow collections.
-const collectionTimeout = 60 * time.Second
+// Default timeouts for the two stages of a step. Watchdog collects every 5
+// seconds in this stack, so both leave room for a few slow collections.
+const (
+	// defaultCollectWithin is how long a step waits for Watchdog to fetch the
+	// phase it activated. A step overrides it with collect_within. It is
+	// never extended: a resource Watchdog hasn't fetched by then points at a
+	// problem with fetching, not at a slow machine.
+	defaultCollectWithin = 30 * time.Second
+	// defaultWithin is how long a check waits for Watchdog to process the
+	// data once collection is done. A check overrides it with within.
+	defaultWithin = 30 * time.Second
+)
 
 // collectionStatus is the part of feedsim's requests status the runner uses.
 type collectionStatus struct {
@@ -790,9 +846,9 @@ type collectionStatus struct {
 // requests status, so it learns about each request as soon as it is served
 // instead of asking on an interval. A served response proves Watchdog received
 // the data, not that it processed it; the checks that follow verify that.
-func (r *runner) waitCollected(step, id string) bool {
+func (r *runner) waitCollected(step, id string, timeout time.Duration) bool {
 	start := time.Now()
-	deadline := start.Add(collectionTimeout)
+	deadline := start.Add(timeout)
 	client := &http.Client{Timeout: 20 * time.Second}
 	base := *feedsimURL + "/_sim/scenarios/" + r.c.Scenario + "/requests?activation_id=" + url.QueryEscape(id)
 	u := base
@@ -826,12 +882,14 @@ func (r *runner) waitCollected(step, id string) bool {
 			return false
 		}
 		if st.Complete {
-			r.t.Logf("ok   %s  %s served after %s", label, strings.Join(st.Requires, ", "), time.Since(start).Round(100*time.Millisecond))
+			took := time.Since(start).Round(100 * time.Millisecond)
+			r.collection = fmt.Sprintf("collection completed after %s (%s served)", took, strings.Join(st.Requires, ", "))
+			r.t.Logf("ok   %s  %s served after %s", label, strings.Join(st.Requires, ", "), took)
 			return true
 		}
 		left := time.Until(deadline)
 		if left <= 0 {
-			r.fail = append(r.fail, collectionFailure(label, id, st))
+			r.fail = append(r.fail, collectionFailure(label, id, timeout, st))
 			return false
 		}
 		u = fmt.Sprintf("%s&version=%d&wait=%s", base, st.Version, min(left, 10*time.Second).Round(time.Millisecond))
@@ -840,7 +898,7 @@ func (r *runner) waitCollected(step, id string) bool {
 
 // collectionFailure says which required resources Watchdog didn't fetch, and
 // what feedsim answered for the ones that failed.
-func collectionFailure(label, id string, st collectionStatus) string {
+func collectionFailure(label, id string, timeout time.Duration, st collectionStatus) string {
 	var lines []string
 	for _, name := range st.Requires {
 		res := st.Resources[name]
@@ -850,6 +908,35 @@ func collectionFailure(label, id string, st collectionStatus) string {
 		}
 		lines = append(lines, line)
 	}
-	return fmt.Sprintf("%s: Watchdog didn't fetch the phase within %s (activation %s)\n  - %s",
-		label, collectionTimeout, id, strings.Join(lines, "\n  - "))
+	return fmt.Sprintf("%s: collection timeout\n  Watchdog didn't fetch the phase within %s (activation %s)\n  - %s",
+		label, timeout, id, strings.Join(lines, "\n  - "))
+}
+
+// slowChecks collects the checks that passed only after their extension,
+// across every case, for the summary at the end of the run.
+var slowChecks struct {
+	sync.Mutex
+	list []string
+}
+
+func recordSlow(line string) {
+	slowChecks.Lock()
+	defer slowChecks.Unlock()
+	slowChecks.list = append(slowChecks.list, line)
+}
+
+// TestMain prints the slow checks once every case has run. It prints to
+// standard output instead of the test log, because go test hides the log of a
+// test that passes. Run in local directory mode, without a package argument as
+// make e2e does, go test shows standard output even when everything passes.
+func TestMain(m *testing.M) {
+	code := m.Run()
+	slowChecks.Lock()
+	list := slowChecks.list
+	slowChecks.Unlock()
+	if len(list) > 0 {
+		sort.Strings(list)
+		fmt.Printf("\n%d check(s) passed only after their processing timeout was extended:\n  - %s\n", len(list), strings.Join(list, "\n  - "))
+	}
+	os.Exit(code)
 }

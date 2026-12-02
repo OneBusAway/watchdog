@@ -53,10 +53,11 @@ pending: "OneBusAway/watchdog#157" # optional: failures are skipped; a pass is a
 steps:
   - name: faulty
     phase: faulty                  # feedsim phase to switch to before the checks; see below
+    collect_within: 30s            # how long to wait for Watchdog to fetch the phase; the default is 30s
     checks:
       - name: one open episode per anomaly
         get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
-        within: 30s                # retry until it passes; the default is 30s
+        within: 30s                # processing timeout: retry until it passes; the default is 30s
         auth: token                # token (default), none or wrong
         expect:
           status: 200              # default 200
@@ -71,7 +72,7 @@ steps:
 
 Each case starts by resetting its scenario to the first phase.
 
-**Phases and collection:** Watchdog fetches from feedsim on its own schedule, so after a switch the runner can't assume Watchdog has seen the new phase. A step with `phase` therefore starts a new activation with its own ID, and waits until feedsim reports that Watchdog has been served every resource the phase lists in `requires` (see the [feedsim README](../../tools/feedsim/README.md#activations-and-request-tracking)). Only then do its checks run. The wait gives up after 60 seconds, and the failure lists each required resource with its state. A step without `phase` doesn't wait, since nothing changed.
+**Phases and collection:** Watchdog fetches from feedsim on its own schedule, so after a switch the runner can't assume Watchdog has seen the new phase. A step with `phase` therefore starts a new activation with its own ID, and waits until feedsim reports that Watchdog has been served every resource the phase lists in `requires` (see the [feedsim README](../../tools/feedsim/README.md#activations-and-request-tracking)). Only then do its checks run. A step without `phase` doesn't wait, since nothing changed.
 
 Collection only proves that Watchdog received the data. The checks still retry until Watchdog has processed it.
 
@@ -83,6 +84,15 @@ Collection only proves that Watchdog received the data. The checks still retry u
 - Other cases keep running.
 
 The report lists the failures first, then what was skipped and what was not run.
+
+**Timeouts:** each stage of a step has its own timeout, and a failure says which one ran out:
+
+| Timeout | Set with | Default | A failure means |
+|---|---|---|---|
+| Collection | `collect_within` on the step | 30s | Watchdog didn't fetch every required resource in time. The failure lists each one with its state, and for failed ones the last status and error |
+| Processing | `within` on the check | 30s | The resources were served, but the expected result didn't appear. It starts once collection is complete, and the failure says how long collection took |
+
+The collection timeout is never extended. When the processing timeout runs out, the check gets one extension of the same length, with the phase still active, since there's no signal for when Watchdog has finished processing. A check that passes only after the extension doesn't fail the suite, but it's reported as slow, so a regression that makes Watchdog slower still shows up: the test log marks it, and `make e2e` lists every slow check at the end of the run. Pending cases don't get the extension, since they're expected to fail.
 
 **Paths:** dot-separated, for example `items.0.status`. `items[vehicle_id=V1]` picks the first item whose field has that value. An empty path is the whole body.
 
