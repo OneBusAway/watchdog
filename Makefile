@@ -89,12 +89,10 @@ E2E_COMPOSE = docker compose -f test/e2e/docker-compose.yml
 e2e-up:
 	$(E2E_COMPOSE) up -d --build --wait
 
-# A check that passes only after its processing timeout was extended is
-# listed in slow-checks.txt; print it, since go test hides a passing log.
+# No package argument: in local directory mode go test shows the list of slow
+# checks the suite prints, even when every case passes.
 e2e: e2e-up
-	cd test/e2e && go test -tags=e2e -count=1 .; status=$$?; \
-	if [ -s out/slow-checks.txt ]; then echo "Slow checks:"; cat out/slow-checks.txt; fi; \
-	exit $$status
+	cd test/e2e && go test -tags=e2e -count=1
 
 e2e-logs:
 	$(E2E_COMPOSE) logs -f watchdog feedsim

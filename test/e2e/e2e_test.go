@@ -133,7 +133,6 @@ func loadCases(t *testing.T) []*Case {
 // phase.
 func TestCases(t *testing.T) {
 	waitReady(t)
-	t.Cleanup(func() { reportSlow(t) })
 	byScenario := map[string][]*Case{}
 	for _, c := range loadCases(t) {
 		byScenario[c.Scenario] = append(byScenario[c.Scenario], c)
@@ -926,21 +925,18 @@ func recordSlow(line string) {
 	slowChecks.list = append(slowChecks.list, line)
 }
 
-// reportSlow lists the slow checks at the end of the run. go test only shows
-// a passing test's log with -v, so the list is also written to
-// slow-checks.txt in the output directory, which make e2e prints.
-func reportSlow(t *testing.T) {
+// TestMain prints the slow checks once every case has run. It prints to
+// standard output instead of the test log, because go test hides the log of a
+// test that passes. Run in local directory mode, without a package argument as
+// make e2e does, go test shows standard output even when everything passes.
+func TestMain(m *testing.M) {
+	code := m.Run()
 	slowChecks.Lock()
-	defer slowChecks.Unlock()
-	sort.Strings(slowChecks.list)
-	if *outDir != "" {
-		file := filepath.Join(*outDir, "slow-checks.txt")
-		os.Remove(file)
-		if len(slowChecks.list) > 0 && os.MkdirAll(*outDir, 0o755) == nil {
-			os.WriteFile(file, []byte(strings.Join(slowChecks.list, "\n")+"\n"), 0o644)
-		}
+	list := slowChecks.list
+	slowChecks.Unlock()
+	if len(list) > 0 {
+		sort.Strings(list)
+		fmt.Printf("\n%d check(s) passed only after their processing timeout was extended:\n  - %s\n", len(list), strings.Join(list, "\n  - "))
 	}
-	if len(slowChecks.list) > 0 {
-		t.Logf("%d check(s) passed only after their processing timeout was extended:\n  - %s", len(slowChecks.list), strings.Join(slowChecks.list, "\n  - "))
-	}
+	os.Exit(code)
 }
