@@ -22,7 +22,11 @@ type Scenario struct {
 	Routes      []Route   `yaml:"routes"`
 	Trips       []Trip    `yaml:"trips"`
 	Vehicles    []Vehicle `yaml:"vehicles"`
-	Phases      []Phase   `yaml:"phases"`
+	// Requires lists the resources a consumer must fetch in each phase before
+	// a test checks it, so the test knows the consumer has seen the phase's
+	// data. A phase can override it with its own list. See checkRequires.
+	Requires []string `yaml:"requires"`
+	Phases   []Phase  `yaml:"phases"`
 }
 
 type Agency struct {
@@ -110,7 +114,11 @@ type Phase struct {
 	Description string `yaml:"description"`
 	// Hold auto-advances to the next phase after this long. Zero (the
 	// default) keeps the phase until the control API changes it.
-	Hold     Duration                `yaml:"hold"`
+	Hold Duration `yaml:"hold"`
+	// Requires overrides the scenario's list for this phase, for phases that
+	// change a different resource from the rest, such as an outage of one
+	// feed. After loading, it holds the list that applies to the phase.
+	Requires []string                `yaml:"requires"`
 	Vehicles map[string]VehicleState `yaml:"vehicles"`
 	OBA      OBAState                `yaml:"oba"`
 	Faults   Faults                  `yaml:"faults"`
@@ -235,8 +243,12 @@ func (s *Scenario) validate() error {
 	if len(s.Phases) == 0 {
 		s.Phases = []Phase{{Name: "baseline"}}
 	}
+	if err := checkRequires("requires", s.Requires); err != nil {
+		return err
+	}
 	names := map[string]bool{}
-	for _, p := range s.Phases {
+	for i := range s.Phases {
+		p := &s.Phases[i]
 		if p.Name == "" {
 			return fmt.Errorf("every phase needs a name")
 		}
@@ -249,6 +261,38 @@ func (s *Scenario) validate() error {
 				return fmt.Errorf("phase %s: unknown vehicle %q", p.Name, id)
 			}
 		}
+		if p.Requires == nil {
+			p.Requires = s.Requires
+		}
+		// Every phase must say what it needs. A phase exists to be checked, and
+		// a check only means something once the consumer has read the data the
+		// phase is about, healthy and recovered phases included. A default
+		// would be a guess that nobody notices going stale.
+		if len(p.Requires) == 0 {
+			return fmt.Errorf("phase %s: requires is missing; list the resources a consumer must fetch in this phase, on the phase or the scenario", p.Name)
+		}
+		if err := checkRequires("phase "+p.Name+": requires", p.Requires); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkRequires rejects unknown resources and those that can't be required,
+// at startup, so a mistake in a scenario file fails loudly instead of making
+// a test wait until it times out.
+func checkRequires(field string, list []string) error {
+	seen := map[string]bool{}
+	for _, r := range list {
+		switch {
+		case !knownResources[r]:
+			return fmt.Errorf("%s: unknown resource %q", field, r)
+		case !requirable[r]:
+			return fmt.Errorf("%s: %q can't be required: consumers don't fetch it on every collection, so a test would wait for it forever", field, r)
+		case seen[r]:
+			return fmt.Errorf("%s: %q is listed twice", field, r)
+		}
+		seen[r] = true
 	}
 	return nil
 }

@@ -46,14 +46,32 @@ API keys and GTFS-RT auth headers are accepted and ignored.
 
 | Request | Effect |
 |---|---|
-| `GET /_sim/scenarios` | Every scenario: current phase, phases, request counts per endpoint |
+| `GET /_sim/scenarios` | Every scenario: current phase and activation ID, phases with their `requires`, request counts per endpoint |
 | `GET /_sim/scenarios/{name}` | One scenario |
 | `POST /_sim/scenarios/{name}/phase` with `{"phase": "faulty"}` | Switch phase |
 | `POST /_sim/scenarios/{name}/reset` | Back to the first phase, counters cleared |
 
 ```sh
-curl -X POST localhost:8080/_sim/scenarios/vehicle-anomalies/phase -d '{"phase":"faulty"}'
+curl -X POST localhost:8080/_sim/scenarios/vehicle-anomalies/phase -d '{"phase":"faulty","activation_id":"run-1-faulty"}'
 ```
+
+## Activations and request tracking
+
+Every phase switch, reset or `hold` transition starts a new **activation**, even when the phase stays the same. Both POST requests take an optional `activation_id`, in the body or the query string, to name it. Without one, feedsim generates an ID. A test that chooses its own IDs can tell one visit to a phase from another.
+
+For each activation, feedsim records what happened to every resource a consumer requested:
+
+| State | Meaning |
+|---|---|
+| `pending` | Not requested yet in this activation |
+| `served` | Served as the phase defines and fully written. An injected fault counts, because it's what the phase is meant to serve, and so does a client giving up during an injected `delay` |
+| `failed` | feedsim couldn't serve what the phase defines: its own error, or a response that couldn't be fully written |
+
+A resource stays `served` once any of its requests was served. Each one also keeps its number of requests, the last status, the last error and the time of the last request.
+
+A request is recorded against the activation that was current when it arrived. If the phase changes while it's in flight, it still counts for the old activation, since that's the data it carried.
+
+The resources are `vehicle_positions`, `trip_updates`, `static`, `oba_current_time`, `oba_metrics`, `oba_vehicles` and `oba_metadata`. Each OBA call is its own resource. The request counts in the scenario state still use the older endpoint names, with one `oba` count for every OBA call.
 
 ## Scenario files
 
@@ -62,6 +80,7 @@ Every `*.yaml` file in the scenarios directory is one scenario. Unknown fields a
 ```yaml
 name: vehicle-anomalies            # defaults to the file name
 description: ...
+requires: [vehicle_positions]      # what a consumer must fetch in each phase
 agency: {id: sim, name: Sim Transit, timezone: America/Los_Angeles}
 stops:
   - {id: S1, name: First Ave, lat: 47.6000, lon: -122.3300}
@@ -75,6 +94,7 @@ phases:
   - name: healthy                  # the first phase is where every scenario starts
   - name: faulty
     hold: 2m                       # optional: auto-advance after 2 minutes
+    requires: [vehicle_positions, oba_metrics]   # optional: overrides the scenario's list
     vehicles:                      # only what differs from the baseline
       V1: {lat: 0, lon: 0}
       V2: {timestamp_offset: -10m}
@@ -85,6 +105,8 @@ phases:
     faults:
       vehicle_positions: {status: 500}
 ```
+
+`requires` lists the resources a consumer has to fetch in a phase before a test can check it. Every phase needs one, set on the phase or inherited from the scenario, and feedsim refuses to start without it. Only resources a consumer fetches on every collection can be listed: `vehicle_positions`, `oba_current_time`, `oba_metrics` and `oba_vehicles`. The static feed and `oba_metadata` are fetched at startup and on refreshes, and Watchdog doesn't fetch trip updates, so waiting for them would never end. A phase that injects a fault requires the resource it breaks, since the error is what the consumer is meant to see.
 
 Vehicle fields a phase can change: `lat`, `lon`, `status` (`INCOMING_AT`, `STOPPED_AT`, `IN_TRANSIT_TO`), `stop`, `timestamp_offset`, `no_position` and `absent`.
 
