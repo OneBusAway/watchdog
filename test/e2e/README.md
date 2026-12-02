@@ -52,7 +52,7 @@ scenario: vehicle-anomalies        # the feedsim scenario this case drives
 pending: "OneBusAway/watchdog#157" # optional: failures are skipped; a pass is an error
 steps:
   - name: faulty
-    phase: faulty                  # feedsim phase to switch to before the checks
+    phase: faulty                  # feedsim phase to switch to before the checks; see below
     checks:
       - name: one open episode per anomaly
         get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
@@ -70,6 +70,19 @@ steps:
 ```
 
 Each case starts by resetting its scenario to the first phase.
+
+**Phases and collection:** Watchdog fetches from feedsim on its own schedule, so after a switch the runner can't assume Watchdog has seen the new phase. A step with `phase` therefore starts a new activation with its own ID, and waits until feedsim reports that Watchdog has been served every resource the phase lists in `requires` (see the [feedsim README](../../tools/feedsim/README.md#activations-and-request-tracking)). Only then do its checks run. The wait gives up after 60 seconds, and the failure lists each required resource with its state. A step without `phase` doesn't wait, since nothing changed.
+
+Collection only proves that Watchdog received the data. The checks still retry until Watchdog has processed it.
+
+**Failures:** a failure usually brings others with it, so the runner keeps them out of the way:
+
+- A check that uses a value a failed check should have saved is skipped, since it could only fail too. Checks that don't depend on the failure still run.
+- After a step with a failure, the case stops. Later steps build on earlier ones, through saved values and because a recovered phase checks what the faulty phase opened. They're listed as not run.
+- A case that stops early resets its scenario to the first phase and waits for two collections, so the episodes its last phase opened are closed before the next case on the scenario starts. Without that, the next case would see them close during its own time window.
+- Other cases keep running.
+
+The report lists the failures first, then what was skipped and what was not run.
 
 **Paths:** dot-separated, for example `items.0.status`. `items[vehicle_id=V1]` picks the first item whose field has that value. An empty path is the whole body.
 
