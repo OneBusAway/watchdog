@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -743,10 +742,9 @@ func TestServerScopeFailedCoverageProbeDoesNotRefreshStatic(t *testing.T) {
 // started by an agency-set mismatch runs under the long-lived campaign
 // context, not the per-cycle context collectOnce cancels when it returns.
 func TestServerScopeMismatchRefreshOutlivesCycle(t *testing.T) {
-	zip, err := os.ReadFile("../../testdata/gtfs.zip")
-	if err != nil {
-		t.Fatalf("read gtfs fixture: %v", err)
-	}
+	// A minimal feed: parsing the full testdata bundle takes seconds under
+	// -race, which can exceed the deadline below on a busy machine.
+	zip := backendHashTestFeed(t)
 	release := make(chan struct{})
 	downloadStarted := make(chan struct{}, 1)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
