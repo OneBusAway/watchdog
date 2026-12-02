@@ -234,6 +234,10 @@ func runCase(t *testing.T, c *Case) {
 		}
 	}
 
+	if len(r.notRun) > 0 {
+		r.cleanUp()
+	}
+
 	report := r.report()
 	switch {
 	case c.Pending != "" && len(r.fail) > 0:
@@ -242,6 +246,35 @@ func runCase(t *testing.T, c *Case) {
 		t.Errorf("case is marked pending %s but every check passed; remove the pending marker", c.Pending)
 	case len(r.fail) > 0:
 		t.Errorf("%d failure(s):\n%s", len(r.fail), report)
+	}
+}
+
+// cleanUp puts the scenario back in its first phase after the case stopped
+// early, and waits until Watchdog has processed it.
+//
+// A case that stops early leaves its scenario in whatever phase it reached,
+// with the episodes that phase opened still open. The next case on the
+// scenario, in this run or the next, would then see those episodes close
+// during its own time window, and fail on counts that aren't its own. A case
+// that runs to the end doesn't need this, since its last phase recovers.
+//
+// It waits for two collections. The first proves Watchdog fetched the first
+// phase's data, but not that it has processed it. Watchdog doesn't start a
+// collection before the last one has finished, so once the second one has
+// fetched, the first has closed whatever it was going to close.
+func (r *runner) cleanUp() {
+	for i := 1; i <= 2; i++ {
+		label := fmt.Sprintf("cleanup %d of 2", i)
+		id := r.newActivationID(label)
+		r.control("reset", "", id)
+		if !r.waitCollected(label, id) {
+			// Report it even for a pending case, since it can make the
+			// next case fail.
+			msg := r.fail[len(r.fail)-1]
+			r.fail = r.fail[:len(r.fail)-1]
+			r.t.Errorf("the scenario may still be in a faulty phase for the next case:\n%s", msg)
+			return
+		}
 	}
 }
 

@@ -79,6 +79,7 @@ Collection only proves that Watchdog received the data. The checks still retry u
 
 - A check that uses a value a failed check should have saved is skipped, since it could only fail too. Checks that don't depend on the failure still run.
 - After a step with a failure, the case stops. Later steps build on earlier ones, through saved values and because a recovered phase checks what the faulty phase opened. They're listed as not run.
+- A case that stops early resets its scenario to the first phase and waits for two collections, so the episodes its last phase opened are closed before the next case on the scenario starts. Without that, the next case would see them close during its own time window.
 - Other cases keep running.
 
 The report lists the failures first, then what was skipped and what was not run.
