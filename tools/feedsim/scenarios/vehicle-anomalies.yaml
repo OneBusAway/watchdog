@@ -1,5 +1,5 @@
 name: vehicle-anomalies
-description: Each vehicle shows one of the three anomalies Watchdog records, then recovers.
+description: Each vehicle shows one of the four anomalies Watchdog records, then recovers.
 agency:
   id: sim
   name: Sim Transit
@@ -16,20 +16,25 @@ trips:
   - {id: T1, route: R1, stops: [S1, S2, S3, S4]}
   - {id: T2, route: R1, stops: [S4, S3, S2, S1], start: "06:00"}
   - {id: T3, route: R2, stops: [S1, S3], start: "07:00"}
+  - {id: T4, route: R2, stops: [S2, S4], start: "08:00"}
 vehicles:
   - {id: V1, trip: T1, lat: 47.6020, lon: -122.3320, status: IN_TRANSIT_TO, stop: S2}
   - {id: V2, trip: T2, lat: 47.6120, lon: -122.3420, status: IN_TRANSIT_TO, stop: S3}
   - {id: V3, trip: T3, lat: 47.6100, lon: -122.3400, status: STOPPED_AT, stop: S3}
+  - {id: V4, trip: T4, lat: 47.6130, lon: -122.3430, status: IN_TRANSIT_TO, stop: S4}
 # Every phase is about the vehicles, so a check waits for vehicle positions.
 requires: [vehicle_positions]
 phases:
   - name: healthy
     description: Every vehicle is valid.
   - name: faulty
-    description: V1 at 0,0 (invalid_coordinate), V2 ten minutes old (stale_source_timestamp), V3 stopped far outside the bounding box (stopped_out_of_bounds).
+    description: V1 at 0,0 (invalid_coordinate), V2 ten minutes old (stale_source_timestamp), V3 stopped far outside the bounding box (stopped_out_of_bounds), V4 fifteen minutes in the future (invalid_timestamp).
     vehicles:
       V1: {lat: 0, lon: 0}
       V2: {timestamp_offset: -10m}
       V3: {lat: 40.0, lon: -100.0, status: STOPPED_AT}
+      # Watchdog allows a source timestamp up to 10 minutes ahead, for clock
+      # skew, so 15 minutes fails validation.
+      V4: {timestamp_offset: 15m}
   - name: recovered
     description: Every vehicle is valid again, so the episodes close.
