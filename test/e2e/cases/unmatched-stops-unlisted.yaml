@@ -1,0 +1,76 @@
+name: Unmatched-stop episodes close when OBA stops listing the agency
+scenario: unmatched
+# Once OBA leaves the agency out of agencyIDs in metrics.json, none of the
+# agency's responses is complete any more, so its open episodes can't close
+# as not_reported. Watchdog closes them as agency_unlisted, against the
+# agency's last complete response. The E2E stack runs every server without
+# agency_id (server mode), where the open episodes themselves name the
+# agencies to check.
+steps:
+  - name: healthy
+    phase: healthy
+    checks:
+      - name: no unmatched stop is open
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}
+
+  - name: reporting
+    phase: reporting
+    checks:
+      - name: the four reported stops are open
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 4}
+        save:
+          s2_episode: "items[stop_id=S2].links.self"
+
+  - name: unlisted
+    phase: unlisted
+    checks:
+      - name: every open stop closes as agency_unlisted
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=closed&opened_from={case_start}&opened_to={hour_ahead}
+        expect:
+          body:
+            - {path: items, count: 4}
+            - {path: items, contains: {stop_id: S2, close_reason: agency_unlisted}}
+            - {path: items, contains: {stop_id: S3, close_reason: agency_unlisted}}
+            - {path: items, contains: {stop_id: S4, close_reason: agency_unlisted}}
+            - {path: items, contains: {stop_id: GHOST, close_reason: agency_unlisted}}
+      - name: S2's episode detail
+        get: "{s2_episode}"
+        expect:
+          body:
+            - {path: status, equals: closed}
+            - {path: close_reason, equals: agency_unlisted}
+            - {path: closed_at, not_null: true}
+            - {path: links.closing_response, exists: true}
+        save:
+          closing_response: links.closing_response
+          closed_at: closed_at
+      # The unlisted response isn't complete, so the episode closes against
+      # the agency's last complete response, and takes its time from it.
+      - name: it closed against the last response that listed the agency
+        get: "{closing_response}"
+        expect:
+          body:
+            - {path: links.self, equals: "{closing_response}"}
+            - {path: observed_at, equals: "{closed_at}"}
+
+  - name: listed again
+    phase: healthy
+    checks:
+      - name: nothing opens again
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        stays_for_collections: 2
+        expect:
+          body:
+            - {path: items, count: 0}
+      - name: episode counts
+        get: /v1/episode-counts?server_id={server_id}&from={case_start}&to={hour_ahead}
+        expect:
+          body:
+            - {path: "items[episode_type=unmatched_stop].opened", equals: 4}
+            - {path: "items[episode_type=unmatched_stop].closed.agency_unlisted", equals: 4}

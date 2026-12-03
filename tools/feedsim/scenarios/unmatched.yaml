@@ -32,3 +32,7 @@ phases:
       unmatched_trips: [T2]
   - name: cleared
     description: OBA no longer reports them, so the episodes close.
+  - name: unlisted
+    description: OBA stops listing the agency in metrics.json, so its open unmatched stops close as agency_unlisted.
+    oba:
+      agency_listed: false
