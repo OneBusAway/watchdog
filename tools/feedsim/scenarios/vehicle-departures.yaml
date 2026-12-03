@@ -1,0 +1,42 @@
+name: vehicle-departures
+description: Two vehicles open anomaly episodes, then one leaves the feed and the other leaves its stop, which closes their episodes for those reasons.
+agency:
+  id: sim
+  name: Sim Transit
+  timezone: America/Los_Angeles
+stops:
+  - {id: S1, name: First Ave, lat: 47.6000, lon: -122.3300}
+  - {id: S2, name: Second Ave, lat: 47.6050, lon: -122.3350}
+  - {id: S3, name: Third Ave, lat: 47.6100, lon: -122.3400}
+  - {id: S4, name: Fourth Ave, lat: 47.6150, lon: -122.3450}
+routes:
+  - {id: R1, short_name: "1", long_name: Downtown Loop, type: 3}
+  - {id: R2, short_name: "2", long_name: Crosstown, type: 3}
+trips:
+  - {id: T1, route: R1, stops: [S1, S2, S3, S4]}
+  - {id: T2, route: R1, stops: [S4, S3, S2, S1], start: "06:00"}
+  - {id: T3, route: R2, stops: [S1, S3], start: "07:00"}
+vehicles:
+  - {id: V1, trip: T1, lat: 47.6020, lon: -122.3320, status: IN_TRANSIT_TO, stop: S2}
+  - {id: V2, trip: T2, lat: 47.6120, lon: -122.3420, status: IN_TRANSIT_TO, stop: S3}
+  - {id: V3, trip: T3, lat: 47.6100, lon: -122.3400, status: STOPPED_AT, stop: S3}
+# Every phase is about the vehicles, so a check waits for vehicle positions.
+requires: [vehicle_positions]
+phases:
+  - name: healthy
+    description: Every vehicle is valid.
+  - name: faulty
+    description: V1 at 0,0 (invalid_coordinate) and V3 stopped far outside the bounding box (stopped_out_of_bounds).
+    vehicles:
+      V1: {lat: 0, lon: 0}
+      V3: {lat: 40.0, lon: -100.0, status: STOPPED_AT}
+  - name: departed
+    # The feed stays a full dataset, since only a full dataset's absence
+    # closes an episode. V3 stays outside the bounding box, so its episode
+    # can only close because it left the stop, not because it came back.
+    description: V1 is no longer in the feed (not_present_in_full_dataset), and V3 is still outside the bounding box but in transit (no_longer_stopped_at_stop).
+    vehicles:
+      V1: {absent: true}
+      V3: {lat: 40.0, lon: -100.0, status: IN_TRANSIT_TO}
+  - name: recovered
+    description: Every vehicle is back and valid, so nothing opens again.

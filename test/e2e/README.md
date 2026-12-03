@@ -44,8 +44,11 @@ The last response of every check is saved in `test/e2e/out/{case}/`, which is gi
 | `unmatched-stops` | `unmatched` | E08–E10, E14–E16, E20, E38, E41. Three stops in the static bundle, two of them in one cluster, and one not in it |
 | `feed-outage` | `feed-outage` | E14, E15, E24, E25. A vehicle anomaly and an unmatched stop stay open while the vehicle positions feed answers 500 or garbage and while OBA answers 503, then close after recovery |
 | `unmatched-trips` | `unmatched` | E11, E17. Pending [#157](https://github.com/OneBusAway/watchdog/issues/157): Watchdog does not record unmatched trips yet |
+| `vehicle-departures` | `vehicle-departures` | E24–E26. An episode closes as `not_present_in_full_dataset` when its vehicle leaves the feed, and as `no_longer_stopped_at_stop` when the vehicle leaves its stop while still outside the bounding box |
 
 Cases on different scenarios run in parallel. Cases that share a scenario run one at a time.
+
+A new scenario needs a hostname alias for feedsim in `docker-compose.yml` and an entry in `watchdog-config.json`. Watchdog reads that file only when it starts, so run `make e2e-down` before the next `make e2e`.
 
 ## Writing a case
 
