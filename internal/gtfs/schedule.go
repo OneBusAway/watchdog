@@ -954,9 +954,11 @@ func parseRawFrequencies(files map[string]csvTable, result *rawScheduleFeed) err
 	return nil
 }
 
+// parseGTFSClock parses a GTFS Time, HH:MM:SS or H:MM:SS, whose hour may
+// exceed 23 for service past midnight.
 func parseGTFSClock(value string) (time.Duration, bool) {
 	parts := strings.Split(value, ":")
-	if len(parts) != 3 || len(parts[0]) < 2 || len(parts[1]) != 2 || len(parts[2]) != 2 {
+	if len(parts) != 3 || len(parts[0]) == 0 || len(parts[1]) != 2 || len(parts[2]) != 2 {
 		return 0, false
 	}
 	hour, errH := strconv.Atoi(parts[0])
