@@ -6,11 +6,15 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	remoteGtfs "github.com/OneBusAway/go-gtfs"
+	gtfsrt "github.com/OneBusAway/go-gtfs/proto"
+	"google.golang.org/protobuf/proto"
 )
 
 func newTestSim(t *testing.T) (*Simulator, *httptest.Server) {
@@ -156,5 +160,80 @@ func TestHoldAdvancesPhase(t *testing.T) {
 	clock = clock.Add(61 * time.Second)
 	if p := sim.current(s, ""); p.Name != "b" {
 		t.Fatalf("phase %s after hold", p.Name)
+	}
+}
+
+// TestVehicleStopsMatchTrips checks that every vehicle in the bundled
+// scenarios reports a stop its trip visits, with that stop's sequence, in
+// every phase, so a scenario tests only the anomaly it injects.
+func TestVehicleStopsMatchTrips(t *testing.T) {
+	scenarios, err := LoadScenarios("scenarios")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, s := range scenarios {
+		for i := range s.Phases {
+			p := &s.Phases[i]
+			body, err := buildVehiclePositions(s, p, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var msg gtfsrt.FeedMessage
+			if err := proto.Unmarshal(body, &msg); err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range msg.Entity {
+				vp := e.GetVehicle()
+				if vp.StopId == nil {
+					continue
+				}
+				trip := s.trip(vp.GetTrip().GetTripId())
+				want := trip.stopSequence(vp.GetStopId())
+				if want == 0 || vp.GetCurrentStopSequence() != uint32(want) {
+					t.Errorf("%s/%s: vehicle %s at stop %s with sequence %d; trip %s visits %v",
+						name, p.Name, vp.GetVehicle().GetId(), vp.GetStopId(), vp.GetCurrentStopSequence(), trip.ID, trip.Stops)
+				}
+			}
+		}
+	}
+}
+
+func TestVehicleStopMustBeOnTrip(t *testing.T) {
+	const base = `
+agency: {id: a, name: A}
+stops:
+  - {id: S1, name: One, lat: 1, lon: 1}
+  - {id: S2, name: Two, lat: 2, lon: 2}
+  - {id: S3, name: Three, lat: 3, lon: 3}
+routes:
+  - {id: R1, short_name: "1", type: 3}
+trips:
+  - {id: T1, route: R1, stops: [S1, S2]}
+requires: [vehicle_positions]
+`
+	cases := []struct {
+		name, yaml, wantErr string
+	}{
+		{"baseline", "vehicles:\n  - {id: V1, trip: T1, lat: 1, lon: 1, stop: S3}\nphases:\n  - name: p\n", `phase p: vehicle V1: stop "S3" isn't on trip T1`},
+		{"phase override", "vehicles:\n  - {id: V1, trip: T1, lat: 1, lon: 1, stop: S2}\nphases:\n  - name: p\n  - name: q\n    vehicles:\n      V1: {stop: S3}\n", `phase q: vehicle V1: stop "S3" isn't on trip T1`},
+		{"valid", "vehicles:\n  - {id: V1, trip: T1, lat: 1, lon: 1, stop: S2}\nphases:\n  - name: p\n", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "s.yaml"), []byte(base+c.yaml), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			_, err := LoadScenarios(dir)
+			if c.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+				t.Fatalf("error %v, want one containing %q", err, c.wantErr)
+			}
+		})
 	}
 }

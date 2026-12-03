@@ -143,6 +143,8 @@ phases:
 
 Vehicle fields a phase can change: `lat`, `lon`, `status` (`INCOMING_AT`, `STOPPED_AT`, `IN_TRANSIT_TO`), `stop`, `timestamp_offset`, `no_position` and `absent`.
 
+A vehicle's `stop` must be on its trip, in the baseline and in every phase, and feedsim refuses to start otherwise. The feed sends the stop's position in the trip as `current_stop_sequence`, the same number as in `stop_times.txt`, so a vehicle's trip, stop and sequence always agree and a scenario only tests the anomaly it injects.
+
 Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 
 | Fault | Effect |

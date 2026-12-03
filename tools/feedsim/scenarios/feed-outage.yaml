@@ -19,7 +19,7 @@ trips:
 vehicles:
   - {id: V1, trip: T1, lat: 47.6020, lon: -122.3320, status: IN_TRANSIT_TO, stop: S2}
   - {id: V2, trip: T2, lat: 47.6120, lon: -122.3420, status: IN_TRANSIT_TO, stop: S3}
-  - {id: V3, trip: T3, lat: 47.6050, lon: -122.3350, status: STOPPED_AT, stop: S2}
+  - {id: V3, trip: T3, lat: 47.6100, lon: -122.3400, status: STOPPED_AT, stop: S3}
 # Each faulty phase requires the resource it breaks, since the error is what
 # a consumer is meant to see.
 requires: [vehicle_positions, oba_metrics]
