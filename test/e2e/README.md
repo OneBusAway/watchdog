@@ -96,7 +96,7 @@ The report lists the failures first, then what was skipped and what was not run.
 | Collection | `collect_within` on the step | 30s | Watchdog didn't fetch every required resource in time. The failure lists each one with its state, and for failed ones the last status and error |
 | Processing | `within` on the check | 30s | The resources were served, but the expected result didn't appear. It starts once collection is complete, and the failure says how long collection took |
 
-Every request the runner sends to Watchdog or feedsim also has a timeout of 10 seconds, so a server that stops answering fails the check or the case with an error that names the request, rather than hanging the suite.
+Every request the runner sends to Watchdog or feedsim also has a timeout of 10 seconds, so a server that stops answering fails the check or the case with an error that names the request, rather than hanging the suite. A check whose last request got no answer at all fails as `no response`.
 
 The collection timeout is never extended. When the processing timeout runs out, the check gets one extension of the same length, with the phase still active, since there's no signal for when Watchdog has finished processing. A check that passes only after the extension doesn't fail the suite, but it's reported as slow, so a regression that makes Watchdog slower still shows up: the test log marks it, and `make e2e` lists every slow check at the end of the run. Pending cases don't get the extension, since they're expected to fail.
 

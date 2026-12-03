@@ -530,6 +530,11 @@ func (r *runner) runCheck(step, name string, c Check) {
 	r.saveResponse(step, name, path, status, body)
 	if len(problems) > 0 {
 		r.markUnsaved(c, label)
+		if status == 0 {
+			r.fail = append(r.fail, fmt.Sprintf("%s: no response\n  the last request got no answer from Watchdog: %s\n  GET %s",
+				label, truncate(body, 300), path))
+			return
+		}
 		if status != want {
 			r.fail = append(r.fail, fmt.Sprintf("%s: wrong status\n  the API answered %d, not %d, until the check gave up after %s\n  GET %s\n  - %s\n  response: %s",
 				label, status, want, within, path, strings.Join(problems, "\n  - "), truncate(body, 800)))
