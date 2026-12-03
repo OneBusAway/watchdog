@@ -101,14 +101,14 @@ type outcome struct {
 // giving up is the phase working as intended, and it counts as served.
 var errGaveUp = errors.New("client gave up during the injected delay")
 
-// newActivation starts an activation of phase i. A test passes its own id so
-// it knows which activation to wait for. Activations started without one, from
-// the feedsim page, a manual request or a hold, get a generated id so that
-// every activation can still be told apart. The caller holds sim.mu.
 // generatedIDPrefix starts every activation ID feedsim generates. Callers
 // can't use it, so a caller's ID can never equal a generated one.
 const generatedIDPrefix = "feedsim-"
 
+// newActivation starts an activation of phase i. A test passes its own id so
+// it knows which activation to wait for. Activations started without one, from
+// the feedsim page, a manual request or a hold, get a generated id so that
+// every activation can still be told apart. The caller holds sim.mu.
 func (sim *Simulator) newActivation(i int, id string, since time.Time) *activation {
 	sim.seq++
 	if id == "" {
