@@ -5,7 +5,10 @@
 // investigation API returns against the expectations in cases/*.yaml.
 //
 //	make e2e            # start the stack, run every case
-//	go test -tags=e2e ./test/e2e/ -run 'TestCases/vehicle' -v
+//	cd test/e2e && go test -tags=e2e -count=1 -v -run 'TestCases/vehicle'
+//
+// Run go test without a package argument, as above: in package list mode it
+// hides the list of slow checks the suite prints when every case passes.
 package e2e
 
 import (
@@ -217,17 +220,13 @@ func runCase(t *testing.T, c *Case) {
 		// could pass on the previous phase's data, and the case could move on
 		// before Watchdog ever saw the phase.
 		r.collection = "this step doesn't switch phase, so nothing waited for a collection"
+		collectWithin, err := parseCollectWithin(step)
+		if err != nil {
+			r.fail = append(r.fail, label+": "+err.Error())
+			r.stopAfter(i, label+": every check, because collect_within is invalid")
+			break
+		}
 		if step.Phase != "" {
-			collectWithin := defaultCollectWithin
-			if step.CollectWithin != "" {
-				d, err := time.ParseDuration(step.CollectWithin)
-				if err != nil {
-					r.fail = append(r.fail, label+": bad collect_within: "+err.Error())
-					r.stopAfter(i, label+": every check, because collect_within is invalid")
-					break
-				}
-				collectWithin = d
-			}
 			id := r.newActivationID(label)
 			r.control("phase", step.Phase, id)
 			if !r.waitCollected(label, id, collectWithin) {
@@ -268,6 +267,24 @@ func runCase(t *testing.T, c *Case) {
 	case len(r.fail) > 0:
 		t.Errorf("%d failure(s):\n%s", len(r.fail), report)
 	}
+}
+
+// parseCollectWithin returns the step's collection timeout. A collect_within
+// on a step without phase is an error rather than being ignored: such a step
+// doesn't wait for a collection, so the value would have no effect, and the
+// case author most likely meant to put it on another step.
+func parseCollectWithin(step Step) (time.Duration, error) {
+	if step.CollectWithin == "" {
+		return defaultCollectWithin, nil
+	}
+	if step.Phase == "" {
+		return 0, fmt.Errorf("collect_within %q has no effect, because the step doesn't switch phase", step.CollectWithin)
+	}
+	d, err := time.ParseDuration(step.CollectWithin)
+	if err != nil {
+		return 0, fmt.Errorf("bad collect_within: %w", err)
+	}
+	return d, nil
 }
 
 // cleanUp puts the scenario back in its first phase after the case stopped
@@ -463,6 +480,12 @@ func (r *runner) runCheck(step, name string, c Check) {
 	// and reporting the check as slow keeps a regression that makes Watchdog
 	// slower from hiding. Pending cases are expected to fail, so they don't
 	// get one.
+	//
+	// A response with the wrong status doesn't get one either. The API's
+	// status depends on the request (its token, its parameters, whether the
+	// record exists), not on how far Watchdog has processed the phase, so
+	// waiting longer won't change it, and the failure says so instead of
+	// calling it a processing timeout.
 	start := time.Now()
 	deadline := start.Add(within)
 	extended := false
@@ -477,7 +500,7 @@ func (r *runner) runCheck(step, name string, c Check) {
 			break
 		}
 		if time.Now().After(deadline) {
-			if extended || r.c.Pending != "" {
+			if extended || r.c.Pending != "" || status != want {
 				break
 			}
 			extended = true
@@ -489,6 +512,11 @@ func (r *runner) runCheck(step, name string, c Check) {
 	r.saveResponse(step, name, path, status, body)
 	if len(problems) > 0 {
 		r.markUnsaved(c, label)
+		if status != want {
+			r.fail = append(r.fail, fmt.Sprintf("%s: wrong status\n  the API answered %d, not %d, until the check gave up after %s\n  GET %s\n  - %s\n  response: %s",
+				label, status, want, within, path, strings.Join(problems, "\n  - "), truncate(body, 800)))
+			return
+		}
 		waited := within.String()
 		if extended {
 			waited = fmt.Sprintf("%s, then %s more", within, within)

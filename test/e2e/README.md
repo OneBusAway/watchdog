@@ -28,7 +28,7 @@ curl -H 'Authorization: Bearer e2e-test-token' 'http://127.0.0.1:4100/v1/vehicle
 Run one case, with every check logged:
 
 ```sh
-cd test/e2e && go test -tags=e2e -count=1 -v -run 'TestCases/vehicle-anomalies' .
+cd test/e2e && go test -tags=e2e -count=1 -v -run 'TestCases/vehicle-anomalies'
 ```
 
 The last response of every check is saved in `test/e2e/out/{case}/`, which is git-ignored.
@@ -53,7 +53,7 @@ pending: "OneBusAway/watchdog#157" # optional: failures are skipped; a pass is a
 steps:
   - name: faulty
     phase: faulty                  # feedsim phase to switch to before the checks; see below
-    collect_within: 30s            # how long to wait for Watchdog to fetch the phase; the default is 30s
+    collect_within: 30s            # how long to wait for Watchdog to fetch the phase; the default is 30s; only on a step with phase
     checks:
       - name: one open episode per anomaly
         get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
@@ -93,6 +93,10 @@ The report lists the failures first, then what was skipped and what was not run.
 | Processing | `within` on the check | 30s | The resources were served, but the expected result didn't appear. It starts once collection is complete, and the failure says how long collection took |
 
 The collection timeout is never extended. When the processing timeout runs out, the check gets one extension of the same length, with the phase still active, since there's no signal for when Watchdog has finished processing. A check that passes only after the extension doesn't fail the suite, but it's reported as slow, so a regression that makes Watchdog slower still shows up: the test log marks it, and `make e2e` lists every slow check at the end of the run. Pending cases don't get the extension, since they're expected to fail.
+
+A check that still gets the wrong HTTP status when its processing timeout runs out fails as `wrong status`, without the extension. The status depends on the request, such as its token, its parameters or whether the record exists, not on how far Watchdog has processed the phase, so waiting longer wouldn't change it.
+
+Leave out the package argument when you run `go test` yourself, as in the commands above. With one, `go test` hides the list of slow checks when every case passes.
 
 **Paths:** dot-separated, for example `items.0.status`. `items[vehicle_id=V1]` picks the first item whose field has that value. An empty path is the whole body.
 
