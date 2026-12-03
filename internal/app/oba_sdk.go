@@ -7,6 +7,7 @@ import (
 	onebusaway "github.com/OneBusAway/go-sdk"
 	"github.com/OneBusAway/go-sdk/option"
 	"watchdog.onebusaway.org/internal/models"
+	"watchdog.onebusaway.org/internal/utils"
 )
 
 // obaSDKKey uniquely identifies an OBA server by its base URL and API key.
@@ -69,7 +70,7 @@ func (c *ObaSDKClientCache) For(server models.ObaServer) *onebusaway.Client {
 		option.WithMaxRetries(0),
 	}
 	if c.client != nil {
-		opts = append(opts, option.WithHTTPClient(c.client))
+		opts = append(opts, option.WithHTTPClient(utils.ClientWithoutQueryReferer(c.client)))
 	}
 
 	client := onebusaway.NewClient(opts...)
