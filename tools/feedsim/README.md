@@ -58,7 +58,9 @@ curl -X POST localhost:8080/_sim/scenarios/vehicle-anomalies/phase -d '{"phase":
 
 ## Activations and request tracking
 
-Every phase switch, reset or `hold` transition starts a new **activation**, even when the phase stays the same. Both POST requests take an optional `activation_id`, in the body or the query string, to name it. Without one, feedsim generates an ID. A test that chooses its own IDs can tell one visit to a phase from another.
+Every phase switch, reset or `hold` transition starts a new **activation**, even when the phase stays the same. Both POST requests take an optional `activation_id` to name it. Without one, feedsim generates an ID that starts with `feedsim-`, and that prefix is refused in an `activation_id` you choose, so your IDs can't collide with generated ones. A test that chooses its own IDs can tell one visit to a phase from another.
+
+Both requests take their fields, `phase` and `activation_id`, in a JSON body, in the query string, or split between them. When a field is in both, the query string wins.
 
 For each activation, feedsim records what happened to every resource a consumer requested:
 
