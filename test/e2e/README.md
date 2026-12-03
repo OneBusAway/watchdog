@@ -16,6 +16,8 @@ make e2e-logs     # follow Watchdog and feedsim logs
 make e2e-down     # stop the stack and discard the database
 ```
 
+CI runs `make e2e` in the End-to-End Tests job on every pull request and every push to `main`. When it fails, the job uploads the containers' logs and `test/e2e/out/` as an artifact, so a failure can be diagnosed without running it again.
+
 The stack stays up after `make e2e` so you can inspect it:
 
 - Watchdog: <http://127.0.0.1:4100>, token `e2e-test-token`
