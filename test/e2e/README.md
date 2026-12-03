@@ -58,6 +58,7 @@ steps:
       - name: one open episode per anomaly
         get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
         within: 30s                # processing timeout: retry until it passes; the default is 30s
+        stays_for_collections: 3   # optional: once it passes, repeat it after each of the next 3 collections; only on a step with phase
         auth: token                # token (default), none or wrong
         expect:
           status: 200              # default 200
@@ -99,6 +100,8 @@ The collection timeout is never extended. When the processing timeout runs out, 
 A check that still gets the wrong HTTP status when its processing timeout runs out fails as `wrong status`, without the extension. The status depends on the request, such as its token, its parameters or whether the record exists, not on how far Watchdog has processed the phase, so waiting longer wouldn't change it.
 
 Leave out the package argument when you run `go test` yourself, as in the commands above. With one, `go test` hides the list of slow checks when every case passes.
+
+**Lasting states:** one passing check only says what Watchdog reported at that moment. An episode could open on the next collection, after the case has moved on. For a state that has to last, such as a healthy phase with no open episodes, set `stays_for_collections` on the check. Once it passes, the runner repeats it each time Watchdog fetches the phase again, until the given number of later collections has been processed, and fails as `didn't stay` if it stops passing. It counts collections from feedsim's request counts, so it only works on a step that switches phase.
 
 **Paths:** dot-separated, for example `items.0.status`. `items[vehicle_id=V1]` picks the first item whose field has that value. An empty path is the whole body.
 

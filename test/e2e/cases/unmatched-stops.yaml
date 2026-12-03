@@ -4,8 +4,9 @@ steps:
   - name: healthy
     phase: healthy
     checks:
-      - name: earlier runs' episodes have closed
+      - name: no episode is open, and none opens over three collections
         get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        stays_for_collections: 3
         expect:
           body:
             - {path: items, count: 0}

@@ -79,9 +79,15 @@ type Check struct {
 	// Within is the processing timeout: how long the check may retry, once
 	// Watchdog has fetched the step's phase, for Watchdog to process the data
 	// into the expected result. The default is defaultWithin.
-	Within string            `yaml:"within"`
-	Expect Expect            `yaml:"expect"`
-	Save   map[string]string `yaml:"save"`
+	Within string `yaml:"within"`
+	// StaysForCollections, once the check passes, repeats it after each of
+	// Watchdog's next collections, this many of them, and fails if the
+	// result changes; see stays. It is for a state that must last, such as
+	// a healthy phase with no open episodes, where one passing check could
+	// come just before an episode opens.
+	StaysForCollections int               `yaml:"stays_for_collections"`
+	Expect              Expect            `yaml:"expect"`
+	Save                map[string]string `yaml:"save"`
 }
 
 type Expect struct {
@@ -204,6 +210,9 @@ type runner struct {
 	unsaved map[string]string
 	skipped []string
 	notRun  []string
+	// activation is the activation the current step switched to, or empty
+	// when the step doesn't switch phase.
+	activation string
 }
 
 // runID keeps the activation IDs of different runs apart, since feedsim
@@ -227,6 +236,7 @@ func runCase(t *testing.T, c *Case) {
 		// could pass on the previous phase's data, and the case could move on
 		// before Watchdog ever saw the phase.
 		r.collection = "this step doesn't switch phase, so nothing waited for a collection"
+		r.activation = ""
 		collectWithin, err := parseCollectWithin(step)
 		if err != nil {
 			r.fail = append(r.fail, label+": "+err.Error())
@@ -236,6 +246,7 @@ func runCase(t *testing.T, c *Case) {
 		if step.Phase != "" {
 			id := r.newActivationID(label)
 			r.control("phase", step.Phase, id)
+			r.activation = id
 			if !r.waitCollected(label, id, collectWithin) {
 				r.stopAfter(i, label+": every check, because Watchdog didn't fetch the phase")
 				break
@@ -538,6 +549,10 @@ func (r *runner) runCheck(step, name string, c Check) {
 		recordSlow(fmt.Sprintf("%s / %s: passed after %s, beyond its %s timeout", r.c.file, label, took, within))
 	} else {
 		r.t.Logf("ok   %s  GET %s", label, path)
+	}
+	if c.StaysForCollections > 0 && !r.stays(label, path, c.Auth, want, expect, c.StaysForCollections) {
+		r.markUnsaved(c, label)
+		return
 	}
 
 	var doc any
@@ -897,38 +912,11 @@ type collectionStatus struct {
 func (r *runner) waitCollected(step, id string, timeout time.Duration) bool {
 	start := time.Now()
 	deadline := start.Add(timeout)
-	// Each poll is held for at most pollWait, so it gets that much more
-	// time than an ordinary request.
-	client := &http.Client{Timeout: pollWait + requestTimeout}
-	base := *feedsimURL + "/_sim/scenarios/" + r.c.Scenario + "/requests?activation_id=" + url.QueryEscape(id)
-	u := base
 	label := step + " / collection"
+	version := -1
 	for {
-		res, err := client.Get(u)
-		if err != nil {
-			r.fail = append(r.fail, fmt.Sprintf("%s: feedsim: %v", label, err))
-			return false
-		}
-		body, _ := io.ReadAll(res.Body)
-		res.Body.Close()
-		switch res.StatusCode {
-		case http.StatusOK:
-		case http.StatusConflict:
-			// Cases on one scenario run one at a time, so another
-			// activation means something outside this case switched it.
-			var cur struct {
-				ActivationID string `json:"activation_id"`
-			}
-			json.Unmarshal(body, &cur)
-			r.fail = append(r.fail, fmt.Sprintf("%s: activation %s was replaced by %s; something else switched scenario %s", label, id, cur.ActivationID, r.c.Scenario))
-			return false
-		default:
-			r.fail = append(r.fail, fmt.Sprintf("%s: feedsim answered %d: %s", label, res.StatusCode, truncate(body, 300)))
-			return false
-		}
-		var st collectionStatus
-		if err := json.Unmarshal(body, &st); err != nil {
-			r.fail = append(r.fail, fmt.Sprintf("%s: decoding feedsim's status: %v", label, err))
+		st, ok := r.requestStatus(label, id, version, time.Until(deadline))
+		if !ok {
 			return false
 		}
 		if st.Complete {
@@ -937,13 +925,114 @@ func (r *runner) waitCollected(step, id string, timeout time.Duration) bool {
 			r.t.Logf("ok   %s  %s served after %s", label, strings.Join(st.Requires, ", "), took)
 			return true
 		}
-		left := time.Until(deadline)
-		if left <= 0 {
+		if time.Until(deadline) <= 0 {
 			r.fail = append(r.fail, collectionFailure(label, id, timeout, st))
 			return false
 		}
-		u = fmt.Sprintf("%s&version=%d&wait=%s", base, st.Version, min(left, pollWait).Round(time.Millisecond))
+		version = st.Version
 	}
+}
+
+// requestStatus asks feedsim for the activation's requests status. With a
+// version of 0 or more, feedsim holds the request until the status moves past
+// that version, or for wait, capped at pollWait. A failure is recorded under
+// label.
+func (r *runner) requestStatus(label, id string, version int, wait time.Duration) (collectionStatus, bool) {
+	var st collectionStatus
+	u := *feedsimURL + "/_sim/scenarios/" + r.c.Scenario + "/requests?activation_id=" + url.QueryEscape(id)
+	if version >= 0 && wait > 0 {
+		u += fmt.Sprintf("&version=%d&wait=%s", version, min(wait, pollWait).Round(time.Millisecond))
+	}
+	res, err := pollClient.Get(u)
+	if err != nil {
+		r.fail = append(r.fail, fmt.Sprintf("%s: feedsim: %v", label, err))
+		return st, false
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	switch res.StatusCode {
+	case http.StatusOK:
+	case http.StatusConflict:
+		// Cases on one scenario run one at a time, so another activation
+		// means something outside this case switched it.
+		var cur struct {
+			ActivationID string `json:"activation_id"`
+		}
+		json.Unmarshal(body, &cur)
+		r.fail = append(r.fail, fmt.Sprintf("%s: activation %s was replaced by %s; something else switched scenario %s", label, id, cur.ActivationID, r.c.Scenario))
+		return st, false
+	default:
+		r.fail = append(r.fail, fmt.Sprintf("%s: feedsim answered %d: %s", label, res.StatusCode, truncate(body, 300)))
+		return st, false
+	}
+	if err := json.Unmarshal(body, &st); err != nil {
+		r.fail = append(r.fail, fmt.Sprintf("%s: decoding feedsim's status: %v", label, err))
+		return st, false
+	}
+	return st, true
+}
+
+// pollClient makes the long polls of feedsim's requests status. Each is held
+// for at most pollWait, so it gets that much more time than httpClient.
+var pollClient = &http.Client{Timeout: pollWait + requestTimeout}
+
+// fetches is how many times Watchdog has fetched the phase: the request count
+// of the required resource it fetched least. One collection fetches every
+// required resource once.
+func fetches(st collectionStatus) int {
+	n := -1
+	for _, name := range st.Requires {
+		if c := st.Resources[name].Requests; n < 0 || c < n {
+			n = c
+		}
+	}
+	return max(n, 0)
+}
+
+// stays repeats a check that has just passed after each of Watchdog's next n
+// collections, and fails if it stops passing. It reads feedsim's request
+// counts for the step's activation to know when a collection has happened.
+//
+// A check sees a collection's result only once Watchdog has processed it, and
+// a fetch only proves the collection started. Watchdog doesn't start a
+// collection before the last one has finished, so the wait ends at the
+// (n+1)th fetch after the check passed: by then the nth collection has been
+// processed, and the check runs once more on its result.
+func (r *runner) stays(label, path, auth string, want int, expect Expect, n int) bool {
+	if r.activation == "" {
+		r.fail = append(r.fail, label+": stays_for_collections needs a step that switches phase, since it counts the collections of that phase")
+		return false
+	}
+	timeout := time.Duration(n+1) * defaultCollectWithin
+	deadline := time.Now().Add(timeout)
+	st, ok := r.requestStatus(label, r.activation, -1, 0)
+	if !ok {
+		return false
+	}
+	start := fetches(st)
+	for done := 0; done < n+1; {
+		if time.Until(deadline) <= 0 {
+			r.fail = append(r.fail, fmt.Sprintf("%s: Watchdog fetched the phase only %d more time(s) within %s, so the check couldn't be repeated after %d collections", label, done, timeout, n))
+			return false
+		}
+		next, ok := r.requestStatus(label, r.activation, st.Version, time.Until(deadline))
+		if !ok {
+			return false
+		}
+		st = next
+		if fetches(st)-start == done {
+			continue
+		}
+		done = fetches(st) - start
+		status, header, body := r.get(path, auth)
+		if problems := evaluate(want, status, header, body, expect); len(problems) > 0 {
+			r.fail = append(r.fail, fmt.Sprintf("%s: didn't stay\n  it passed, then failed after Watchdog fetched the phase %d more time(s)\n  GET %s\n  - %s\n  response: %s",
+				label, done, path, strings.Join(problems, "\n  - "), truncate(body, 800)))
+			return false
+		}
+	}
+	r.t.Logf("ok   %s  still passing after %d more collection(s)", label, n)
+	return true
 }
 
 // collectionFailure says which required resources Watchdog didn't fetch, and
