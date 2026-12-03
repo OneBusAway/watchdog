@@ -156,10 +156,17 @@ func TestCases(t *testing.T) {
 	}
 }
 
+// httpClient makes every request the runner sends to Watchdog and to feedsim,
+// apart from the long polls in waitCollected. Without a timeout, a server that
+// accepts a request and never answers would hang the suite until go test's own
+// timeout, with no hint of which request stalled. With one, the request fails
+// with an error that names it.
+var httpClient = &http.Client{Timeout: requestTimeout}
+
 func waitReady(t *testing.T) {
 	deadline := time.Now().Add(90 * time.Second)
 	for {
-		res, err := http.Get(*watchdogURL + "/v1/healthcheck")
+		res, err := httpClient.Get(*watchdogURL + "/v1/healthcheck")
 		if err == nil {
 			var h struct {
 				Ready bool `json:"ready"`
@@ -392,7 +399,7 @@ func (r *runner) control(action, phase, id string) {
 		req["phase"] = phase
 	}
 	body, _ := json.Marshal(req)
-	res, err := http.Post(u, "application/json", bytes.NewReader(body))
+	res, err := httpClient.Post(u, "application/json", bytes.NewReader(body))
 	if err != nil {
 		r.t.Fatalf("feedsim %s: %v", action, err)
 	}
@@ -433,7 +440,7 @@ func (r *runner) get(path, auth string) (int, http.Header, []byte) {
 	case "wrong":
 		req.Header.Set("Authorization", "Bearer not-the-token")
 	}
-	res, err := http.DefaultClient.Do(req)
+	res, err := httpClient.Do(req)
 	if err != nil {
 		return 0, nil, []byte(err.Error())
 	}
@@ -595,6 +602,11 @@ func (r *runner) expandExpect(e Expect) (Expect, error) {
 
 func evaluate(want, status int, header http.Header, body []byte, e Expect) []string {
 	var problems []string
+	// get returns status 0 and the error as the body when no response came
+	// back at all, for example when the request timed out.
+	if status == 0 {
+		return []string{"no response: " + string(body)}
+	}
 	if status != want {
 		problems = append(problems, fmt.Sprintf("status: want %d, got %d", want, status))
 	}
@@ -843,8 +855,9 @@ func firstVar(s string) string {
 	return ""
 }
 
-// Default timeouts for the two stages of a step. Watchdog collects every 5
-// seconds in this stack, so both leave room for a few slow collections.
+// Timeouts. The first two are the defaults for the two stages of a step.
+// Watchdog collects every 5 seconds in this stack, so both leave room for a
+// few slow collections.
 const (
 	// defaultCollectWithin is how long a step waits for Watchdog to fetch the
 	// phase it activated. A step overrides it with collect_within. It is
@@ -854,6 +867,13 @@ const (
 	// defaultWithin is how long a check waits for Watchdog to process the
 	// data once collection is done. A check overrides it with within.
 	defaultWithin = 30 * time.Second
+	// requestTimeout bounds every request the runner sends, apart from the
+	// long polls. Watchdog and feedsim answer in milliseconds on a healthy
+	// stack, so a request that takes longer than this has stalled.
+	requestTimeout = 10 * time.Second
+	// pollWait is the longest feedsim holds one long poll of the requests
+	// status in waitCollected.
+	pollWait = 10 * time.Second
 )
 
 // collectionStatus is the part of feedsim's requests status the runner uses.
@@ -877,7 +897,9 @@ type collectionStatus struct {
 func (r *runner) waitCollected(step, id string, timeout time.Duration) bool {
 	start := time.Now()
 	deadline := start.Add(timeout)
-	client := &http.Client{Timeout: 20 * time.Second}
+	// Each poll is held for at most pollWait, so it gets that much more
+	// time than an ordinary request.
+	client := &http.Client{Timeout: pollWait + requestTimeout}
 	base := *feedsimURL + "/_sim/scenarios/" + r.c.Scenario + "/requests?activation_id=" + url.QueryEscape(id)
 	u := base
 	label := step + " / collection"
@@ -920,7 +942,7 @@ func (r *runner) waitCollected(step, id string, timeout time.Duration) bool {
 			r.fail = append(r.fail, collectionFailure(label, id, timeout, st))
 			return false
 		}
-		u = fmt.Sprintf("%s&version=%d&wait=%s", base, st.Version, min(left, 10*time.Second).Round(time.Millisecond))
+		u = fmt.Sprintf("%s&version=%d&wait=%s", base, st.Version, min(left, pollWait).Round(time.Millisecond))
 	}
 }
 
