@@ -145,6 +145,8 @@ phases:
 
 Vehicle fields a phase can change: `lat`, `lon`, `status` (`INCOMING_AT`, `STOPPED_AT`, `IN_TRANSIT_TO`), `stop`, `timestamp_offset`, `no_position` and `absent`.
 
+A vehicle's `stop` must be on its trip, in the baseline and in every phase, and feedsim refuses to start otherwise. The feed sends the stop's position in the trip as `current_stop_sequence`, the same number as in `stop_times.txt`, so a vehicle's trip, stop and sequence always agree and a scenario only tests the anomaly it injects.
+
 Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 
 | Fault | Effect |
@@ -162,8 +164,8 @@ Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 |---|---|
 | `baseline` | `healthy` |
 | `vehicle-anomalies` | `healthy`, `faulty` (`invalid_coordinate`, `stale_source_timestamp`, `stopped_out_of_bounds`), `recovered` |
-| `unmatched` | `healthy`, `reporting` (stops S2 and GHOST, trip T2), `cleared` |
-| `feed-outage` | `healthy`, `vehicle-positions-500`, `vehicle-positions-garbage`, `stale-header`, `oba-down` |
+| `unmatched` | `healthy`, `reporting` (stops S2, S3, S4 and GHOST, trip T2), `cleared` |
+| `feed-outage` | `healthy`, `incident` (V1 at 0,0, stop S2 unmatched), then the incident continues with `vehicle-positions-500`, `vehicle-positions-garbage`, `stale-header` and `oba-down` |
 
 ## Scope
 

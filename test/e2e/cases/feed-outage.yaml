@@ -1,0 +1,102 @@
+name: Episodes stay open while a source is unreachable, and close after recovery
+scenario: feed-outage
+# A failed fetch tells Watchdog nothing about the vehicles or stops it last
+# saw, so it mustn't close their episodes as if the problem had gone away.
+# The incident phase opens one vehicle anomaly and one unmatched stop, and
+# every fault phase keeps the incident, so the episodes have to stay open
+# through each outage and close only once the feeds recover.
+steps:
+  - name: healthy
+    phase: healthy
+    checks:
+      - name: no vehicle anomaly is open
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}
+      - name: no unmatched stop is open
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}
+
+  - name: incident
+    phase: incident
+    checks:
+      - name: V1 at 0,0 opens an invalid_coordinate episode
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items, contains: {vehicle_id: V1, anomaly_type: invalid_coordinate}}
+        save:
+          v1_episode: items.0.links.self
+      - name: S2 opens an unmatched-stop episode
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.stop_id, equals: S2}
+        save:
+          s2_episode: items.0.links.self
+
+  - name: vehicle positions answer 500
+    phase: vehicle-positions-500
+    checks:
+      - name: V1's episode stays open
+        get: "{v1_episode}"
+        stays_for_collections: 2
+        expect:
+          body:
+            - {path: closed_at, "null": true}
+      - name: S2's episode stays open
+        get: "{s2_episode}"
+        expect:
+          body:
+            - {path: closed_at, "null": true}
+
+  - name: vehicle positions aren't protobuf
+    phase: vehicle-positions-garbage
+    checks:
+      - name: V1's episode stays open
+        get: "{v1_episode}"
+        stays_for_collections: 2
+        expect:
+          body:
+            - {path: closed_at, "null": true}
+
+  - name: OBA answers 503
+    phase: oba-down
+    checks:
+      - name: S2's episode stays open
+        get: "{s2_episode}"
+        stays_for_collections: 2
+        expect:
+          body:
+            - {path: closed_at, "null": true}
+      - name: V1's episode stays open
+        get: "{v1_episode}"
+        expect:
+          body:
+            - {path: closed_at, "null": true}
+
+  - name: recovered
+    phase: healthy
+    checks:
+      - name: V1 closes once the feeds recover
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=closed&opened_from={case_start}&opened_to={hour_ahead}
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items, contains: {vehicle_id: V1, close_reason: coordinates_valid_again}}
+      - name: S2 closes as not reported
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=closed&opened_from={case_start}&opened_to={hour_ahead}
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items, contains: {stop_id: S2, close_reason: not_reported}}
+      - name: nothing left open
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}

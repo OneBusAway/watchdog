@@ -261,6 +261,9 @@ func (s *Scenario) validate() error {
 				return fmt.Errorf("phase %s: unknown vehicle %q", p.Name, id)
 			}
 		}
+		if err := s.checkVehicleStops(p); err != nil {
+			return err
+		}
 		if p.Requires == nil {
 			p.Requires = s.Requires
 		}
@@ -273,6 +276,23 @@ func (s *Scenario) validate() error {
 		}
 		if err := checkRequires("phase "+p.Name+": requires", p.Requires); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// checkVehicleStops rejects a vehicle whose stop, in the phase, isn't on its
+// trip. The feed would then describe a vehicle at a stop its trip never
+// visits, which is invalid transit data of its own, and a test meant for
+// another anomaly would also be testing that.
+func (s *Scenario) checkVehicleStops(p *Phase) error {
+	for _, v := range s.Vehicles {
+		st := v.VehicleState.merge(p.Vehicles[v.ID])
+		if st.Stop == nil {
+			continue
+		}
+		if s.trip(v.Trip).stopSequence(*st.Stop) == 0 {
+			return fmt.Errorf("phase %s: vehicle %s: stop %q isn't on trip %s", p.Name, v.ID, *st.Stop, v.Trip)
 		}
 	}
 	return nil
@@ -304,6 +324,17 @@ func (s *Scenario) phaseIndex(name string) int {
 		}
 	}
 	return -1
+}
+
+// stopSequence returns the stop_sequence of stopID in the trip, numbered from
+// 1 as in stop_times.txt, or 0 if the trip doesn't visit it.
+func (t *Trip) stopSequence(stopID string) int {
+	for i, id := range t.Stops {
+		if id == stopID {
+			return i + 1
+		}
+	}
+	return 0
 }
 
 func (s *Scenario) trip(id string) *Trip {

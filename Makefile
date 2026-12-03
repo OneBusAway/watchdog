@@ -73,8 +73,10 @@ sqlc:
 sqlc-check:
 	$(SQLC) diff
 
-# The integration and e2e tests are behind build tags and never run in CI, so
-# nothing else type-checks them and they rot silently. The tagged run is a
+# The integration and e2e tests are behind build tags. The integration tests
+# never run in CI, and the e2e tests run only in their own CI job, which
+# starts the Docker stack. Without this, nothing else type-checks them in the
+# jobs that build the code, and they rot silently. The tagged run is a
 # superset of the untagged one for as long as no file carries a !integration or
 # !e2e constraint -- add one and this stops covering it.
 vet:
