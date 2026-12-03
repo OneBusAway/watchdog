@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -83,6 +85,37 @@ func TestActivationIDs(t *testing.T) {
 	var info scenarioInfo
 	if err := json.Unmarshal(body, &info); err != nil || info.ActivationID == "" || info.Phases[0].Requires == nil {
 		t.Errorf("scenario state should carry the activation ID and each phase's requires: %s", body)
+	}
+}
+
+func TestControlRequestFields(t *testing.T) {
+	_, srv := newTestSim(t)
+	if got := control(t, srv, "vehicle-anomalies/phase?phase=faulty", `{"activation_id":"body-id"}`); got.ActivationID != "body-id" || got.Phase != "faulty" {
+		t.Errorf("phase in the query and ID in the body: got phase %q, activation %q", got.Phase, got.ActivationID)
+	}
+	if got := control(t, srv, "vehicle-anomalies/phase?phase=recovered", `{"phase":"faulty","activation_id":"b2"}`); got.Phase != "recovered" || got.ActivationID != "b2" {
+		t.Errorf("the query should override the body's phase: got phase %q, activation %q", got.Phase, got.ActivationID)
+	}
+	if got := control(t, srv, "vehicle-anomalies/reset?activation_id=q2", `{"activation_id":"b3"}`); got.ActivationID != "q2" {
+		t.Errorf("the query should override the body's ID: got %q", got.ActivationID)
+	}
+
+	for _, c := range []struct{ path, body, wantErr string }{
+		{"vehicle-anomalies/phase", `{"phase":"faulty","activation_id":"feedsim-3"}`, "feedsim keeps"},
+		{"vehicle-anomalies/phase?phase=faulty&activation_id=feedsim-x", "", "feedsim keeps"},
+		{"vehicle-anomalies/reset", `{"activation_id":"feedsim-1"}`, "feedsim keeps"},
+		{"vehicle-anomalies/phase", "", "phase is required"},
+		{"vehicle-anomalies/phase", "{", "body must be"},
+	} {
+		res, err := http.Post(srv.URL+"/_sim/scenarios/"+c.path, "application/json", strings.NewReader(c.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		if res.StatusCode != http.StatusBadRequest || !strings.Contains(string(b), c.wantErr) {
+			t.Errorf("POST %s %s: status %d %s, want 400 containing %q", c.path, c.body, res.StatusCode, b, c.wantErr)
+		}
 	}
 }
 
@@ -174,6 +207,9 @@ func TestInFlightRequestStaysWithItsActivation(t *testing.T) {
 	if status := <-done; status != http.StatusOK {
 		t.Fatalf("status %d", status)
 	}
+	// The response is flushed before its outcome is recorded, so the client
+	// can have its answer while the record is still being written.
+	waitFor(t, "the outcome", func() bool { return outcomes(sim, old)[resVehiclePositions].Requests == 1 })
 
 	if got := outcomes(sim, old)[resVehiclePositions]; got.State != stateServed {
 		t.Errorf("old activation: %+v, want served", got)
@@ -275,4 +311,40 @@ trips:
 			}
 		})
 	}
+}
+
+// TestInfoPairsPhaseWithItsActivation switches phases while reading the
+// scenario's info, and checks that info never reports one phase's name with
+// another phase's activation ID. Each activation ID starts with its phase's
+// name, so a mismatch shows.
+func TestInfoPairsPhaseWithItsActivation(t *testing.T) {
+	sim, _ := newTestSim(t)
+	s := sim.scenarios["vehicle-anomalies"]
+	stop := make(chan struct{})
+	switched := make(chan struct{})
+	go func() {
+		defer close(switched)
+		for n := 0; ; n++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			i := n % len(s.Phases)
+			sim.setPhase(s, i, false, fmt.Sprintf("%s-%d", s.Phases[i].Name, n))
+		}
+	}()
+	deadline := time.Now().Add(300 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		info := sim.info(s)
+		// The activation feedsim started with has a generated ID.
+		generated := strings.HasPrefix(info.ActivationID, "feedsim-")
+		if !generated && !strings.HasPrefix(info.ActivationID, info.Phase+"-") {
+			close(stop)
+			<-switched
+			t.Fatalf("info reports phase %q with activation %q", info.Phase, info.ActivationID)
+		}
+	}
+	close(stop)
+	<-switched
 }
