@@ -2,6 +2,8 @@ package utils
 
 import (
 	"errors"
+	"fmt"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
@@ -115,4 +117,60 @@ func SanitizeServerURL(rawURL string) string {
 	}
 
 	return parsed.Scheme + "://" + strings.ToLower(parsed.Host) + parsed.Path
+}
+
+// maxQueryRefererRedirects is net/http's default redirect limit. A client with
+// its own CheckRedirect no longer applies that default, so
+// ClientWithoutQueryReferer enforces it when the original client did not.
+const maxQueryRefererRedirects = 10
+
+// ClientWithoutQueryReferer returns a copy of client that does not forward
+// the previous request's query string in Referer. OBA metrics requests put
+// the API key in the query, and net/http otherwise sets Referer to the full
+// previous URL on every hop, including a redirect onto another host. The
+// redirect is still followed, and the key stays on the first request. Userinfo
+// and the fragment are removed with the query. client itself is not modified.
+// A nil client is returned unchanged.
+func ClientWithoutQueryReferer(client *http.Client) *http.Client {
+	if client == nil {
+		return nil
+	}
+	copied := *client
+	previous := client.CheckRedirect
+	copied.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if previous != nil {
+			if err := previous(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= maxQueryRefererRedirects {
+			return fmt.Errorf("stopped after %d redirects", maxQueryRefererRedirects)
+		}
+		redactQueryReferer(req)
+		return nil
+	}
+	return &copied
+}
+
+// redactQueryReferer removes the query, fragment, and userinfo from the
+// Referer net/http has already set from the previous request URL. An
+// unparsable Referer is dropped so a credential is not forwarded just
+// because it could not be parsed.
+func redactQueryReferer(req *http.Request) {
+	if req == nil {
+		return
+	}
+	ref := req.Referer()
+	if ref == "" {
+		return
+	}
+	parsed, err := url.Parse(ref)
+	if err != nil || parsed.Host == "" {
+		req.Header.Del("Referer")
+		return
+	}
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	req.Header.Set("Referer", parsed.String())
 }

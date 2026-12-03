@@ -767,7 +767,9 @@ func (app *Application) probeReportedAgencies(ctx context.Context, server models
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	resp, err := client.Do(req)
+	// Go sets Referer to the previous URL, query included, so a redirect
+	// would otherwise send the API key to the next host.
+	resp, err := utils.ClientWithoutQueryReferer(client).Do(req)
 	if err != nil {
 		// The *url.Error from client.Do repeats the raw request URL,
 		// including ?key=, and the caller logs and reports this error.
