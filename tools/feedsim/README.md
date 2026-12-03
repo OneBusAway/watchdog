@@ -143,7 +143,7 @@ phases:
 
 `requires` lists the resources a consumer has to fetch in a phase before a test can check it. Every phase needs one, set on the phase or inherited from the scenario, and feedsim refuses to start without it. Only resources a consumer fetches on every collection can be listed: `vehicle_positions`, `oba_current_time`, `oba_metrics` and `oba_vehicles`. The static feed and `oba_metadata` are fetched at startup and on refreshes, and Watchdog doesn't fetch trip updates, so waiting for them would never end. A phase that injects a fault requires the resource it breaks, since the error is what the consumer is meant to see.
 
-Vehicle fields a phase can change: `lat`, `lon`, `status` (`INCOMING_AT`, `STOPPED_AT`, `IN_TRANSIT_TO`), `stop`, `timestamp_offset`, `no_position` and `absent`.
+Vehicle fields a phase can change: `lat`, `lon`, `status` (`INCOMING_AT`, `STOPPED_AT`, `IN_TRANSIT_TO`), `stop`, `timestamp_offset` (negative for an old timestamp, positive for one in the future), `no_position` and `absent`.
 
 A vehicle's `stop` must be on its trip, in the baseline and in every phase, and feedsim refuses to start otherwise. The feed sends the stop's position in the trip as `current_stop_sequence`, the same number as in `stop_times.txt`, so a vehicle's trip, stop and sequence always agree and a scenario only tests the anomaly it injects.
 
@@ -163,7 +163,7 @@ Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 | Scenario | Phases |
 |---|---|
 | `baseline` | `healthy` |
-| `vehicle-anomalies` | `healthy`, `faulty` (`invalid_coordinate`, `stale_source_timestamp`, `stopped_out_of_bounds`), `recovered` |
+| `vehicle-anomalies` | `healthy`, `faulty` (`invalid_coordinate`, `stale_source_timestamp`, `stopped_out_of_bounds`, `invalid_timestamp`), `recovered` |
 | `unmatched` | `healthy`, `reporting` (stops S2, S3, S4 and GHOST, trip T2), `cleared` |
 | `feed-outage` | `healthy`, `incident` (V1 at 0,0, stop S2 unmatched), then the incident continues with `vehicle-positions-500`, `vehicle-positions-garbage`, `stale-header` and `oba-down` |
 
