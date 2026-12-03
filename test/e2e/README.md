@@ -39,7 +39,8 @@ The last response of every check is saved in `test/e2e/out/{case}/`, which is gi
 |---|---|---|
 | `api-basics` | `baseline` | E01–E05, E30–E32, E34–E37, E39–E41, auth (`401`), `400` and `404` errors |
 | `vehicle-anomalies` | `vehicle-anomalies` | E06, E07, E21–E29, E33, E41. All three anomaly types open, then close with the matching reason |
-| `unmatched-stops` | `unmatched` | E08–E10, E14–E16, E20, E38, E41. One stop in the static bundle, one not |
+| `unmatched-stops` | `unmatched` | E08–E10, E14–E16, E20, E38, E41. Three stops in the static bundle, two of them in one cluster, and one not in it |
+| `feed-outage` | `feed-outage` | E14, E15, E24, E25. A vehicle anomaly and an unmatched stop stay open while the vehicle positions feed answers 500 or garbage and while OBA answers 503, then close after recovery |
 | `unmatched-trips` | `unmatched` | E11, E17. Pending [#157](https://github.com/OneBusAway/watchdog/issues/157): Watchdog does not record unmatched trips yet |
 
 Cases on different scenarios run in parallel. Cases that share a scenario run one at a time.
