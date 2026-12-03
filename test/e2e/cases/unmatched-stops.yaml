@@ -14,16 +14,20 @@ steps:
   - name: reporting
     phase: reporting
     checks:
-      - name: S2 and GHOST are open
+      - name: S2, S3, S4 and GHOST are open
         get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
         expect:
           body:
-            - {path: items, count: 2}
+            - {path: items, count: 4}
             - {path: items, contains: {stop_id: S2, status: open}}
+            - {path: items, contains: {stop_id: S3, status: open}}
+            - {path: items, contains: {stop_id: S4, status: open}}
             - {path: items, contains: {stop_id: GHOST, status: open}}
         save:
           s2_episode: "items[stop_id=S2].links.self"
           ghost_episode: "items[stop_id=GHOST].links.self"
+          # The four open in the same collection, so this time includes them all.
+          opened_at: "items[stop_id=S2].opened_at"
       - name: static_found filter separates them
         get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open&static_found=false
         expect:
@@ -74,25 +78,52 @@ steps:
       - name: stop_id needs agency_id
         get: /v1/unmatched-stop-episodes?stop_id=S2
         expect: {status: 400}
+      # S2 and S3 share an S2 cell, S4 is in another, and GHOST isn't in
+      # the static GTFS, so it has no cell.
       - name: clusters of open stops
-        get: /v1/unmatched-stop-clusters?server_id={server_id}&at={now}
+        get: /v1/unmatched-stop-clusters?server_id={server_id}&at={opened_at}
         expect:
-          status: 200
+          body:
+            - {path: items, count: 3}
+            - {path: items.0.open_episode_count, equals: 2}
+            - {path: items.0.cell_level, equals: 13}
+            - {path: items.1.open_episode_count, equals: 1}
+            - {path: items.2.cell_id, "null": true}
+            - {path: items.2.open_episode_count, equals: 1}
+            - {path: items.2.links.episodes, exists: false}
+        save:
+          shared_cell: items.0.links.episodes
+          single_cell: items.1.links.episodes
+      - name: the shared cell holds S2 and S3
+        get: "{shared_cell}"
+        expect:
+          body:
+            - {path: items, count: 2}
+            - {path: items, contains: {stop_id: S2}}
+            - {path: items, contains: {stop_id: S3}}
+      - name: the other cell holds S4
+        get: "{single_cell}"
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.stop_id, equals: S4}
 
   - name: cleared
     phase: cleared
     checks:
-      - name: both close as not reported
+      - name: all four close as not reported
         get: /v1/unmatched-stop-episodes?server_id={server_id}&status=closed&opened_from={case_start}&opened_to={hour_ahead}
         expect:
           body:
-            - {path: items, count: 2}
+            - {path: items, count: 4}
             - {path: items, contains: {stop_id: S2, close_reason: not_reported}}
+            - {path: items, contains: {stop_id: S3, close_reason: not_reported}}
+            - {path: items, contains: {stop_id: S4, close_reason: not_reported}}
             - {path: items, contains: {stop_id: GHOST, close_reason: not_reported}}
       - name: episode counts
         get: /v1/episode-counts?server_id={server_id}&from={case_start}&to={hour_ahead}
         expect:
           body:
-            - {path: "items[episode_type=unmatched_stop].opened", equals: 2}
-            - {path: "items[episode_type=unmatched_stop].closed.not_reported", equals: 2}
+            - {path: "items[episode_type=unmatched_stop].opened", equals: 4}
+            - {path: "items[episode_type=unmatched_stop].closed.not_reported", equals: 4}
             - {path: "items[episode_type=unmatched_stop].open_at_to", equals: 0}

@@ -117,8 +117,8 @@ func TestMetricsJSONReportsUnmatched(t *testing.T) {
 	if err := json.Unmarshal(body, &resp); err != nil {
 		t.Fatal(err)
 	}
-	if got := resp.Data.Entry.StopIDsUnmatched["sim"]; len(got) != 2 {
-		t.Errorf("unmatched stops: %v", got)
+	if got := strings.Join(resp.Data.Entry.StopIDsUnmatched["sim"], ","); got != "S2,S3,S4,GHOST" {
+		t.Errorf("unmatched stops: %s, want S2,S3,S4,GHOST", got)
 	}
 	if got := resp.Data.Entry.RealtimeTripIDsUnmatched["sim"]; len(got) != 1 || got[0] != "T2" {
 		t.Errorf("unmatched trips: %v", got)

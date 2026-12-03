@@ -26,9 +26,9 @@ phases:
   - name: healthy
     description: Everything matches.
   - name: reporting
-    description: OBA reports stop S2 (in the static bundle) and stop GHOST (not in it) as unmatched, and trip T2 as unmatched.
+    description: OBA reports stops S2, S3 and S4 (in the static bundle) and stop GHOST (not in it) as unmatched, and trip T2 as unmatched. S2 and S3 share an S2 cell at level 13, and S4 is in another, so the stops form two clusters and an unassigned group.
     oba:
-      unmatched_stops: [S2, GHOST]
+      unmatched_stops: [S2, S3, S4, GHOST]
       unmatched_trips: [T2]
   - name: cleared
     description: OBA no longer reports them, so the episodes close.

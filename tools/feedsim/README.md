@@ -162,7 +162,7 @@ Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 |---|---|
 | `baseline` | `healthy` |
 | `vehicle-anomalies` | `healthy`, `faulty` (`invalid_coordinate`, `stale_source_timestamp`, `stopped_out_of_bounds`), `recovered` |
-| `unmatched` | `healthy`, `reporting` (stops S2 and GHOST, trip T2), `cleared` |
+| `unmatched` | `healthy`, `reporting` (stops S2, S3, S4 and GHOST, trip T2), `cleared` |
 | `feed-outage` | `healthy`, `vehicle-positions-500`, `vehicle-positions-garbage`, `stale-header`, `oba-down` |
 
 ## Scope
