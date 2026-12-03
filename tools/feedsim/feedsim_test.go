@@ -128,6 +128,28 @@ func TestMetricsJSONReportsUnmatched(t *testing.T) {
 	}
 }
 
+func TestMetricsJSONLeavesOutAnUnlistedAgency(t *testing.T) {
+	_, srv := newTestSim(t)
+	setPhase(t, srv, "unmatched", "unlisted")
+	_, body := get(t, srv.URL+"/s/unmatched/api/where/metrics.json?key=x")
+	var resp struct {
+		Data struct {
+			Entry map[string]json.RawMessage `json:"entry"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(resp.Data.Entry["agencyIDs"]); got != "[]" {
+		t.Errorf("agencyIDs: %s, want []", got)
+	}
+	for field, raw := range resp.Data.Entry {
+		if strings.Contains(string(raw), `"sim"`) {
+			t.Errorf("%s still mentions the agency: %s", field, raw)
+		}
+	}
+}
+
 func TestHostRoutingAndFaults(t *testing.T) {
 	_, srv := newTestSim(t)
 	req, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/where/current-time.json", nil)

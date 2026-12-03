@@ -62,6 +62,24 @@ func (sim *Simulator) serveOBA(w http.ResponseWriter, r *http.Request, s *Scenar
 // metricsResponse builds /api/where/metrics.json from the scenario and the
 // phase's unmatched stops and trips.
 func metricsResponse(s *Scenario, p *Phase, now time.Time) map[string]any {
+	if !p.OBA.agencyListed() {
+		return obaEnvelope(now, map[string]any{
+			"entry": map[string]any{
+				"agenciesWithCoverageCount":   0,
+				"agencyIDs":                   []string{},
+				"realtimeRecordsTotal":        map[string]int{},
+				"realtimeTripCountsMatched":   map[string]int{},
+				"realtimeTripCountsUnmatched": map[string]int{},
+				"realtimeTripIDsUnmatched":    map[string][]string{},
+				"scheduledTripsCount":         map[string]int{},
+				"stopIDsMatchedCount":         map[string]int{},
+				"stopIDsUnmatched":            map[string][]string{},
+				"stopIDsUnmatchedCount":       map[string]int{},
+				"timeSinceLastRealtimeUpdate": map[string]int{},
+			},
+			"references": emptyReferences,
+		})
+	}
 	a := s.Agency.ID
 	vehicles := currentVehicles(s, p)
 	unmatchedTrips := uniq(p.OBA.UnmatchedTrips)

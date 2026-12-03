@@ -128,6 +128,15 @@ type Phase struct {
 type OBAState struct {
 	UnmatchedStops []string `yaml:"unmatched_stops"`
 	UnmatchedTrips []string `yaml:"unmatched_trips"`
+	// AgencyListed false leaves the agency out of metrics.json, as OBA does
+	// when it stops serving the agency: out of agencyIDs and out of every
+	// per-agency count and list. Nil means listed.
+	AgencyListed *bool `yaml:"agency_listed"`
+}
+
+// agencyListed reports whether metrics.json lists the scenario's agency.
+func (o OBAState) agencyListed() bool {
+	return o.AgencyListed == nil || *o.AgencyListed
 }
 
 // Faults break individual endpoints.

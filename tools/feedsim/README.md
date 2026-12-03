@@ -147,6 +147,8 @@ Vehicle fields a phase can change: `lat`, `lon`, `status` (`INCOMING_AT`, `STOPP
 
 A vehicle's `stop` must be on its trip, in the baseline and in every phase, and feedsim refuses to start otherwise. The feed sends the stop's position in the trip as `current_stop_sequence`, the same number as in `stop_times.txt`, so a vehicle's trip, stop and sequence always agree and a scenario only tests the anomaly it injects.
 
+OBA fields a phase can set: `unmatched_stops` and `unmatched_trips`, the IDs `metrics.json` reports as unmatched, and `agency_listed`. With `agency_listed: false`, `metrics.json` leaves the agency out, as OBA does when it stops serving it: out of `agencyIDs` and out of every per-agency count and list. It defaults to `true`.
+
 Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 
 | Fault | Effect |
@@ -164,7 +166,7 @@ Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 |---|---|
 | `baseline` | `healthy` |
 | `vehicle-anomalies` | `healthy`, `faulty` (`invalid_coordinate`, `stale_source_timestamp`, `stopped_out_of_bounds`, `invalid_timestamp`), `recovered` |
-| `unmatched` | `healthy`, `reporting` (stops S2, S3, S4 and GHOST, trip T2), `cleared` |
+| `unmatched` | `healthy`, `reporting` (stops S2, S3, S4 and GHOST, trip T2), `cleared`, `unlisted` (the agency is left out of `metrics.json`) |
 | `feed-outage` | `healthy`, `incident` (V1 at 0,0, stop S2 unmatched), then the incident continues with `vehicle-positions-500`, `vehicle-positions-garbage`, `stale-header` and `oba-down` |
 | `vehicle-departures` | `healthy`, `faulty` (`invalid_coordinate`, `stopped_out_of_bounds`), `departed` (V1 leaves the feed, V3 leaves its stop while still out of bounds), `recovered` |
 
