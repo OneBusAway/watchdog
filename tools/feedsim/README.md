@@ -160,6 +160,7 @@ Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 
 | Scenario | Phases |
 |---|---|
+| `agency-mode` | `healthy`, `faulty` (`invalid_coordinate`, stop S2 unmatched), `recovered`. The E2E stack configures it in agency mode |
 | `baseline` | `healthy` |
 | `vehicle-anomalies` | `healthy`, `faulty` (`invalid_coordinate`, `stale_source_timestamp`, `stopped_out_of_bounds`), `recovered` |
 | `unmatched` | `healthy`, `reporting` (stops S2, S3, S4 and GHOST, trip T2), `cleared` |

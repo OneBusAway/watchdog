@@ -1,0 +1,35 @@
+name: agency-mode
+description: Watchdog collects this scenario in agency mode, with agency_id set in its configuration. A vehicle anomaly and an unmatched stop open, then close.
+agency:
+  id: sim
+  name: Sim Transit
+  timezone: America/Los_Angeles
+stops:
+  - {id: S1, name: First Ave, lat: 47.6000, lon: -122.3300}
+  - {id: S2, name: Second Ave, lat: 47.6050, lon: -122.3350}
+  - {id: S3, name: Third Ave, lat: 47.6100, lon: -122.3400}
+  - {id: S4, name: Fourth Ave, lat: 47.6150, lon: -122.3450}
+routes:
+  - {id: R1, short_name: "1", long_name: Downtown Loop, type: 3}
+  - {id: R2, short_name: "2", long_name: Crosstown, type: 3}
+trips:
+  - {id: T1, route: R1, stops: [S1, S2, S3, S4]}
+  - {id: T2, route: R1, stops: [S4, S3, S2, S1], start: "06:00"}
+  - {id: T3, route: R2, stops: [S1, S3], start: "07:00"}
+vehicles:
+  - {id: V1, trip: T1, lat: 47.6020, lon: -122.3320, status: IN_TRANSIT_TO, stop: S2}
+  - {id: V2, trip: T2, lat: 47.6120, lon: -122.3420, status: IN_TRANSIT_TO, stop: S3}
+  - {id: V3, trip: T3, lat: 47.6100, lon: -122.3400, status: STOPPED_AT, stop: S3}
+# Each phase is about both the vehicles and what OBA reports.
+requires: [vehicle_positions, oba_metrics]
+phases:
+  - name: healthy
+    description: Everything is valid and matched.
+  - name: faulty
+    description: V1 is at 0,0 (invalid_coordinate) and OBA reports stop S2 as unmatched.
+    vehicles:
+      V1: {lat: 0, lon: 0}
+    oba:
+      unmatched_stops: [S2]
+  - name: recovered
+    description: V1 is valid again and OBA no longer reports S2, so both episodes close.
