@@ -1,0 +1,86 @@
+name: Vehicle episodes close when the vehicle leaves the feed or its stop
+scenario: vehicle-departures
+# Two close reasons the vehicle-anomalies case doesn't reach. An episode
+# closes as not_present_in_full_dataset when its vehicle is missing from a
+# full-dataset feed, and a stopped_out_of_bounds episode closes as
+# no_longer_stopped_at_stop when the vehicle stops being at a stop, even if
+# it's still outside the bounding box.
+steps:
+  - name: healthy
+    phase: healthy
+    checks:
+      - name: no episode is open
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}
+
+  - name: faulty
+    phase: faulty
+    checks:
+      - name: V1 and V3 open their episodes
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 2}
+            - {path: items, contains: {anomaly_type: invalid_coordinate, vehicle_id: V1}}
+            - {path: items, contains: {anomaly_type: stopped_out_of_bounds, vehicle_id: V3}}
+        save:
+          absent_episode: "items[vehicle_id=V1].links.self"
+          departed_episode: "items[vehicle_id=V3].links.self"
+
+  - name: departed
+    phase: departed
+    checks:
+      - name: V1's episode closes because V1 left the feed
+        get: "{absent_episode}"
+        expect:
+          body:
+            - {path: status, equals: closed}
+            - {path: close_reason, equals: not_present_in_full_dataset}
+            - {path: closed_at, not_null: true}
+        save:
+          absent_evidence: links.evidence
+      # V1 isn't in the response that closed the episode, so there's no
+      # position to record as resolution evidence.
+      - name: V1's episode has only its opening evidence
+        get: "{absent_evidence}"
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.evidence_role, equals: opening}
+      - name: V3's episode closes because V3 left the stop
+        get: "{departed_episode}"
+        expect:
+          body:
+            - {path: status, equals: closed}
+            - {path: close_reason, equals: no_longer_stopped_at_stop}
+        save:
+          departed_evidence: links.evidence
+      - name: V3 was still outside the bounding box when it closed
+        get: "{departed_evidence}"
+        expect:
+          body:
+            - {path: items, count: 2}
+            # current_status is the GTFS-Realtime enum value: 1 is STOPPED_AT
+            # and 2 is IN_TRANSIT_TO.
+            - {path: items, contains: {evidence_role: opening, latitude: 40, current_status: 1}}
+            - {path: items, contains: {evidence_role: resolution, latitude: 40, current_status: 2}}
+
+  - name: recovered
+    phase: recovered
+    checks:
+      - name: nothing opens again
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        stays_for_collections: 2
+        expect:
+          body:
+            - {path: items, count: 0}
+      - name: episode counts
+        get: /v1/episode-counts?server_id={server_id}&from={case_start}&to={hour_ahead}
+        expect:
+          body:
+            - {path: "items[episode_type=invalid_coordinate].opened", equals: 1}
+            - {path: "items[episode_type=invalid_coordinate].closed.not_present_in_full_dataset", equals: 1}
+            - {path: "items[episode_type=stopped_out_of_bounds].opened", equals: 1}
+            - {path: "items[episode_type=stopped_out_of_bounds].closed.no_longer_stopped_at_stop", equals: 1}
