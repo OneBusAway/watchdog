@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -91,5 +92,50 @@ func TestObaSDKClientCacheDisablesRetries(t *testing.T) {
 	// timeouts plus backoff (~2s+) that default retries (2) would take.
 	if elapsed > 600*time.Millisecond {
 		t.Fatalf("expected call to fail within one request timeout (~%v), took %v", clientTimeout, elapsed)
+	}
+}
+
+func TestObaSDKClientCache_RedirectDoesNotForwardAPIKey(t *testing.T) {
+	const apiKey = "SUPERSECRETOBAKEY"
+	var gotReferer, gotRawQuery string
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReferer = r.Referer()
+		gotRawQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":200,"text":"OK","version":2,"currentTime":123,"data":{"list":[]}}`))
+	}))
+	defer destination.Close()
+
+	var sourceSawKey bool
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sourceSawKey = r.URL.Query().Get("key") == apiKey
+		http.Redirect(w, r, destination.URL+r.URL.Path, http.StatusFound)
+	}))
+	defer source.Close()
+
+	pooled := &http.Client{Timeout: 5 * time.Second}
+	cache := NewObaSDKClientCache(pooled)
+	client := cache.For(models.ObaServer{
+		AgencyID:   "42",
+		ObaBaseURL: source.URL,
+		ObaApiKey:  apiKey,
+	})
+
+	if pooled.CheckRedirect != nil {
+		t.Fatal("expected injected pooled *http.Client not to be mutated")
+	}
+
+	_, err := client.VehiclesForAgency.List(context.Background(), "42", onebusaway.VehiclesForAgencyListParams{})
+	if err != nil {
+		t.Fatalf("VehiclesForAgency.List: %v", err)
+	}
+	if !sourceSawKey {
+		t.Fatal("first request did not receive the API key")
+	}
+	if strings.Contains(gotReferer, apiKey) || strings.Contains(gotReferer, "key=") {
+		t.Fatalf("cross-origin Referer %q contains the API key", gotReferer)
+	}
+	if strings.Contains(gotRawQuery, apiKey) || strings.Contains(gotRawQuery, "key=") {
+		t.Fatalf("cross-origin URL query %q contains the API key", gotRawQuery)
 	}
 }
