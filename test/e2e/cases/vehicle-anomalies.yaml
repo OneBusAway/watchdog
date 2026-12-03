@@ -18,14 +18,19 @@ steps:
         get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
         expect:
           body:
-            - {path: items, count: 3}
+            - {path: items, count: 4}
             - {path: items, contains: {anomaly_type: invalid_coordinate, vehicle_id: V1}}
             - {path: items, contains: {anomaly_type: stale_source_timestamp, vehicle_id: V2}}
             - {path: items, contains: {anomaly_type: stopped_out_of_bounds, vehicle_id: V3}}
+            - {path: items, contains: {anomaly_type: invalid_timestamp, vehicle_id: V4}}
+            # A timestamp that fails validation says nothing about how old the
+            # data is, so V4 mustn't also count as stale.
+            - {path: items, not_contains: {anomaly_type: stale_source_timestamp, vehicle_id: V4}}
         save:
           invalid_episode: "items[vehicle_id=V1].links.self"
           stale_episode: "items[vehicle_id=V2].links.self"
           oob_episode: "items[vehicle_id=V3].links.self"
+          future_episode: "items[vehicle_id=V4].links.self"
       - name: anomaly_type filter
         get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open&anomaly_type=stale_source_timestamp
         expect:
@@ -120,6 +125,23 @@ steps:
         expect:
           body:
             - {path: links.self, equals: "{bbox}"}
+      - name: invalid-timestamp episode detail
+        get: "{future_episode}"
+        expect:
+          body:
+            - {path: anomaly_type, equals: invalid_timestamp}
+            - {path: vehicle_id, equals: V4}
+            - {path: closed_at, "null": true}
+        save:
+          future_evidence: links.evidence
+      - name: invalid-timestamp evidence has the future source time
+        get: "{future_evidence}"
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.evidence_role, equals: opening}
+            - {path: items.0.vehicle_source_time, not_null: true}
+            - {path: items.0.position_valid, equals: true}
 
   - name: recovered
     phase: recovered
@@ -128,10 +150,11 @@ steps:
         get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=closed&opened_from={case_start}&opened_to={hour_ahead}
         expect:
           body:
-            - {path: items, count: 3}
+            - {path: items, count: 4}
             - {path: items, contains: {vehicle_id: V1, close_reason: coordinates_valid_again}}
             - {path: items, contains: {vehicle_id: V2, close_reason: fresh_source_timestamp}}
             - {path: items, contains: {vehicle_id: V3, close_reason: inside_bounding_box}}
+            - {path: items, contains: {vehicle_id: V4, close_reason: timestamp_valid_again}}
       - name: nothing left open
         get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
         expect:
@@ -152,3 +175,5 @@ steps:
             - {path: "items[episode_type=stale_source_timestamp].opened", equals: 1}
             - {path: "items[episode_type=stopped_out_of_bounds].opened", equals: 1}
             - {path: "items[episode_type=stopped_out_of_bounds].open_at_to", equals: 0}
+            - {path: "items[episode_type=invalid_timestamp].opened", equals: 1}
+            - {path: "items[episode_type=invalid_timestamp].closed.timestamp_valid_again", equals: 1}

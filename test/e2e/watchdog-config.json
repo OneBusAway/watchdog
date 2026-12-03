@@ -54,5 +54,19 @@
         "vehicle_position_url": "http://feed-outage.sim:8080/vehicle-positions.pb"
       }
     ]
+  },
+  {
+    "server_name": "sim-vehicle-departures",
+    "oba_base_url": "http://vehicle-departures.sim:8080",
+    "oba_api_key": "test",
+    "gtfs_static_feeds": [
+      "http://vehicle-departures.sim:8080/gtfs.zip"
+    ],
+    "gtfs_rt_feeds": [
+      {
+        "trip_update_url": "http://vehicle-departures.sim:8080/trip-updates.pb",
+        "vehicle_position_url": "http://vehicle-departures.sim:8080/vehicle-positions.pb"
+      }
+    ]
   }
 ]

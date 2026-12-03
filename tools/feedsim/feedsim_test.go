@@ -86,7 +86,7 @@ func TestVehiclePhases(t *testing.T) {
 		return out
 	}
 	healthy := parse()
-	if len(healthy) != 3 || *healthy["V1"].Position.Latitude == 0 {
+	if len(healthy) != 4 || *healthy["V1"].Position.Latitude == 0 {
 		t.Fatalf("healthy feed: %+v", healthy)
 	}
 	setPhase(t, srv, "vehicle-anomalies", "faulty")
@@ -99,6 +99,9 @@ func TestVehiclePhases(t *testing.T) {
 	}
 	if *faulty["V3"].Position.Latitude != 40 {
 		t.Error("V3 should be out of bounds")
+	}
+	if ahead := time.Until(*faulty["V4"].Timestamp); ahead < 14*time.Minute {
+		t.Errorf("V4 should be fifteen minutes in the future, is %s ahead", ahead)
 	}
 }
 
