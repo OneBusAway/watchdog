@@ -121,6 +121,15 @@ func TestCompileSchedulesFrequencyWindows(t *testing.T) {
 	}
 }
 
+// GTFS Time fields accept H:MM:SS as well as HH:MM:SS, so a feed that writes
+// a morning stop time as 8:00:00 must compile.
+func TestCompileSchedulesAcceptsSingleDigitHourTimes(t *testing.T) {
+	store, key := classifyStore(t, basicScheduleFiles("UTC", "8:00:00", "9:00:00"))
+	if available, active := store.Evaluate(key, utc(2026, 9, 9, 8, 30)); !available || !active {
+		t.Fatalf("trip from 8:00:00 to 9:00:00 should be active at 08:30: available=%t active=%t", available, active)
+	}
+}
+
 func TestCompileSchedulesApproximateFrequencyIsConservativelyActive(t *testing.T) {
 	files := basicScheduleFiles("UTC", "00:00:00", "00:10:00")
 	files["frequencies.txt"] = "trip_id,start_time,end_time,headway_secs,exact_times\nT,06:00:00,07:00:00,1800,0\n"
@@ -466,7 +475,7 @@ func TestClassifyTrip_MalformedStartFields(t *testing.T) {
 	store, key := classifyStore(t, basicScheduleFiles("UTC", "08:00:00", "09:00:00"))
 	for _, descriptor := range []TripDescriptor{
 		{TripID: "T", StartDate: "2026-09-09"},
-		{TripID: "T", StartTime: "8:00:00"},
+		{TripID: "T", StartTime: "8:0:00"},
 		{TripID: "T", StartTime: "08:75:00"},
 	} {
 		got := store.ClassifyTrip(key, descriptor, utc(2026, 9, 9, 8, 30))
