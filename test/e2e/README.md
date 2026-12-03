@@ -42,6 +42,7 @@ The last response of every check is saved in `test/e2e/out/{case}/`, which is gi
 | `api-basics` | `baseline` | E01–E05, E30–E32, E34–E37, E39–E41, auth (`401`), `400` and `404` errors |
 | `vehicle-anomalies` | `vehicle-anomalies` | E06, E07, E21–E29, E33, E41. All four anomaly types open, then close with the matching reason |
 | `unmatched-stops` | `unmatched` | E08–E10, E14–E16, E20, E38, E41. Three stops in the static bundle, two of them in one cluster, and one not in it |
+| `agency-mode` | `agency-mode` | E14, E15, E24–E26. The only scenario Watchdog collects in agency mode, with `agency_id` in its configuration. Every other scenario is configured without it, so Watchdog collects it in server mode. A vehicle anomaly and an unmatched stop open and close, attributed to the configured agency |
 | `feed-outage` | `feed-outage` | E14, E15, E24, E25. A vehicle anomaly and an unmatched stop stay open while the vehicle positions feed answers 500 or garbage and while OBA answers 503, then close after recovery |
 | `unmatched-stops-unlisted` | `unmatched` | E14, E15, E20, E41. When OBA stops listing the agency in `metrics.json`, its open unmatched stops close as `agency_unlisted`, against the last response that listed it |
 | `unmatched-trips` | `unmatched` | E11, E17. Pending [#157](https://github.com/OneBusAway/watchdog/issues/157): Watchdog does not record unmatched trips yet |

@@ -1,0 +1,75 @@
+name: Episodes open and close when Watchdog collects in agency mode
+scenario: agency-mode
+# Every other scenario is configured without agency_id, so Watchdog collects
+# it in server mode. This one sets agency_id, which takes Watchdog's other
+# collection path: it pings and backs off per entry, filters the realtime
+# feed to the agency, and fetches the agency's OBA checks on its own. The
+# case checks that a vehicle anomaly and an unmatched stop still open and
+# close, and that both are attributed to the configured agency.
+steps:
+  - name: healthy
+    phase: healthy
+    checks:
+      - name: the server has the configured agency
+        get: /v1/servers/{server_id}/agencies?external_agency_id=sim
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.agency_id, equals: "{agency_id}"}
+      - name: no vehicle anomaly is open
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}
+      - name: no unmatched stop is open
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}
+
+  - name: faulty
+    phase: faulty
+    checks:
+      - name: V1 opens an invalid_coordinate episode
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items, contains: {anomaly_type: invalid_coordinate, vehicle_id: V1}}
+        save:
+          vehicle_episode: items.0.links.self
+      - name: V1's evidence is attributed to the agency
+        get: "{vehicle_episode}/evidence"
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.agency_id, equals: "{agency_id}"}
+            - {path: items.0.trip_id, equals: T1}
+      - name: S2 opens an unmatched-stop episode for the agency
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.stop_id, equals: S2}
+            - {path: items.0.agency_id, equals: "{agency_id}"}
+        save:
+          stop_episode: items.0.links.self
+
+  - name: recovered
+    phase: recovered
+    checks:
+      - name: V1's episode closes as coordinates_valid_again
+        get: "{vehicle_episode}"
+        expect:
+          body:
+            - {path: close_reason, equals: coordinates_valid_again}
+      - name: S2's episode closes as not_reported
+        get: "{stop_episode}"
+        expect:
+          body:
+            - {path: close_reason, equals: not_reported}
+      - name: nothing left open
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}

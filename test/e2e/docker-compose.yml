@@ -18,6 +18,7 @@ services:
         aliases:
           - baseline.sim
           - vehicle-anomalies.sim
+          - agency-mode.sim
           - unmatched.sim
           - feed-outage.sim
           - vehicle-departures.sim

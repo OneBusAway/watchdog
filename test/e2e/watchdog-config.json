@@ -28,6 +28,22 @@
     ]
   },
   {
+    "server_name": "sim-agency-mode",
+    "agency_id": "sim",
+    "agency_name": "Sim Transit",
+    "oba_base_url": "http://agency-mode.sim:8080",
+    "oba_api_key": "test",
+    "gtfs_static_feeds": [
+      "http://agency-mode.sim:8080/gtfs.zip"
+    ],
+    "gtfs_rt_feeds": [
+      {
+        "trip_update_url": "http://agency-mode.sim:8080/trip-updates.pb",
+        "vehicle_position_url": "http://agency-mode.sim:8080/vehicle-positions.pb"
+      }
+    ]
+  },
+  {
     "server_name": "sim-unmatched",
     "oba_base_url": "http://unmatched.sim:8080",
     "oba_api_key": "test",
