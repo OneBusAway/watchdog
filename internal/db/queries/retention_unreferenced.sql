@@ -87,6 +87,11 @@ WHERE NOT v.server_scoped
   AND s.normalized_base_url = ANY(@configured_base_urls::text[])
 ORDER BY v.server_id, va.agency_id, v.published_at DESC, v.gtfs_static_version_id DESC;
 
+-- name: ListGTFSStaticVersionsPublishedSince :many
+SELECT gtfs_static_version_id
+FROM gtfs_static_version
+WHERE published_at >= @published_at;
+
 -- name: DeleteUnreferencedBoundingBoxVersions :execrows
 DELETE FROM bounding_box_version b
 WHERE b.gtfs_static_version_id <> ALL(@retained_version_ids::bigint[])

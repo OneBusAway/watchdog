@@ -125,6 +125,26 @@ func (o *openStopEpisodes) all() []*serverStopEpisodes {
 	return entries
 }
 
+// dropEpisodes removes the given episode IDs from the in-memory cache.
+func (o *openStopEpisodes) dropEpisodes(deletedIDs []int64) {
+	if o == nil || len(deletedIDs) == 0 {
+		return
+	}
+	deleted := make(map[int64]bool, len(deletedIDs))
+	for _, id := range deletedIDs {
+		deleted[id] = true
+	}
+	for _, entry := range o.all() {
+		entry.mu.Lock()
+		for key, ep := range entry.open {
+			if deleted[ep.episodeID] {
+				delete(entry.open, key)
+			}
+		}
+		entry.mu.Unlock()
+	}
+}
+
 func (o *openStopEpisodes) baseURLs() []string {
 	o.mu.Lock()
 	defer o.mu.Unlock()

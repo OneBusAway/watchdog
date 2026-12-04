@@ -334,6 +334,32 @@ func (q *Queries) DeleteUnreferencedVehiclePositionResponses(ctx context.Context
 	return result.RowsAffected(), nil
 }
 
+const listGTFSStaticVersionsPublishedSince = `-- name: ListGTFSStaticVersionsPublishedSince :many
+SELECT gtfs_static_version_id
+FROM gtfs_static_version
+WHERE published_at >= $1
+`
+
+func (q *Queries) ListGTFSStaticVersionsPublishedSince(ctx context.Context, publishedAt time.Time) ([]int64, error) {
+	rows, err := q.db.Query(ctx, listGTFSStaticVersionsPublishedSince, publishedAt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []int64
+	for rows.Next() {
+		var gtfs_static_version_id int64
+		if err := rows.Scan(&gtfs_static_version_id); err != nil {
+			return nil, err
+		}
+		items = append(items, gtfs_static_version_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listNewestAgencyScopedGTFSStaticVersions = `-- name: ListNewestAgencyScopedGTFSStaticVersions :many
 SELECT DISTINCT ON (v.server_id, va.agency_id) v.gtfs_static_version_id
 FROM gtfs_static_version v
