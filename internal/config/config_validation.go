@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"watchdog.onebusaway.org/internal/models"
@@ -73,8 +74,23 @@ func ValidateServer(server models.ObaServer) error {
 	if len(missing) > 0 {
 		return fmt.Errorf("server %q is missing required fields: %s", server.ServerName, strings.Join(missing, ", "))
 	}
+	if err := validateBaseURL(server.ServerName, server.ObaBaseURL); err != nil {
+		return err
+	}
 	if len(server.GtfsStaticFeeds) != 1 || len(server.GtfsRTFeeds) != 1 {
 		return fmt.Errorf("server %q requires exactly one gtfs_static_feeds entry and one gtfs_rt_feeds entry; merge feeds upstream and configure the same merged artifacts loaded by the OBA backend", server.ServerName)
+	}
+	return nil
+}
+
+// validateBaseURL rejects an oba_base_url that net/url cannot parse. The OBA
+// SDK's option.WithBaseURL calls log.Fatalf on a parse error, so such an entry
+// would otherwise stop the whole process on its first collection tick. The
+// parse error is not wrapped: it repeats the raw URL, which may carry
+// credentials.
+func validateBaseURL(serverName, baseURL string) error {
+	if _, err := url.Parse(baseURL); err != nil {
+		return fmt.Errorf("server %q has an invalid oba_base_url", serverName)
 	}
 	return nil
 }
