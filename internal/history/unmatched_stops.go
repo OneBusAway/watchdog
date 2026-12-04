@@ -368,9 +368,13 @@ func (h *HistoryService) RecordOBAMetrics(ctx context.Context, server models.Oba
 		return
 	}
 
-	var opened map[unmatchedStopKey]*openStopEpisode
+	var (
+		opened    map[unmatchedStopKey]*openStopEpisode
+		savedRows int64
+	)
 	committed := h.write(ctx, obaMetricsStep, publicationTags(server), func(q *dbgen.Queries) error {
 		opened = nil
+		savedRows = 0
 		if len(plan.opens) > 0 || len(plan.closes) > 0 || len(plan.unlistedCloses) > 0 {
 			var err error
 			opened, err = h.recordEpisodeChanges(ctx, q, server, plan, entry.open, response, observedAt)
@@ -379,7 +383,9 @@ func (h *HistoryService) RecordOBAMetrics(ctx context.Context, server models.Oba
 			}
 		}
 		if saveDue {
-			return saveLastReported(ctx, q, others)
+			var err error
+			savedRows, err = saveLastReported(ctx, q, others)
+			return err
 		}
 		return nil
 	})
@@ -404,6 +410,13 @@ func (h *HistoryService) RecordOBAMetrics(ctx context.Context, server models.Oba
 	// written exactly, so the save clock restarts too.
 	if saveDue || len(others) == 0 {
 		entry.savedAt = observedAt
+	}
+	// If SaveUnmatchedStopLastReported updated fewer rows than expected
+	// (e.g. an episode was deleted by retention after an ambiguous commit
+	// error), reload open episodes on the next poll so stale cache entries
+	// are dropped.
+	if saveDue && savedRows < int64(len(others)) {
+		entry.loaded = false
 	}
 }
 
@@ -526,7 +539,7 @@ func (h *HistoryService) recordEpisodeChanges(ctx context.Context, q *dbgen.Quer
 
 	for _, key := range plan.closes {
 		episode := open[key]
-		if err := q.CloseUnmatchedStopEpisode(ctx, dbgen.CloseUnmatchedStopEpisodeParams{
+		if _, err := q.CloseUnmatchedStopEpisode(ctx, dbgen.CloseUnmatchedStopEpisodeParams{
 			ClosingResponseAgencyID: responseAgencyIDs[key.agencyID],
 			CloseReason:             ptr(closeReasonNotReported),
 			LastReportedAt:          episode.lastReportedAt,
@@ -561,10 +574,10 @@ func countFor(counts map[string]int, agencyID string) *int32 {
 }
 
 // saveLastReported writes the in-memory last_reported_at of episodes in one
-// statement.
-func saveLastReported(ctx context.Context, q *dbgen.Queries, episodes []*openStopEpisode) error {
+// statement and returns the number of rows updated.
+func saveLastReported(ctx context.Context, q *dbgen.Queries, episodes []*openStopEpisode) (int64, error) {
 	if len(episodes) == 0 {
-		return nil
+		return 0, nil
 	}
 	ids := make([]int64, len(episodes))
 	times := make([]time.Time, len(episodes))
@@ -572,13 +585,14 @@ func saveLastReported(ctx context.Context, q *dbgen.Queries, episodes []*openSto
 		ids[i] = episode.episodeID
 		times[i] = episode.lastReportedAt
 	}
-	if err := q.SaveUnmatchedStopLastReported(ctx, dbgen.SaveUnmatchedStopLastReportedParams{
+	rows, err := q.SaveUnmatchedStopLastReported(ctx, dbgen.SaveUnmatchedStopLastReportedParams{
 		EpisodeIds:     ids,
 		LastReportedAt: times,
-	}); err != nil {
-		return fmt.Errorf("save last_reported_at of %d unmatched-stop episodes: %w", len(episodes), err)
+	})
+	if err != nil {
+		return 0, fmt.Errorf("save last_reported_at of %d unmatched-stop episodes: %w", len(episodes), err)
 	}
-	return nil
+	return rows, nil
 }
 
 // CloseServer closes the open episodes of a server that left the
@@ -812,7 +826,7 @@ func closeDisappearedAgencyEpisodes(ctx context.Context, q *dbgen.Queries, serve
 			return err
 		}
 		for _, episode := range group {
-			if err := q.CloseUnmatchedStopEpisode(ctx, dbgen.CloseUnmatchedStopEpisodeParams{
+			if _, err := q.CloseUnmatchedStopEpisode(ctx, dbgen.CloseUnmatchedStopEpisodeParams{
 				ClosingResponseAgencyID: closingID,
 				CloseReason:             ptr(reason),
 				LastReportedAt:          episode.lastReportedAt,
@@ -886,10 +900,16 @@ func (h *HistoryService) flushEntry(ctx context.Context, entry *serverStopEpisod
 	}
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
+	var savedRows int64
 	if h.write(ctx, unmatchedStopFlushStep, publicationTags(entry.server), func(q *dbgen.Queries) error {
-		return saveLastReported(ctx, q, episodes)
+		var err error
+		savedRows, err = saveLastReported(ctx, q, episodes)
+		return err
 	}) {
 		entry.savedAt = latestReported(episodes)
+		if savedRows < int64(len(episodes)) {
+			entry.loaded = false
+		}
 	}
 }
 

@@ -712,3 +712,32 @@ func TestDropEpisodes_NilAndEmptyEdgeCases(t *testing.T) {
 		t.Errorf("empty vehicles all() returned %d entries; want 0", len(entries))
 	}
 }
+
+func TestRetention_ReReadsConfiguredServersBeforeStaticStep(t *testing.T) {
+	f := newRetentionFixture(t)
+	reAddedURL := "https://readded.example.com"
+	reAddedServer := f.server(reAddedURL)
+	// Version has an old published_at (before retentionNow / window.startedAt),
+	// simulating a re-added server whose content hash reused an older version.
+	reusedVersion := f.staticVersion(reAddedServer, daysAgo(30), true)
+	reusedBox := f.boundingBox(reusedVersion, reAddedServer)
+
+	window := newRetentionWindow(retentionNow, configuredServers, retentionBatchSize)
+	window.refreshConfigured = func() []string {
+		return configuredServerURLs([]models.ObaServer{
+			{ServerName: "configured", ObaBaseURL: configuredBaseURL},
+			{ServerName: "readded", ObaBaseURL: reAddedURL},
+		})
+	}
+
+	if _, err := runRetention(context.Background(), f.pool, window); err != nil {
+		t.Fatalf("runRetention: %v", err)
+	}
+
+	if !f.exists("gtfs_static_version", "gtfs_static_version_id", reusedVersion) {
+		t.Errorf("static version %d for server re-added mid-run was deleted; want kept", reusedVersion)
+	}
+	if !f.exists("bounding_box_version", "bounding_box_version_id", reusedBox) {
+		t.Errorf("bounding box %d for server re-added mid-run was deleted; want kept", reusedBox)
+	}
+}

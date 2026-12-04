@@ -27,15 +27,16 @@ const (
 
 // retentionWindow is what one retention run deletes against.
 type retentionWindow struct {
-	startedAt        time.Time
-	cutoff           time.Time
-	configured       []string
-	batchSize        int32
-	onDeleteStops    func([]int64)
-	onDeleteVehicles func([]int64)
+	startedAt         time.Time
+	cutoff            time.Time
+	configured        []string
+	refreshConfigured func() []string
+	batchSize         int32
+	onDeleteStops     func([]int64)
+	onDeleteVehicles  func([]int64)
 }
 
-func newRetentionWindow(now time.Time, servers []models.ObaServer, batchSize int32) retentionWindow {
+func configuredServerURLs(servers []models.ObaServer) []string {
 	configured := make([]string, 0, len(servers))
 	seen := make(map[string]bool, len(servers))
 	for _, server := range servers {
@@ -46,10 +47,14 @@ func newRetentionWindow(now time.Time, servers []models.ObaServer, batchSize int
 		seen[baseURL] = true
 		configured = append(configured, baseURL)
 	}
+	return configured
+}
+
+func newRetentionWindow(now time.Time, servers []models.ObaServer, batchSize int32) retentionWindow {
 	return retentionWindow{
 		startedAt:  now,
 		cutoff:     now.Add(-retentionPeriod),
-		configured: configured,
+		configured: configuredServerURLs(servers),
 		batchSize:  batchSize,
 	}
 }
@@ -236,6 +241,13 @@ func deleteUnreferenced(ctx context.Context, db retentionDB, window retentionWin
 		{run: deleteUnreferencedS2Cells},
 	}
 	for _, step := range steps {
+		if step.snapshot && window.refreshConfigured != nil {
+			configured := window.refreshConfigured()
+			if len(configured) == 0 {
+				return nil
+			}
+			window.configured = configured
+		}
 		var local retentionCounts
 		var begin txBeginner = db
 		if step.snapshot {
@@ -369,7 +381,9 @@ func (h *HistoryService) retentionRoutine(ctx context.Context, getServers func()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
-		h.retain(ctx, getServers())
+		h.retainWith(ctx, getServers(), func() []string {
+			return configuredServerURLs(getServers())
+		})
 		select {
 		case <-ticker.C:
 		case <-ctx.Done():
@@ -381,10 +395,15 @@ func (h *HistoryService) retentionRoutine(ctx context.Context, getServers func()
 // retain runs retention once and logs what it deleted. A failure is logged
 // and reported to Sentry; the next run retries from where this one stopped.
 func (h *HistoryService) retain(ctx context.Context, servers []models.ObaServer) {
+	h.retainWith(ctx, servers, nil)
+}
+
+func (h *HistoryService) retainWith(ctx context.Context, servers []models.ObaServer, refreshConfigured func() []string) {
 	if ctx.Err() != nil {
 		return
 	}
 	window := newRetentionWindow(time.Now().UTC(), servers, retentionBatchSize)
+	window.refreshConfigured = refreshConfigured
 	if h.stops != nil {
 		window.onDeleteStops = h.stops.dropEpisodes
 	}
@@ -392,6 +411,9 @@ func (h *HistoryService) retain(ctx context.Context, servers []models.ObaServer)
 		window.onDeleteVehicles = h.vehicles.dropEpisodes
 	}
 	if len(window.configured) == 0 {
+		// No servers means the configuration has not loaded, not that every
+		// server was removed: a run now would treat recording's current
+		// static versions and identities as deletable.
 		h.logger.Warn("Investigation history retention skipped: no configured servers")
 		return
 	}

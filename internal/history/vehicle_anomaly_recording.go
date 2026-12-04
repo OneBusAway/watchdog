@@ -1012,14 +1012,27 @@ type vehicleDeparture struct {
 // large backlog commits incrementally without timing out the whole pass (#480).
 // It returns whether any episode was closed.
 func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers []models.ObaServer) bool {
+	closed, _ := h.closeOpenVehicleEpisodesPass(ctx, servers)
+	return closed
+}
+
+// ReconcileOpenVehicleEpisodes runs CloseOpenVehicleEpisodes and reports
+// whether every load and close succeeded (or storage is disabled), so callers
+// can retry a failed startup or refresh pass.
+func (h *HistoryService) ReconcileOpenVehicleEpisodes(ctx context.Context, servers []models.ObaServer) bool {
+	_, ok := h.closeOpenVehicleEpisodesPass(ctx, servers)
+	return ok
+}
+
+func (h *HistoryService) closeOpenVehicleEpisodesPass(ctx context.Context, servers []models.ObaServer) (closed, ok bool) {
 	if h == nil || h.pool == nil || h.vehicles == nil {
-		return false
+		return false, true
 	}
 	// main boots with servers=nil when a remote config is empty or
 	// unreachable. Every stored base URL would look departed then, so this
 	// must be a no-op until there is a configuration to compare against.
 	if len(servers) == 0 {
-		return false
+		return false, false
 	}
 	// base URL → the feed sources the current configuration still fetches.
 	// Every entry counts: a server-scoped entry fetches its feeds too, so its
@@ -1047,21 +1060,26 @@ func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers [
 		}
 	}
 
-	closed := false
+	closed = false
+	ok = true
 	// In-memory entries first: a config refresh closes feeds that left while
 	// Watchdog was running. Departures are closed in bounded batches, each in
 	// its own transaction with its own write timeout (#480).
 	for _, baseURL := range h.vehicles.baseURLs() {
 		if ctx.Err() != nil {
-			return closed
+			return closed, false
 		}
-		entry, ok := h.vehicles.lookup(baseURL)
-		if !ok {
+		entry, found := h.vehicles.lookup(baseURL)
+		if !found {
 			continue
 		}
 		sources, stillConfigured := configured[baseURL]
-		if h.closeOpenVehicleEpisodes(ctx, entry, sources, stillConfigured) {
+		entryClosed, entryOK := h.closeOpenVehicleEpisodes(ctx, entry, sources, stillConfigured)
+		if entryClosed {
 			closed = true
+		}
+		if !entryOK {
+			ok = false
 		}
 	}
 	// The in-memory registry is empty after a restart, and a server that left
@@ -1069,22 +1087,22 @@ func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers [
 	// the database so both are handled. This also retries a close that failed
 	// earlier; after a successful one there is nothing left to close.
 	if ctx.Err() != nil {
-		return closed
+		return closed, false
 	}
 	loadCtx, loadCancel := context.WithTimeout(ctx, writeTimeout)
 	baseURLs, err := dbgen.New(h.pool).ListServerBaseURLsWithOpenVehicleAnomalies(loadCtx)
 	loadCancel()
 	if err != nil {
 		reportWriteFailure(h.logger, vehicleAnomalyLoadStep, writeTags{}, fmt.Errorf("list servers with open vehicle anomaly episodes: %w", err))
-		return closed
+		return closed, false
 	}
 	for _, baseURL := range baseURLs {
 		if ctx.Err() != nil {
-			return closed
+			return closed, false
 		}
 		sources, stillConfigured := configured[baseURL]
-		server, ok := serverByURL[baseURL]
-		if !ok {
+		server, foundServer := serverByURL[baseURL]
+		if !foundServer {
 			// The server left the configuration, so its display name is no
 			// longer available. The base URL identifies it well enough for a
 			// synthetic closing response and for the failure tags.
@@ -1106,11 +1124,19 @@ func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers [
 			loadServerCancel()
 		}
 		entry.mu.Unlock()
-		if loaded && h.closeOpenVehicleEpisodes(ctx, entry, sources, stillConfigured) {
+		if !loaded {
+			ok = false
+			continue
+		}
+		entryClosed, entryOK := h.closeOpenVehicleEpisodes(ctx, entry, sources, stillConfigured)
+		if entryClosed {
 			closed = true
 		}
+		if !entryOK {
+			ok = false
+		}
 	}
-	return closed
+	return closed, ok
 }
 
 // closeOpenVehicleEpisodes closes entry's open episodes whose feed source is
@@ -1119,12 +1145,12 @@ func (h *HistoryService) CloseOpenVehicleEpisodes(ctx context.Context, servers [
 // is then a departure, including those of legacy endpoints with no source.
 // Departures are committed in bounded batches, each in its own transaction with
 // its own write timeout, so large backlogs commit incrementally (#480).
-func (h *HistoryService) closeOpenVehicleEpisodes(ctx context.Context, entry *serverVehicleEpisodes, keep map[string]struct{}, stillConfigured bool) bool {
+func (h *HistoryService) closeOpenVehicleEpisodes(ctx context.Context, entry *serverVehicleEpisodes, keep map[string]struct{}, stillConfigured bool) (closed, ok bool) {
 	entry.mu.Lock()
 	departures := collectVehicleDepartures(entry.open, keep, stillConfigured)
 	entry.mu.Unlock()
 	if len(departures) == 0 {
-		return false
+		return false, true
 	}
 
 	closingResponses := make(map[int64]int64)
@@ -1132,7 +1158,7 @@ func (h *HistoryService) closeOpenVehicleEpisodes(ctx context.Context, entry *se
 	anyClosed := false
 	for i := 0; i < len(departures); i += vehicleAnomalyCloseBatchSize {
 		if ctx.Err() != nil {
-			break
+			return anyClosed, false
 		}
 		end := i + vehicleAnomalyCloseBatchSize
 		if end > len(departures) {
@@ -1141,16 +1167,16 @@ func (h *HistoryService) closeOpenVehicleEpisodes(ctx context.Context, entry *se
 		batch := departures[i:end]
 
 		batchCtx, batchCancel := context.WithTimeout(ctx, writeTimeout)
-		ok := h.closeDepartedVehicleEpisodes(batchCtx, entry.server, closingResponses, closedAt, batch...)
+		batchOK := h.closeDepartedVehicleEpisodes(batchCtx, entry.server, closingResponses, closedAt, batch...)
 		batchCancel()
-		if !ok {
+		if !batchOK {
 			// The commit may have reached the database even though the client
 			// saw an error, so memory can no longer be trusted. Reload before the
 			// next close, as a failed normal write does in RecordVehiclePositions.
 			entry.mu.Lock()
 			entry.loaded = false
 			entry.mu.Unlock()
-			return anyClosed
+			return anyClosed, false
 		}
 		anyClosed = true
 		entry.mu.Lock()
@@ -1165,7 +1191,7 @@ func (h *HistoryService) closeOpenVehicleEpisodes(ctx context.Context, entry *se
 		h.vehicles.remove(utils.SanitizeServerURL(entry.server.ObaBaseURL))
 	}
 	entry.mu.Unlock()
-	return anyClosed
+	return anyClosed, true
 }
 
 // collectVehicleDepartures gathers the open episodes whose source is not in
