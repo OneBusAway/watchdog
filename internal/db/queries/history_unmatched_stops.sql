@@ -54,7 +54,7 @@ INSERT INTO unmatched_stop_episode (
 VALUES (@reported_stop_id, @agency_id, @first_response_agency_id, @last_reported_at)
 RETURNING unmatched_stop_episode_id;
 
--- name: CloseUnmatchedStopEpisode :exec
+-- name: CloseUnmatchedStopEpisode :execrows
 -- last_reported_at is the time the stop was last reported, held in memory,
 -- so a closed episode is always exact. The reason is 'not_reported' when the
 -- closing response is the poll that no longer reported the stop, or one of
@@ -79,7 +79,7 @@ WHERE ra.agency_id = @agency_id
 ORDER BY r.observed_at DESC, ra.response_agency_id DESC
 LIMIT 1;
 
--- name: SaveUnmatchedStopLastReported :exec
+-- name: SaveUnmatchedStopLastReported :execrows
 -- Saves the last_reported_at of several open episodes in one statement.
 -- last_reported_at[i] is the time for episode_ids[i]. A stored value only
 -- moves forward.

@@ -549,3 +549,42 @@ func TestCollectVehicleMetrics_NoSnapshotNoRecording(t *testing.T) {
 		t.Fatalf("recorded %d snapshots without realtime data", len(recorder.snapshots))
 	}
 }
+
+func TestReconcileHistoryAtStartup_RetriesVehicleCloseAfterDatabaseFailure(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	departed := models.ObaServer{ObaBaseURL: "https://departed-vehicle.example.org", ServerName: "Departed"}
+	kept := models.ObaServer{ObaBaseURL: "https://kept.example.org", ServerName: "Kept"}
+
+	// Seed an open vehicle-anomaly episode for a server that is no longer configured.
+	srvID := dbtest.ID(t, pool, `INSERT INTO onebusaway_server (normalized_base_url, display_name) VALUES ($1, $2) RETURNING server_id`, departed.ObaBaseURL, departed.ServerName)
+	epID := dbtest.ID(t, pool, `INSERT INTO vehicle_position_endpoint (server_id, normalized_feed_url) VALUES ($1, $2) RETURNING endpoint_id`, srvID, "https://departed-vehicle.example.org/vehicles.pb")
+	vehID := dbtest.ID(t, pool, `INSERT INTO vehicle_entity (endpoint_id, external_vehicle_id) VALUES ($1, 'bus-1') RETURNING vehicle_entity_id`, epID)
+	respID := dbtest.ID(t, pool, `INSERT INTO vehicle_position_response (endpoint_id, observed_at, incrementality) VALUES ($1, NOW() - INTERVAL '1 hour', 'FULL_DATASET') RETURNING vehicle_position_response_id`, epID)
+	ruleID := dbtest.ID(t, pool, `INSERT INTO anomaly_rule_version (anomaly_type_id, threshold_seconds) SELECT anomaly_type_id, 60 FROM vehicle_anomaly_type WHERE code = 'stale_source_timestamp' RETURNING rule_version_id`)
+	dbtest.ID(t, pool, `INSERT INTO vehicle_anomaly_episode (vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id) SELECT $1, anomaly_type_id, $2, $3 FROM vehicle_anomaly_type WHERE code = 'stale_source_timestamp' RETURNING vehicle_anomaly_episode_id`, vehID, ruleID, respID)
+
+	servers := []models.ObaServer{kept}
+	cfg := config.NewConfig(4000, "testing", servers)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+
+	failed, cancel := context.WithCancel(ctx)
+	cancel()
+	app.ReconcileHistoryAtStartup(failed, servers)
+	const openVehicleEpisodes = `SELECT count(*) FROM vehicle_anomaly_episode WHERE closing_response_id IS NULL`
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 1 {
+		t.Fatalf("open vehicle episodes after failed startup pass = %d, want 1", got)
+	}
+	if !app.historyStartupPending {
+		t.Fatal("historyStartupPending = false after failed vehicle startup pass, want true")
+	}
+
+	app.OnConfigUpdated(ctx, servers)
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 0 {
+		t.Errorf("open vehicle episodes after next refresh = %d, want 0", got)
+	}
+	if app.historyStartupPending {
+		t.Error("historyStartupPending = true after successful refresh, want false")
+	}
+}
