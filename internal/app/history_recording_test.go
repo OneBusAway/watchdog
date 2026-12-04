@@ -559,11 +559,11 @@ func TestReconcileHistoryAtStartup_RetriesVehicleCloseAfterDatabaseFailure(t *te
 
 	// Seed an open vehicle-anomaly episode for a server that is no longer configured.
 	srvID := dbtest.ID(t, pool, `INSERT INTO onebusaway_server (normalized_base_url, display_name) VALUES ($1, $2) RETURNING server_id`, departed.ObaBaseURL, departed.ServerName)
-	epID := dbtest.ID(t, pool, `INSERT INTO vehicle_position_endpoint (server_id, normalized_feed_url) VALUES ($1, $2) RETURNING endpoint_id`, srvID, "https://departed-vehicle.example.org/vehicles.pb")
+	epID := dbtest.ID(t, pool, `INSERT INTO vehicle_position_endpoint (server_id, normalized_vehicle_position_url) VALUES ($1, $2) RETURNING endpoint_id`, srvID, "https://departed-vehicle.example.org/vehicles.pb")
 	vehID := dbtest.ID(t, pool, `INSERT INTO vehicle_entity (endpoint_id, external_vehicle_id) VALUES ($1, 'bus-1') RETURNING vehicle_entity_id`, epID)
 	respID := dbtest.ID(t, pool, `INSERT INTO vehicle_position_response (endpoint_id, observed_at, incrementality) VALUES ($1, NOW() - INTERVAL '1 hour', 'FULL_DATASET') RETURNING vehicle_position_response_id`, epID)
-	ruleID := dbtest.ID(t, pool, `INSERT INTO anomaly_rule_version (anomaly_type_id, threshold_seconds) SELECT anomaly_type_id, 60 FROM vehicle_anomaly_type WHERE code = 'stale_source_timestamp' RETURNING rule_version_id`)
-	dbtest.ID(t, pool, `INSERT INTO vehicle_anomaly_episode (vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id) SELECT $1, anomaly_type_id, $2, $3 FROM vehicle_anomaly_type WHERE code = 'stale_source_timestamp' RETURNING vehicle_anomaly_episode_id`, vehID, ruleID, respID)
+	ruleID := dbtest.ID(t, pool, `INSERT INTO vehicle_anomaly_rule_version (anomaly_type_id, rule_logic_version, version_name, effective_at) VALUES (1, 1, 'v1', NOW() - INTERVAL '1 day') RETURNING rule_version_id`)
+	dbtest.ID(t, pool, `INSERT INTO vehicle_anomaly_episode (vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id) VALUES ($1, 1, $2, $3) RETURNING vehicle_anomaly_episode_id`, vehID, ruleID, respID)
 
 	servers := []models.ObaServer{kept}
 	cfg := config.NewConfig(4000, "testing", servers)
