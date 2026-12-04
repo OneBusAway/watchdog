@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"watchdog.onebusaway.org/internal/models"
+	"watchdog.onebusaway.org/internal/utils"
 )
 
 func TestDecodeServerEntry(t *testing.T) {
@@ -374,5 +376,59 @@ func TestLoadConfigFromURLLegacy(t *testing.T) {
 	}
 	if !reflect.DeepEqual(servers[0].GtfsStaticFeeds, []string{"https://gtfs.example.com"}) {
 		t.Errorf("expected gtfs_static_feeds from legacy gtfs_url, got %+v", servers[0].GtfsStaticFeeds)
+	}
+}
+
+// A padded URL passes ValidateServer (it only rejects TrimSpace == ""), and
+// labels/server keys look right because SanitizeServerURL trims, but every
+// request is built from the raw value and fails.
+func TestDecodeServerEntryPaddedURLsAreUsable(t *testing.T) {
+	raw := json.RawMessage(`{
+		"server_name": "Padded",
+		"oba_base_url": "https://test.example.com\n",
+		"oba_api_key": "test-key",
+		"gtfs_static_feeds": [" https://gtfs.example.com/gtfs.zip"],
+		"gtfs_rt_feeds": [{"vehicle_position_url": " https://vehicle.example.com/vp.pb"}],
+		"agency_id": "agency-1",
+		"agency_name": "Agency One"
+	}`)
+	got, err := decodeServerEntry(raw)
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if label := utils.SanitizeServerURL(got.ObaBaseURL); label != "https://test.example.com" {
+		t.Fatalf("server_url label = %q", label)
+	}
+	for name, u := range map[string]string{
+		"oba_base_url":         got.ObaBaseURL + "/api/where/current-time.json",
+		"gtfs_static_feeds[0]": got.GtfsStaticFeeds[0],
+		"vehicle_position_url": got.GtfsRTFeeds[0].VehiclePositionURL,
+	} {
+		if _, err := http.NewRequest(http.MethodGet, u, nil); err != nil {
+			t.Errorf("%s accepted by validation but every request fails: %v", name, err)
+		}
+	}
+}
+
+// option.WithBaseURL (go-sdk) calls log.Fatalf when url.Parse fails, so an
+// entry that passes validation with an unparseable oba_base_url exits the
+// whole process on the first collection tick.
+func TestDecodeServerEntryRejectsUnparseableBaseURL(t *testing.T) {
+	for name, raw := range map[string]string{
+		"v2 bad port": `{"server_name":"S","oba_base_url":"https://test.example.com:80a","oba_api_key":"k",
+			"gtfs_static_feeds":["https://gtfs.example.com"],"gtfs_rt_feeds":[{"vehicle_position_url":"https://vp.example.com"}]}`,
+		"v1 bad host": `{"name":"S","oba_base_url":"http://[::1","oba_api_key":"k",
+			"gtfs_url":"https://gtfs.example.com","vehicle_position_url":"https://vp.example.com"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := decodeServerEntry(json.RawMessage(raw))
+			if err == nil {
+				_, parseErr := url.Parse(got.ObaBaseURL)
+				t.Fatalf("entry accepted; go-sdk option.WithBaseURL would log.Fatalf on: %v", parseErr)
+			}
+			if !strings.Contains(err.Error(), "invalid oba_base_url") {
+				t.Errorf("error = %v, want one naming the invalid oba_base_url", err)
+			}
+		})
 	}
 }
