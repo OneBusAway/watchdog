@@ -131,3 +131,25 @@ func TestParseServerKeyRoundTrips(t *testing.T) {
 		t.Fatal("expected a string with no separator to be reported as not a server key")
 	}
 }
+
+func TestServerKeyTrimsWhitespace(t *testing.T) {
+	const baseURL = "https://oba.example.com"
+
+	whitespaceServer := ObaServer{ObaBaseURL: baseURL, AgencyID: "   "}
+	if !whitespaceServer.IsServerScoped() {
+		t.Fatal("expected whitespace-only AgencyID to be treated as server-scoped")
+	}
+	if got, want := whitespaceServer.ServerKey(), ServerKey(baseURL, ""); got != want {
+		t.Fatalf("whitespace ServerKey() = %q, want %q", got, want)
+	}
+
+	paddedKey := ServerKey(baseURL, " agency-a ")
+	canonicalKey := ServerKey(baseURL, "agency-a")
+	if paddedKey != canonicalKey {
+		t.Fatalf("padded ServerKey = %q, want %q", paddedKey, canonicalKey)
+	}
+	gotURL, gotAgency, ok := ParseServerKey(paddedKey)
+	if !ok || gotURL != baseURL || gotAgency != "agency-a" {
+		t.Fatalf("ParseServerKey(%q) = (%q, %q, %v), want (%q, %q, true)", paddedKey, gotURL, gotAgency, ok, baseURL, "agency-a")
+	}
+}

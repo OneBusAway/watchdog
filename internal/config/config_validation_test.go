@@ -366,6 +366,59 @@ func TestDecodeServers(t *testing.T) {
 		}
 	})
 
+	t.Run("drops duplicate servers when agency_id differs only by whitespace", func(t *testing.T) {
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+
+		rawEntries := []json.RawMessage{
+			json.RawMessage(`{
+				"server_name": "Server Scoped 1",
+				"oba_base_url": "https://server.example.com",
+				"oba_api_key": "key",
+				"gtfs_static_feeds": ["https://gtfs.example.com"],
+				"gtfs_rt_feeds": [{"vehicle_position_url": "https://vehicle.example.com"}]
+			}`),
+			json.RawMessage(`{
+				"server_name": "Server Scoped 2",
+				"oba_base_url": "https://server.example.com",
+				"oba_api_key": "key",
+				"gtfs_static_feeds": ["https://gtfs.example.com"],
+				"gtfs_rt_feeds": [{"vehicle_position_url": "https://vehicle.example.com"}],
+				"agency_id": "   "
+			}`),
+			json.RawMessage(`{
+				"server_name": "Agency 1", "agency_name": "Agency 1",
+				"oba_base_url": "https://agency.example.com",
+				"oba_api_key": "key",
+				"gtfs_static_feeds": ["https://gtfs.example.com"],
+				"gtfs_rt_feeds": [{"vehicle_position_url": "https://vehicle.example.com"}],
+				"agency_id": "agency-1"
+			}`),
+			json.RawMessage(`{
+				"server_name": "Agency 1 Dup", "agency_name": "Agency 1 Dup",
+				"oba_base_url": "https://agency.example.com",
+				"oba_api_key": "key",
+				"gtfs_static_feeds": ["https://gtfs.example.com"],
+				"gtfs_rt_feeds": [{"vehicle_position_url": "https://vehicle.example.com"}],
+				"agency_id": "  agency-1  "
+			}`),
+		}
+
+		got := decodeServers(rawEntries, logger, NewDroppedServersStore())
+		if len(got) != 2 {
+			t.Fatalf("expected 2 deduplicated servers, got %d: %+v", len(got), got)
+		}
+		if got[0].ServerName != "Server Scoped 1" || got[0].AgencyID != "" {
+			t.Fatalf("unexpected first kept server: %+v", got[0])
+		}
+		if got[1].ServerName != "Agency 1" || got[1].AgencyID != "agency-1" {
+			t.Fatalf("unexpected second kept server: %+v", got[1])
+		}
+		if !strings.Contains(logBuf.String(), "Dropping server with duplicate oba_base_url and agency_id") {
+			t.Errorf("expected duplicate drop log, got:\n%s", logBuf.String())
+		}
+	})
+
 	t.Run("keeps servers that share an agency_id across different base URLs", func(t *testing.T) {
 		rawEntries := []json.RawMessage{
 			json.RawMessage(`{

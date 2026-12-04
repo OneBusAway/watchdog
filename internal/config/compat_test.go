@@ -200,6 +200,57 @@ func TestDecodeServerEntry(t *testing.T) {
 			t.Fatal("expected error for partial auth pair, got nil")
 		}
 	})
+
+	t.Run("trims whitespace from agency_id in v1 and v2 entries", func(t *testing.T) {
+		v2Whitespace := json.RawMessage(`{
+			"server_name": "Server Only",
+			"oba_base_url": "https://test.example.com",
+			"oba_api_key": "test-key",
+			"gtfs_static_feeds": ["https://gtfs.example.com"],
+			"gtfs_rt_feeds": [{"vehicle_position_url": "https://vehicle.example.com"}],
+			"agency_id": "   "
+		}`)
+		got, err := decodeServerEntry(v2Whitespace)
+		if err != nil {
+			t.Fatalf("expected v2 entry with whitespace-only agency_id to decode, got: %v", err)
+		}
+		if got.AgencyID != "" || !got.IsServerScoped() {
+			t.Fatalf("expected trimmed empty AgencyID and IsServerScoped=true, got AgencyID=%q IsServerScoped=%v", got.AgencyID, got.IsServerScoped())
+		}
+
+		v2Padded := json.RawMessage(`{
+			"server_name": "Agency Padded",
+			"agency_name": "Agency One",
+			"oba_base_url": "https://test.example.com",
+			"oba_api_key": "test-key",
+			"gtfs_static_feeds": ["https://gtfs.example.com"],
+			"gtfs_rt_feeds": [{"vehicle_position_url": "https://vehicle.example.com"}],
+			"agency_id": "  agency-1  "
+		}`)
+		gotPadded, err := decodeServerEntry(v2Padded)
+		if err != nil {
+			t.Fatalf("expected v2 entry with padded agency_id to decode, got: %v", err)
+		}
+		if gotPadded.AgencyID != "agency-1" {
+			t.Fatalf("expected trimmed AgencyID=%q, got %q", "agency-1", gotPadded.AgencyID)
+		}
+
+		v1Padded := json.RawMessage(`{
+			"name": "Legacy Padded",
+			"oba_base_url": "https://legacy.example.com",
+			"oba_api_key": "key",
+			"gtfs_url": "https://gtfs.example.com",
+			"vehicle_position_url": "https://vehicle.example.com",
+			"agency_id": "  agency-legacy\t"
+		}`)
+		gotLegacy, err := decodeServerEntry(v1Padded)
+		if err != nil {
+			t.Fatalf("expected v1 entry with padded agency_id to decode, got: %v", err)
+		}
+		if gotLegacy.AgencyID != "agency-legacy" {
+			t.Fatalf("expected trimmed legacy AgencyID=%q, got %q", "agency-legacy", gotLegacy.AgencyID)
+		}
+	})
 }
 
 func TestLoadConfigFromFileLegacy(t *testing.T) {
