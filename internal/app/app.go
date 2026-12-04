@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -72,6 +73,9 @@ type Application struct {
 	// historyStartupPending is set before collection starts if remote config
 	// is unavailable. The first valid refresh handles it under collectMu.
 	historyStartupPending bool
+	// reconcileVehicleEpisodesHook overrides HistoryService.ReconcileOpenVehicleEpisodes
+	// in tests to isolate vehicle-reconciliation failures from unmatched-stop ones.
+	reconcileVehicleEpisodesHook func(context.Context, []models.ObaServer) bool
 	// collectStart is the round-robin start offset into the collection
 	// targets. Each cycle admits targets starting from this offset and then
 	// advances it, so a shared cycle deadline cannot persistently starve

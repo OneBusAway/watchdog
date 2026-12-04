@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"watchdog.onebusaway.org/internal/db/dbgen"
+	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
@@ -1309,5 +1310,65 @@ func TestReconcileConfiguredAgencies_BatchingSharesClosingResponse(t *testing.T)
 
 	if totalResponses := count(t, pool, "onebusaway_metrics_response"); totalResponses != 2 {
 		t.Errorf("total responses = %d, want 2", totalResponses)
+	}
+}
+
+func TestRecordOBAMetrics_ReloadsCacheWhenSaveLastReportedMissesRows(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	ctx := context.Background()
+	agencies := stopAgencies("1")
+
+	t0 := stopT0
+	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"1"}, map[string][]string{"1": {"s1"}}), t0)
+
+	// Simulate an ambiguous retention commit error: the row is gone from PostgreSQL
+	// while the in-memory cache still holds it.
+	if err := dbtest.Exec(pool, `DELETE FROM unmatched_stop_episode`); err != nil {
+		t.Fatalf("delete episode: %v", err)
+	}
+
+	// Advance past lastReportedSaveInterval so SaveUnmatchedStopLastReported runs
+	// and updates 0 rows (< len(others)), which must mark entry.loaded = false.
+	t1 := t0.Add(lastReportedSaveInterval + time.Minute)
+	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"1"}, map[string][]string{"1": {"s1"}}), t1)
+
+	entry := h.stops.forServer(stopServer.ObaBaseURL, stopServer)
+	entry.mu.Lock()
+	loaded := entry.loaded
+	entry.mu.Unlock()
+	if loaded {
+		t.Fatal("entry.loaded = true after SaveUnmatchedStopLastReported updated 0 rows; want false")
+	}
+
+	// Next poll reloads from PostgreSQL and opens a fresh episode for s1.
+	t2 := t1.Add(time.Minute)
+	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"1"}, map[string][]string{"1": {"s1"}}), t2)
+	if got := count(t, pool, "unmatched_stop_episode"); got != 1 {
+		t.Errorf("unmatched_stop_episode count after reload = %d, want 1", got)
+	}
+}
+
+func TestRecordOBAMetrics_SaveWithoutTimeMovementKeepsCacheLoaded(t *testing.T) {
+	h, _, _ := newCountedHistory(t)
+	ctx := context.Background()
+	agencies := stopAgencies("1")
+
+	t0 := stopT0
+	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"1"}, map[string][]string{"1": {"s1"}}), t0)
+	// Open a second stop at t0+1m so s1 is in `others` on the next save.
+	t1 := t0.Add(time.Minute)
+	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"1"}, map[string][]string{"1": {"s1", "s2"}}), t1)
+
+	// Flush saves all open episodes, then calling Flush again saves the same
+	// episodes with no time movement.
+	h.Flush(ctx)
+	h.Flush(ctx)
+
+	entry := h.stops.forServer(stopServer.ObaBaseURL, stopServer)
+	entry.mu.Lock()
+	loaded := entry.loaded
+	entry.mu.Unlock()
+	if !loaded {
+		t.Fatal("entry.loaded = false after SaveUnmatchedStopLastReported with no time movement; want true")
 	}
 }

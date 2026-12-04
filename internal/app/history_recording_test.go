@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	remoteGtfs "github.com/OneBusAway/go-gtfs"
+	gtfsrt "github.com/OneBusAway/go-gtfs/proto"
 	"watchdog.onebusaway.org/internal/config"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/geo"
@@ -547,5 +549,108 @@ func TestCollectVehicleMetrics_NoSnapshotNoRecording(t *testing.T) {
 
 	if len(recorder.snapshots) != 0 {
 		t.Fatalf("recorded %d snapshots without realtime data", len(recorder.snapshots))
+	}
+}
+
+func TestReconcileHistoryAtStartup_RetriesVehicleCloseAfterDatabaseFailure(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	feedURL := "https://departed-vehicle.example.org/vehicles.pb"
+	departed := models.ObaServer{
+		ObaBaseURL: "https://departed-vehicle.example.org",
+		ServerName: "Departed",
+		AgencyID:   "d",
+		AgencyName: "Departed",
+		GtfsRTFeeds: []models.GtfsRTFeed{{
+			VehiclePositionURL: feedURL,
+		}},
+	}
+	kept := models.ObaServer{ObaBaseURL: "https://kept.example.org", ServerName: "Kept"}
+
+	lat, lon := float32(0), float32(0)
+	at := time.Now().UTC().Add(-time.Minute)
+	sourceTime := at.Add(-10 * time.Second)
+	status := gtfsrt.VehiclePosition_IN_TRANSIT_TO
+	snapshot := &models.RealtimeData{
+		ObservationAt: at,
+		Vehicles: []models.RealtimeVehicle{{
+			FeedID: "0",
+			Vehicle: remoteGtfs.Vehicle{
+				ID:                &remoteGtfs.VehicleID{ID: "bus-1"},
+				Position:          &remoteGtfs.Position{Latitude: &lat, Longitude: &lon},
+				Timestamp:         &sourceTime,
+				CurrentStatus:     &status,
+				Trip:              &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: "trip-1", RouteID: "route-1"}},
+				IsEntityInMessage: true,
+			},
+		}},
+		Feeds: []models.RealtimeFeed{{
+			FeedID:             "0",
+			FeedURL:            feedURL,
+			FullDataset:        true,
+			SourceKey:          models.FeedSourceKey(feedURL),
+			ReportedVehicleIDs: map[string]struct{}{"bus-1": {}},
+		}},
+	}
+	boxes := geo.NewBoundingBoxStore()
+	boxes.Set(departed.ServerKey(), geo.BoundingBox{MinLat: 47, MaxLat: 48, MinLon: -123, MaxLon: -122})
+	history.NewHistoryService(pool, logger, "test", nil).RecordVehiclePositions(ctx, departed, snapshot, metrics.NewVehicleAttributor(departed, nil, nil), boxes, nil)
+
+	servers := []models.ObaServer{kept}
+	cfg := config.NewConfig(4000, "testing", servers)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+
+	// Run ReconcileHistoryAtStartup with a live context so the unmatched-stop
+	// pass succeeds, while injecting a canceled context only into the vehicle
+	// pass. That isolates the vehicle-close failure propagation: without it,
+	// historyStartupPending would remain false here.
+	app.reconcileVehicleEpisodesHook = func(_ context.Context, s []models.ObaServer) bool {
+		failed, cancel := context.WithCancel(ctx)
+		cancel()
+		return app.HistoryService.ReconcileOpenVehicleEpisodes(failed, s)
+	}
+	app.ReconcileHistoryAtStartup(ctx, servers)
+	const openVehicleEpisodes = `SELECT count(*) FROM vehicle_anomaly_episode WHERE closing_response_id IS NULL`
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 1 {
+		t.Fatalf("open vehicle episodes after failed startup pass = %d, want 1", got)
+	}
+	if !app.historyStartupPending {
+		t.Fatal("historyStartupPending = false after failed vehicle startup pass, want true")
+	}
+
+	// Clearing the hook lets the next refresh close the episode and clear pending.
+	app.reconcileVehicleEpisodesHook = nil
+	app.OnConfigUpdated(ctx, servers)
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 0 {
+		t.Errorf("open vehicle episodes after next refresh = %d, want 0", got)
+	}
+	if app.historyStartupPending {
+		t.Error("historyStartupPending = true after successful refresh, want false")
+	}
+
+	// Verify the refresh path itself also sets historyStartupPending if
+	// vehicle reconciliation fails during OnConfigUpdated.
+	history.NewHistoryService(pool, logger, "test", nil).RecordVehiclePositions(ctx, departed, snapshot, metrics.NewVehicleAttributor(departed, nil, nil), boxes, nil)
+	app.reconcileVehicleEpisodesHook = func(_ context.Context, s []models.ObaServer) bool {
+		failed, cancel := context.WithCancel(ctx)
+		cancel()
+		return app.HistoryService.ReconcileOpenVehicleEpisodes(failed, s)
+	}
+	app.OnConfigUpdated(ctx, servers)
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 1 {
+		t.Fatalf("open vehicle episodes after failed refresh = %d, want 1", got)
+	}
+	if !app.historyStartupPending {
+		t.Fatal("historyStartupPending = false after failed refresh vehicle pass, want true")
+	}
+
+	app.reconcileVehicleEpisodesHook = nil
+	app.OnConfigUpdated(ctx, servers)
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 0 {
+		t.Errorf("open vehicle episodes after retry refresh = %d, want 0", got)
+	}
+	if app.historyStartupPending {
+		t.Error("historyStartupPending = true after retry refresh, want false")
 	}
 }

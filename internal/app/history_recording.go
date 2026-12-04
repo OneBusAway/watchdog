@@ -91,7 +91,13 @@ func (app *Application) refreshHistory(ctx context.Context, servers []models.Oba
 	if app.historyStartupPending && app.reconcileUnmatchedStopsAtStartup(ctx, servers) {
 		app.historyStartupPending = false
 	}
-	app.flushRemovedServerHistory(ctx, servers)
+	// If flushing/reconciling removed servers fails (including vehicle-anomaly
+	// close), mark startup reconciliation pending so the next refresh retries.
+	// That also reruns reconcileUnmatchedStopsAtStartup on the next refresh,
+	// which is an idempotent no-op when unmatched stops are already reconciled.
+	if !app.flushRemovedServerHistory(ctx, servers) {
+		app.historyStartupPending = true
+	}
 }
 
 // flushRemovedServerHistory closes the open unmatched-stop episodes that no
@@ -105,9 +111,9 @@ func (app *Application) refreshHistory(ctx context.Context, servers []models.Oba
 // It also closes the open vehicle-anomaly episodes that no configured entry
 // keeps any more, so a server that left the configuration, or a feed that did,
 // cannot keep an episode open until retention (#456).
-func (app *Application) flushRemovedServerHistory(ctx context.Context, servers []models.ObaServer) {
+func (app *Application) flushRemovedServerHistory(ctx context.Context, servers []models.ObaServer) bool {
 	if app.HistoryService == nil {
-		return
+		return true
 	}
 	configuredURLs := make(map[string]bool, len(servers))
 	serverScopedURLs := make(map[string]bool)
@@ -145,7 +151,14 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 	// response of the feed that left, with the explicit reason of a server or
 	// feed that left the configuration. Each server is bounded by its own
 	// write timeout inside CloseOpenVehicleEpisodes (#466).
-	app.HistoryService.CloseOpenVehicleEpisodes(ctx, servers)
+	return app.reconcileVehicleEpisodes(ctx, servers)
+}
+
+func (app *Application) reconcileVehicleEpisodes(ctx context.Context, servers []models.ObaServer) bool {
+	if app.reconcileVehicleEpisodesHook != nil {
+		return app.reconcileVehicleEpisodesHook(ctx, servers)
+	}
+	return app.HistoryService.ReconcileOpenVehicleEpisodes(ctx, servers)
 }
 
 // ReconcileHistoryAtStartup closes persisted episodes that left the
@@ -163,8 +176,9 @@ func (app *Application) ReconcileHistoryAtStartup(ctx context.Context, servers [
 	if !app.reconcileUnmatchedStopsAtStartup(ctx, servers) {
 		app.historyStartupPending = true
 	}
-
-	app.HistoryService.CloseOpenVehicleEpisodes(ctx, servers)
+	if !app.reconcileVehicleEpisodes(ctx, servers) {
+		app.historyStartupPending = true
+	}
 }
 
 // reconcileUnmatchedStopsAtStartup reports whether every load and close
