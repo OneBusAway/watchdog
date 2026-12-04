@@ -411,6 +411,26 @@ func storeStaticSnapshot(server models.ObaServer, bundle *remoteGtfs.Static, sta
 			}()
 		}
 	}
+	// The server-scoped key intentionally remains the union box because the
+	// vehicle pass uses it for unattributed vehicles. Update or drop it and
+	// report any union failure once per snapshot rather than once per agency.
+	serverScopedKey := models.ServerKey(server.ObaBaseURL, "")
+	if unionBoxErr == nil {
+		boundingBoxStore.Set(serverScopedKey, unionBox)
+	} else {
+		boundingBoxStore.Delete(serverScopedKey)
+		logger.Error("Could not compute server-wide bounding box", "server_key", serverScopedKey, "error", unionBoxErr)
+		unionErr := fmt.Errorf("server %q (%s): could not compute server-wide bounding box: %w",
+			server.ServerName, server.ObaBaseURL, unionBoxErr)
+		report.ReportErrorWithSentryOptions(
+			utils.SanitizeErrorURL(unionErr, server.ObaBaseURL, server.ObaApiKey),
+			report.SentryReportOptions{
+				Tags:  utils.MakeMap("server_name", server.ServerName),
+				Level: sentry.LevelError,
+			},
+		)
+	}
+
 	for _, declaredAgency := range storageAgencies {
 		serverKey := models.ServerKey(server.ObaBaseURL, declaredAgency.AgencyID)
 
@@ -431,16 +451,6 @@ func storeStaticSnapshot(server models.ObaServer, bundle *remoteGtfs.Static, sta
 						},
 					)
 				}
-				logger.Error("Could not compute server-wide bounding box", "server_key", serverKey, "error", unionBoxErr)
-				unionErr := fmt.Errorf("server %q (%s): could not compute server-wide bounding box: %w",
-					server.ServerName, server.ObaBaseURL, unionBoxErr)
-				report.ReportErrorWithSentryOptions(
-					utils.SanitizeErrorURL(unionErr, server.ObaBaseURL, server.ObaApiKey),
-					report.SentryReportOptions{
-						Tags:  utils.MakeMap("server_name", server.ServerName),
-						Level: sentry.LevelError,
-					},
-				)
 				// As in agency mode, a successful refresh must not leave the
 				// previous bundle's box in place: vehicle checks would use it,
 				// and this version would be recorded with it.
@@ -467,14 +477,6 @@ func storeStaticSnapshot(server models.ObaServer, bundle *remoteGtfs.Static, sta
 			}
 		} else {
 			boundingBoxStore.Set(serverKey, bbox)
-		}
-		// The server-scoped key intentionally remains the union box because
-		// the vehicle pass uses it for unattributed vehicles. Without a union
-		// box, drop the previous bundle's one for the same reason as above.
-		if unionBoxErr == nil {
-			boundingBoxStore.Set(models.ServerKey(server.ObaBaseURL, ""), unionBox)
-		} else {
-			boundingBoxStore.Delete(models.ServerKey(server.ObaBaseURL, ""))
 		}
 
 		if observer != nil {

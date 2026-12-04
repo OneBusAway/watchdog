@@ -1901,6 +1901,66 @@ func TestStoreStaticSnapshotServerModeDropsBoxesWithoutUsableCoordinates(t *test
 	}
 }
 
+func TestStoreStaticSnapshotServerModeReportsUnionBoundingBoxErrorOnce(t *testing.T) {
+	rec := report.CaptureSentry(t)
+
+	server := models.ObaServer{ServerName: "multi", ObaBaseURL: "https://example.com"}
+	serverScopedKey := models.ServerKey(server.ObaBaseURL, "")
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	store, boxes := NewStaticStore(), geo.NewBoundingBoxStore()
+	boxes.Set(serverScopedKey, geo.BoundingBox{MinLat: 47.0, MaxLat: 48.0, MinLon: -123.0, MaxLon: -122.0})
+
+	broken := makeSyntheticBundle(t, "agency-A", "Agency A", "https://a.example", []remoteGtfs.Stop{{Id: "S1"}})
+	broken.Agencies = append(broken.Agencies, remoteGtfs.Agency{Id: "agency-B", Name: "Agency B"})
+
+	observerCalls := 0
+	observer := func(models.ObaServer, string, string, *models.StaticData) {
+		observerCalls++
+		if _, ok := boxes.Get(serverScopedKey); ok {
+			t.Errorf("expected stale server-scoped box %q to be deleted before observer call %d", serverScopedKey, observerCalls)
+		}
+	}
+
+	if _, err := storeStaticSnapshot(server, broken, store, boxes, NewRouteAgencyIndex(), observer, logger); err != nil {
+		t.Fatalf("storeStaticSnapshot: %v", err)
+	}
+	if observerCalls != 2 {
+		t.Fatalf("observer calls = %d, want 2", observerCalls)
+	}
+
+	logStr := logBuf.String()
+	if got := strings.Count(logStr, "Could not compute server-wide bounding box"); got != 1 {
+		t.Fatalf("expected 1 server-wide bounding-box log, got %d:\n%s", got, logStr)
+	}
+	if !strings.Contains(logStr, fmt.Sprintf("server_key=%s", serverScopedKey)) {
+		t.Errorf("expected server-wide log to carry server_key=%s, got:\n%s", serverScopedKey, logStr)
+	}
+	if got := strings.Count(logStr, "Could not compute agency bounding box"); got != 2 {
+		t.Errorf("expected 2 per-agency bounding-box logs, got %d:\n%s", got, logStr)
+	}
+
+	var serverWideEvents, agencyEvents int
+	for _, event := range rec.Events() {
+		msg := event.Message
+		if len(event.Exception) > 0 {
+			msg = event.Exception[0].Value
+		}
+		if strings.Contains(msg, "could not compute server-wide bounding box") {
+			serverWideEvents++
+		}
+		if strings.Contains(msg, "could not compute agency bounding box") {
+			agencyEvents++
+		}
+	}
+	if serverWideEvents != 1 {
+		t.Fatalf("expected 1 server-wide Sentry event, got %d", serverWideEvents)
+	}
+	if agencyEvents != 2 {
+		t.Fatalf("expected 2 per-agency Sentry events, got %d", agencyEvents)
+	}
+}
+
 func TestVehicleFeedEntityIDs(t *testing.T) {
 	entities := []*gtfsrt.FeedEntity{
 		{
