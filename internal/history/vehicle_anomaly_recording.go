@@ -178,6 +178,36 @@ func (o *openVehicleEpisodes) baseURLs() []string {
 	return urls
 }
 
+func (o *openVehicleEpisodes) all() []*serverVehicleEpisodes {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	entries := make([]*serverVehicleEpisodes, 0, len(o.entries))
+	for _, entry := range o.entries {
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+// dropEpisodes removes the given episode IDs from the in-memory cache.
+func (o *openVehicleEpisodes) dropEpisodes(deletedIDs []int64) {
+	if o == nil || len(deletedIDs) == 0 {
+		return
+	}
+	deleted := make(map[int64]bool, len(deletedIDs))
+	for _, id := range deletedIDs {
+		deleted[id] = true
+	}
+	for _, entry := range o.all() {
+		entry.mu.Lock()
+		for key, ep := range entry.open {
+			if deleted[ep.episodeID] {
+				delete(entry.open, key)
+			}
+		}
+		entry.mu.Unlock()
+	}
+}
+
 // vehicleRuleVersions holds the anomaly type IDs and the rule version in
 // effect for each type. It is filled once, before the first episode opens.
 type vehicleRuleVersions struct {

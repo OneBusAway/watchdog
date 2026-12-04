@@ -27,9 +27,12 @@ const (
 
 // retentionWindow is what one retention run deletes against.
 type retentionWindow struct {
-	cutoff     time.Time
-	configured []string
-	batchSize  int32
+	startedAt        time.Time
+	cutoff           time.Time
+	configured       []string
+	batchSize        int32
+	onDeleteStops    func([]int64)
+	onDeleteVehicles func([]int64)
 }
 
 func newRetentionWindow(now time.Time, servers []models.ObaServer, batchSize int32) retentionWindow {
@@ -43,7 +46,12 @@ func newRetentionWindow(now time.Time, servers []models.ObaServer, batchSize int
 		seen[baseURL] = true
 		configured = append(configured, baseURL)
 	}
-	return retentionWindow{cutoff: now.Add(-retentionPeriod), configured: configured, batchSize: batchSize}
+	return retentionWindow{
+		startedAt:  now,
+		cutoff:     now.Add(-retentionPeriod),
+		configured: configured,
+		batchSize:  batchSize,
+	}
 }
 
 // retentionCounts records the rows one run deleted per table, in the order
@@ -83,117 +91,117 @@ func runRetention(ctx context.Context, db retentionDB, window retentionWindow) (
 // deleteExpiredEpisodes deletes vehicle episodes, then unmatched stop and
 // trip episodes, each in batches of at most window.batchSize.
 func deleteExpiredEpisodes(ctx context.Context, db txBeginner, window retentionWindow, counts *retentionCounts) error {
-	batches := []func(context.Context, *dbgen.Queries, retentionWindow, *retentionCounts) (int, error){
-		deleteExpiredVehicleEpisodes,
-		deleteExpiredStopEpisodes,
-		deleteExpiredTripEpisodes,
+	if err := inBatches(ctx, db, window, counts, deleteExpiredVehicleEpisodes, window.onDeleteVehicles); err != nil {
+		return err
 	}
-	for _, batch := range batches {
-		if err := inBatches(ctx, db, window, counts, batch); err != nil {
-			return err
-		}
+	if err := inBatches(ctx, db, window, counts, deleteExpiredStopEpisodes, window.onDeleteStops); err != nil {
+		return err
 	}
-	return nil
+	return inBatches(ctx, db, window, counts, deleteExpiredTripEpisodes, nil)
 }
 
 // inBatches runs batch, one transaction each, until a batch deletes fewer
-// than window.batchSize episodes. Counts are merged only after a commit, so
-// a rolled-back batch is not reported as deleted.
-func inBatches(ctx context.Context, db txBeginner, window retentionWindow, counts *retentionCounts, batch func(context.Context, *dbgen.Queries, retentionWindow, *retentionCounts) (int, error)) error {
+// than window.batchSize episodes. Counts are merged and onCommit is called
+// only after a commit, so a rolled-back batch is not reported as deleted or
+// dropped from cache.
+func inBatches(ctx context.Context, db txBeginner, window retentionWindow, counts *retentionCounts, batch func(context.Context, *dbgen.Queries, retentionWindow, *retentionCounts) ([]int64, error), onCommit func([]int64)) error {
 	for {
 		var (
-			deleted int
-			local   retentionCounts
+			deletedIDs []int64
+			local      retentionCounts
 		)
 		txCtx, cancel := context.WithTimeout(ctx, retentionTxTimeout)
 		err := runInTx(txCtx, db, func(q *dbgen.Queries) error {
 			var err error
-			deleted, err = batch(txCtx, q, window, &local)
+			deletedIDs, err = batch(txCtx, q, window, &local)
 			return err
 		})
 		cancel()
 		if err != nil {
 			return err
 		}
-		if deleted > 0 {
+		if onCommit != nil && len(deletedIDs) > 0 {
+			onCommit(deletedIDs)
+		}
+		if len(deletedIDs) > 0 {
 			local.batches = 1
 		}
 		counts.merge(local)
-		if deleted < int(window.batchSize) {
+		if len(deletedIDs) < int(window.batchSize) {
 			return nil
 		}
 	}
 }
 
-func deleteExpiredVehicleEpisodes(ctx context.Context, q *dbgen.Queries, window retentionWindow, counts *retentionCounts) (int, error) {
+func deleteExpiredVehicleEpisodes(ctx context.Context, q *dbgen.Queries, window retentionWindow, counts *retentionCounts) ([]int64, error) {
 	ids, err := q.ListExpiredVehicleAnomalyEpisodes(ctx, dbgen.ListExpiredVehicleAnomalyEpisodesParams{
 		Cutoff:             window.cutoff,
 		ConfiguredBaseUrls: window.configured,
 		BatchSize:          window.batchSize,
 	})
 	if err != nil || len(ids) == 0 {
-		return 0, wrapRetention("list expired vehicle anomaly episodes", err)
+		return nil, wrapRetention("list expired vehicle anomaly episodes", err)
 	}
 	evidenceIDs, err := q.DeleteVehicleAnomalyEpisodeEvidenceLinks(ctx, ids)
 	if err != nil {
-		return 0, wrapRetention("delete vehicle anomaly episode evidence links", err)
+		return nil, wrapRetention("delete vehicle anomaly episode evidence links", err)
 	}
 	counts.add("vehicle_anomaly_episode_evidence", int64(len(evidenceIDs)))
 	n, err := q.DeleteUnlinkedVehiclePositionEvidence(ctx, evidenceIDs)
 	if err != nil {
-		return 0, wrapRetention("delete unlinked vehicle position evidence", err)
+		return nil, wrapRetention("delete unlinked vehicle position evidence", err)
 	}
 	counts.add("vehicle_position_evidence", n)
 	n, err = q.DeleteVehicleAnomalyEpisodes(ctx, ids)
 	if err != nil {
-		return 0, wrapRetention("delete vehicle anomaly episodes", err)
+		return nil, wrapRetention("delete vehicle anomaly episodes", err)
 	}
 	counts.add("vehicle_anomaly_episode", n)
-	return len(ids), nil
+	return ids, nil
 }
 
-func deleteExpiredStopEpisodes(ctx context.Context, q *dbgen.Queries, window retentionWindow, counts *retentionCounts) (int, error) {
+func deleteExpiredStopEpisodes(ctx context.Context, q *dbgen.Queries, window retentionWindow, counts *retentionCounts) ([]int64, error) {
 	ids, err := q.ListExpiredUnmatchedStopEpisodes(ctx, dbgen.ListExpiredUnmatchedStopEpisodesParams{
 		Cutoff:             window.cutoff,
 		ConfiguredBaseUrls: window.configured,
 		BatchSize:          window.batchSize,
 	})
 	if err != nil || len(ids) == 0 {
-		return 0, wrapRetention("list expired unmatched stop episodes", err)
+		return nil, wrapRetention("list expired unmatched stop episodes", err)
 	}
 	n, err := q.DeleteUnmatchedStopEpisodeMetadataLinks(ctx, ids)
 	if err != nil {
-		return 0, wrapRetention("delete unmatched stop episode metadata links", err)
+		return nil, wrapRetention("delete unmatched stop episode metadata links", err)
 	}
 	counts.add("unmatched_stop_episode_metadata", n)
 	n, err = q.DeleteUnmatchedStopEpisodes(ctx, ids)
 	if err != nil {
-		return 0, wrapRetention("delete unmatched stop episodes", err)
+		return nil, wrapRetention("delete unmatched stop episodes", err)
 	}
 	counts.add("unmatched_stop_episode", n)
-	return len(ids), nil
+	return ids, nil
 }
 
-func deleteExpiredTripEpisodes(ctx context.Context, q *dbgen.Queries, window retentionWindow, counts *retentionCounts) (int, error) {
+func deleteExpiredTripEpisodes(ctx context.Context, q *dbgen.Queries, window retentionWindow, counts *retentionCounts) ([]int64, error) {
 	ids, err := q.ListExpiredUnmatchedTripEpisodes(ctx, dbgen.ListExpiredUnmatchedTripEpisodesParams{
 		Cutoff:             window.cutoff,
 		ConfiguredBaseUrls: window.configured,
 		BatchSize:          window.batchSize,
 	})
 	if err != nil || len(ids) == 0 {
-		return 0, wrapRetention("list expired unmatched trip episodes", err)
+		return nil, wrapRetention("list expired unmatched trip episodes", err)
 	}
 	n, err := q.DeleteUnmatchedTripEpisodeMetadataLinks(ctx, ids)
 	if err != nil {
-		return 0, wrapRetention("delete unmatched trip episode metadata links", err)
+		return nil, wrapRetention("delete unmatched trip episode metadata links", err)
 	}
 	counts.add("unmatched_trip_episode_metadata", n)
 	n, err = q.DeleteUnmatchedTripEpisodes(ctx, ids)
 	if err != nil {
-		return 0, wrapRetention("delete unmatched trip episodes", err)
+		return nil, wrapRetention("delete unmatched trip episodes", err)
 	}
 	counts.add("unmatched_trip_episode", n)
-	return len(ids), nil
+	return ids, nil
 }
 
 // retentionDB is the pool retention runs against. BeginTx lets a step pick
@@ -285,7 +293,8 @@ func deleteUnlinkedMetadata(ctx context.Context, q *dbgen.Queries, _ retentionWi
 }
 
 // deleteUnreferencedStatic keeps the current static versions of configured
-// servers and their bounding boxes, which recording references from cache.
+// servers and their bounding boxes, which recording references from cache,
+// as well as any static version published after the retention run started (#505).
 func deleteUnreferencedStatic(ctx context.Context, q *dbgen.Queries, window retentionWindow, counts *retentionCounts) error {
 	serverScoped, err := q.ListNewestServerScopedGTFSStaticVersions(ctx, window.configured)
 	if err != nil {
@@ -295,7 +304,11 @@ func deleteUnreferencedStatic(ctx context.Context, q *dbgen.Queries, window rete
 	if err != nil {
 		return wrapRetention("list current agency-scoped static versions", err)
 	}
-	retained := append(append(make([]int64, 0, len(serverScoped)+len(agencyScoped)), serverScoped...), agencyScoped...)
+	recent, err := q.ListGTFSStaticVersionsPublishedSince(ctx, window.startedAt)
+	if err != nil {
+		return wrapRetention("list recent static versions", err)
+	}
+	retained := append(append(append(make([]int64, 0, len(serverScoped)+len(agencyScoped)+len(recent)), serverScoped...), agencyScoped...), recent...)
 
 	if err := runDeletions(counts, deletion{"bounding_box_version", func() (int64, error) {
 		return q.DeleteUnreferencedBoundingBoxVersions(ctx, retained)
@@ -372,10 +385,13 @@ func (h *HistoryService) retain(ctx context.Context, servers []models.ObaServer)
 		return
 	}
 	window := newRetentionWindow(time.Now().UTC(), servers, retentionBatchSize)
+	if h.stops != nil {
+		window.onDeleteStops = h.stops.dropEpisodes
+	}
+	if h.vehicles != nil {
+		window.onDeleteVehicles = h.vehicles.dropEpisodes
+	}
 	if len(window.configured) == 0 {
-		// No servers means the configuration has not loaded, not that every
-		// server was removed: a run now would treat recording's current
-		// static versions and identities as deletable.
 		h.logger.Warn("Investigation history retention skipped: no configured servers")
 		return
 	}

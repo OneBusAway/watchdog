@@ -236,6 +236,8 @@ func TestRetention_OpenConfiguredAfter90Days(t *testing.T) {
 
 	expiredStop := f.stopEpisode(agency, "stop-91", daysAgo(120), nil, daysAgo(91))
 	keptStop := f.stopEpisode(agency, "stop-89", daysAgo(120), nil, daysAgo(89))
+	expiredTrip := f.tripEpisode(agency, "trip-91", daysAgo(120), nil, daysAgo(91))
+	keptTrip := f.tripEpisode(agency, "trip-89", daysAgo(120), nil, daysAgo(89))
 	// Without evidence, the opening response is the last observation.
 	expiredNoEvidence := f.vehicleEpisode(endpoint, "bus-opened-91", daysAgo(91), nil)
 	keptNoEvidence := f.vehicleEpisode(endpoint, "bus-opened-89", daysAgo(89), nil)
@@ -252,6 +254,8 @@ func TestRetention_OpenConfiguredAfter90Days(t *testing.T) {
 	}{
 		{"stop last reported 91 days ago", "unmatched_stop_episode", "unmatched_stop_episode_id", expiredStop, false},
 		{"stop last reported 89 days ago", "unmatched_stop_episode", "unmatched_stop_episode_id", keptStop, true},
+		{"trip last reported 91 days ago", "unmatched_trip_episode", "unmatched_trip_episode_id", expiredTrip, false},
+		{"trip last reported 89 days ago", "unmatched_trip_episode", "unmatched_trip_episode_id", keptTrip, true},
 		{"vehicle opened 91 days ago", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", expiredNoEvidence, false},
 		{"vehicle opened 89 days ago", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", keptNoEvidence, true},
 		{"vehicle last seen 91 days ago", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", expiredEvidence, false},
@@ -607,5 +611,104 @@ func TestRetention_StaticVersionPublishedDuringCleanup(t *testing.T) {
 	}
 	if !f.exists("bounding_box_version", "bounding_box_version_id", publishedBox) {
 		t.Error("the bounding box of a static version published during cleanup was deleted")
+	}
+}
+
+func TestRetention_StaticVersionPublishedAfterRunStartKept(t *testing.T) {
+	f := newRetentionFixture(t)
+	// Server not in configuredServers:
+	newServer := f.server("https://added-mid-run.example.com")
+	// Published at or after retentionNow (window.startedAt):
+	newVersion := f.staticVersion(newServer, retentionNow.Add(5*time.Second), true)
+	newBox := f.boundingBox(newVersion, newServer)
+
+	// Old version published before run start on unconfigured server:
+	oldServer := f.server("https://unconfigured-old.example.com")
+	oldVersion := f.staticVersion(oldServer, retentionNow.Add(-10*time.Minute), true)
+	oldBox := f.boundingBox(oldVersion, oldServer)
+
+	f.run(configuredServers, retentionBatchSize)
+
+	if !f.exists("gtfs_static_version", "gtfs_static_version_id", newVersion) {
+		t.Errorf("static version %d published after run start was deleted; want kept", newVersion)
+	}
+	if !f.exists("bounding_box_version", "bounding_box_version_id", newBox) {
+		t.Errorf("bounding box version %d published after run start was deleted; want kept", newBox)
+	}
+	if f.exists("gtfs_static_version", "gtfs_static_version_id", oldVersion) {
+		t.Errorf("old unconfigured static version %d was kept; want deleted", oldVersion)
+	}
+	if f.exists("bounding_box_version", "bounding_box_version_id", oldBox) {
+		t.Errorf("old unconfigured bounding box version %d was kept; want deleted", oldBox)
+	}
+}
+
+func TestRetention_InvalidatesInMemoryOpenEpisodes(t *testing.T) {
+	f := newRetentionFixture(t)
+	server := f.server(configuredBaseURL)
+	agency := f.agency(server, "1")
+	endpoint := f.endpoint(server, "https://configured.example.com/vehicles")
+
+	expiredStop := f.stopEpisode(agency, "stop-91", daysAgo(120), nil, daysAgo(91))
+	keptStop := f.stopEpisode(agency, "stop-89", daysAgo(120), nil, daysAgo(89))
+
+	expiredVehicle := f.vehicleEpisode(endpoint, "bus-91", daysAgo(91), nil)
+	keptVehicle := f.vehicleEpisode(endpoint, "bus-89", daysAgo(89), nil)
+
+	stops := newOpenStopEpisodes()
+	stopEntry := stops.forServer(configuredBaseURL, models.ObaServer{ObaBaseURL: configuredBaseURL})
+	stopEntry.open[unmatchedStopKey{agencyID: "1", stopID: "stop-91"}] = &openStopEpisode{episodeID: expiredStop}
+	stopEntry.open[unmatchedStopKey{agencyID: "1", stopID: "stop-89"}] = &openStopEpisode{episodeID: keptStop}
+
+	vehicles := newOpenVehicleEpisodes()
+	vehicleEntry := vehicles.forServer(configuredBaseURL, models.ObaServer{ObaBaseURL: configuredBaseURL})
+	vehicleEntry.open[vehicleEpisodeKey{vehicleID: "bus-91", anomaly: anomalyStaleSourceTimestamp}] = &openVehicleEpisode{episodeID: expiredVehicle}
+	vehicleEntry.open[vehicleEpisodeKey{vehicleID: "bus-89", anomaly: anomalyStaleSourceTimestamp}] = &openVehicleEpisode{episodeID: keptVehicle}
+
+	window := newRetentionWindow(retentionNow, configuredServers, retentionBatchSize)
+	window.onDeleteStops = stops.dropEpisodes
+	window.onDeleteVehicles = vehicles.dropEpisodes
+
+	if _, err := runRetention(context.Background(), f.pool, window); err != nil {
+		t.Fatalf("runRetention: %v", err)
+	}
+
+	if _, found := stopEntry.open[unmatchedStopKey{agencyID: "1", stopID: "stop-91"}]; found {
+		t.Errorf("expired stop episode %d still in cache; want dropped", expiredStop)
+	}
+	if _, found := stopEntry.open[unmatchedStopKey{agencyID: "1", stopID: "stop-89"}]; !found {
+		t.Errorf("kept stop episode %d missing from cache; want kept", keptStop)
+	}
+	if _, found := vehicleEntry.open[vehicleEpisodeKey{vehicleID: "bus-91", anomaly: anomalyStaleSourceTimestamp}]; found {
+		t.Errorf("expired vehicle episode %d still in cache; want dropped", expiredVehicle)
+	}
+	if _, found := vehicleEntry.open[vehicleEpisodeKey{vehicleID: "bus-89", anomaly: anomalyStaleSourceTimestamp}]; !found {
+		t.Errorf("kept vehicle episode %d missing from cache; want kept", keptVehicle)
+	}
+}
+
+func TestDropEpisodes_NilAndEmptyEdgeCases(t *testing.T) {
+	// Exercise nil receivers and empty slices to cover defensive guards.
+	var nilStops *openStopEpisodes
+	nilStops.dropEpisodes([]int64{1})
+	nilStops.dropEpisodes(nil)
+
+	stops := newOpenStopEpisodes()
+	stops.dropEpisodes(nil)
+	stops.dropEpisodes([]int64{})
+	// Drop against empty servers map:
+	stops.dropEpisodes([]int64{999})
+
+	var nilVehicles *openVehicleEpisodes
+	nilVehicles.dropEpisodes([]int64{1})
+	nilVehicles.dropEpisodes(nil)
+
+	vehicles := newOpenVehicleEpisodes()
+	vehicles.dropEpisodes(nil)
+	vehicles.dropEpisodes([]int64{})
+	// Drop against empty entries map:
+	vehicles.dropEpisodes([]int64{999})
+	if entries := vehicles.all(); len(entries) != 0 {
+		t.Errorf("empty vehicles all() returned %d entries; want 0", len(entries))
 	}
 }
