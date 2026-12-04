@@ -601,9 +601,16 @@ func TestReconcileHistoryAtStartup_RetriesVehicleCloseAfterDatabaseFailure(t *te
 	cfg := config.NewConfig(4000, "testing", servers)
 	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
 
-	failed, cancel := context.WithCancel(ctx)
-	cancel()
-	app.ReconcileHistoryAtStartup(failed, servers)
+	// Run ReconcileHistoryAtStartup with a live context so the unmatched-stop
+	// pass succeeds, while injecting a canceled context only into the vehicle
+	// pass. That isolates the vehicle-close failure propagation: without it,
+	// historyStartupPending would remain false here.
+	app.reconcileVehicleEpisodesHook = func(_ context.Context, s []models.ObaServer) bool {
+		failed, cancel := context.WithCancel(ctx)
+		cancel()
+		return app.HistoryService.ReconcileOpenVehicleEpisodes(failed, s)
+	}
+	app.ReconcileHistoryAtStartup(ctx, servers)
 	const openVehicleEpisodes = `SELECT count(*) FROM vehicle_anomaly_episode WHERE closing_response_id IS NULL`
 	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 1 {
 		t.Fatalf("open vehicle episodes after failed startup pass = %d, want 1", got)
@@ -612,11 +619,38 @@ func TestReconcileHistoryAtStartup_RetriesVehicleCloseAfterDatabaseFailure(t *te
 		t.Fatal("historyStartupPending = false after failed vehicle startup pass, want true")
 	}
 
+	// Clearing the hook lets the next refresh close the episode and clear pending.
+	app.reconcileVehicleEpisodesHook = nil
 	app.OnConfigUpdated(ctx, servers)
 	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 0 {
 		t.Errorf("open vehicle episodes after next refresh = %d, want 0", got)
 	}
 	if app.historyStartupPending {
 		t.Error("historyStartupPending = true after successful refresh, want false")
+	}
+
+	// Verify the refresh path itself also sets historyStartupPending if
+	// vehicle reconciliation fails during OnConfigUpdated.
+	history.NewHistoryService(pool, logger, "test", nil).RecordVehiclePositions(ctx, departed, snapshot, metrics.NewVehicleAttributor(departed, nil, nil), boxes, nil)
+	app.reconcileVehicleEpisodesHook = func(_ context.Context, s []models.ObaServer) bool {
+		failed, cancel := context.WithCancel(ctx)
+		cancel()
+		return app.HistoryService.ReconcileOpenVehicleEpisodes(failed, s)
+	}
+	app.OnConfigUpdated(ctx, servers)
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 1 {
+		t.Fatalf("open vehicle episodes after failed refresh = %d, want 1", got)
+	}
+	if !app.historyStartupPending {
+		t.Fatal("historyStartupPending = false after failed refresh vehicle pass, want true")
+	}
+
+	app.reconcileVehicleEpisodesHook = nil
+	app.OnConfigUpdated(ctx, servers)
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 0 {
+		t.Errorf("open vehicle episodes after retry refresh = %d, want 0", got)
+	}
+	if app.historyStartupPending {
+		t.Error("historyStartupPending = true after retry refresh, want false")
 	}
 }

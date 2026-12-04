@@ -246,6 +246,9 @@ func deleteUnreferenced(ctx context.Context, db retentionDB, window retentionWin
 		if step.snapshot && window.refreshConfigured != nil {
 			configured := window.refreshConfigured()
 			if len(configured) == 0 {
+				// Also skips the remaining identity and S2-cell steps, which
+				// is safe since static and identity cleanup cannot run without
+				// a configured server list.
 				if window.logger != nil {
 					window.logger.Warn("Investigation history static retention skipped: no configured servers")
 				}

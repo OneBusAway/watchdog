@@ -151,6 +151,13 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 	// response of the feed that left, with the explicit reason of a server or
 	// feed that left the configuration. Each server is bounded by its own
 	// write timeout inside CloseOpenVehicleEpisodes (#466).
+	return app.reconcileVehicleEpisodes(ctx, servers)
+}
+
+func (app *Application) reconcileVehicleEpisodes(ctx context.Context, servers []models.ObaServer) bool {
+	if app.reconcileVehicleEpisodesHook != nil {
+		return app.reconcileVehicleEpisodesHook(ctx, servers)
+	}
 	return app.HistoryService.ReconcileOpenVehicleEpisodes(ctx, servers)
 }
 
@@ -169,7 +176,7 @@ func (app *Application) ReconcileHistoryAtStartup(ctx context.Context, servers [
 	if !app.reconcileUnmatchedStopsAtStartup(ctx, servers) {
 		app.historyStartupPending = true
 	}
-	if !app.HistoryService.ReconcileOpenVehicleEpisodes(ctx, servers) {
+	if !app.reconcileVehicleEpisodes(ctx, servers) {
 		app.historyStartupPending = true
 	}
 }
