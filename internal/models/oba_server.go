@@ -13,15 +13,17 @@ import (
 const serverKeySeparator = "|"
 
 // ServerKey returns the unique identity of an OBA deployment: the sanitized
-// base URL plus the agency ID. Agency IDs alone are only unique within a single
-// OBA server, so distinct deployments can reuse values like "1" or "MTA"; the
-// composite key keeps them from colliding in stores.
+// base URL plus the trimmed agency ID. Trimming keeps ServerKey consistent with
+// IsServerScoped when an agency ID has surrounding or only whitespace. Agency
+// IDs alone are only unique within a single OBA server, so distinct deployments
+// can reuse values like "1" or "MTA"; the composite key keeps them from
+// colliding in stores.
 //
 // It is expected to be called only with validated config values (oba_base_url
 // is a required field), so the degenerate "" branch of SanitizeServerURL is not
 // handled specially.
 func ServerKey(baseURL, agencyID string) string {
-	return ServerKeyPrefix(baseURL) + agencyID
+	return ServerKeyPrefix(baseURL) + strings.TrimSpace(agencyID)
 }
 
 // ServerKeyPrefix returns the portion of a server key shared by every agency on

@@ -82,8 +82,8 @@ func legacyToCurrent(l legacyObaServer) models.ObaServer {
 		GtfsStaticFeeds: []string{l.GtfsUrl},
 		GtfsRTFeeds:     []models.GtfsRTFeed{feed},
 	}
-	if strings.TrimSpace(l.AgencyID) != "" {
-		out.AgencyID = l.AgencyID
+	if agencyID := strings.TrimSpace(l.AgencyID); agencyID != "" {
+		out.AgencyID = agencyID
 		out.AgencyName = l.Name
 	}
 	return out
@@ -120,6 +120,7 @@ func decodeServerEntry(raw json.RawMessage) (models.ObaServer, error) {
 	if err := json.Unmarshal(raw, &server); err != nil {
 		return models.ObaServer{}, err
 	}
+	server.AgencyID = strings.TrimSpace(server.AgencyID)
 	if err := ValidateServer(server); err != nil {
 		return models.ObaServer{}, err
 	}
