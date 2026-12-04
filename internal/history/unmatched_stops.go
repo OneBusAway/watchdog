@@ -411,7 +411,9 @@ func (h *HistoryService) RecordOBAMetrics(ctx context.Context, server models.Oba
 // episodes in the database. It reports whether it succeeded; on failure entry
 // is unchanged and stays unloaded, and the next call tries again.
 func (h *HistoryService) loadOpenEpisodes(ctx context.Context, server models.ObaServer, baseURL string, entry *serverStopEpisodes, now time.Time) bool {
-	rows, err := dbgen.New(h.pool).ListOpenUnmatchedStopEpisodesForServer(ctx, baseURL)
+	loadCtx, loadCancel := context.WithTimeout(ctx, writeTimeout)
+	defer loadCancel()
+	rows, err := dbgen.New(h.pool).ListOpenUnmatchedStopEpisodesForServer(loadCtx, baseURL)
 	if err != nil {
 		reportWriteFailure(h.logger, unmatchedStopLoadStep, publicationTags(server), fmt.Errorf("load open unmatched-stop episodes: %w", err))
 		return false
@@ -686,7 +688,9 @@ func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []
 	if len(configuredURLs) == 0 {
 		return true
 	}
-	removed, err := dbgen.New(h.pool).ListRemovedServersWithOpenUnmatchedStops(ctx, configuredURLs)
+	loadCtx, loadCancel := context.WithTimeout(ctx, writeTimeout)
+	removed, err := dbgen.New(h.pool).ListRemovedServersWithOpenUnmatchedStops(loadCtx, configuredURLs)
+	loadCancel()
 	if err != nil {
 		reportWriteFailure(h.logger, unmatchedStopLoadStep, writeTags{}, fmt.Errorf("list removed servers with open unmatched-stop episodes: %w", err))
 		return false

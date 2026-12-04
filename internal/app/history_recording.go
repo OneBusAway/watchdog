@@ -12,7 +12,7 @@ import (
 )
 
 // historyFlushTimeout bounds a flush of investigation history run outside a
-// collection step: on server removal and on shutdown.
+// collection step: on shutdown.
 const historyFlushTimeout = 5 * time.Second
 
 // obaMetricsRecorder records one OBA metrics response in investigation
@@ -128,18 +128,14 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 		if serverScopedURLs[baseURL] {
 			continue
 		}
-		flushCtx, flushCancel := context.WithTimeout(ctx, historyFlushTimeout)
 		if configuredURLs[baseURL] {
-			app.HistoryService.FlushAgencies(flushCtx, baseURL, configuredAgencies[baseURL])
+			app.HistoryService.FlushAgencies(ctx, baseURL, configuredAgencies[baseURL])
 		} else {
-			app.HistoryService.CloseServer(flushCtx, baseURL)
+			app.HistoryService.CloseServer(ctx, baseURL)
 		}
-		flushCancel()
 	}
 
-	reconcileCtx, reconcileCancel := context.WithTimeout(ctx, historyFlushTimeout)
-	app.HistoryService.ReconcileRemovedServers(reconcileCtx, servers)
-	reconcileCancel()
+	app.HistoryService.ReconcileRemovedServers(ctx, servers)
 
 	// Vehicle-anomaly episodes close the same way, against a synthetic
 	// response of the feed that left, with the explicit reason of a server or
@@ -195,15 +191,11 @@ func (app *Application) reconcileUnmatchedStopsAtStartup(ctx context.Context, se
 	}
 	ok := true
 	for baseURL, keep := range configuredAgencies {
-		ctx, cancel := context.WithTimeout(ctx, historyFlushTimeout)
 		if !app.HistoryService.ReconcileConfiguredAgencies(ctx, serverByURL[baseURL], keep) {
 			ok = false
 		}
-		cancel()
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, historyFlushTimeout)
-	defer cancel()
 	if !app.HistoryService.ReconcileRemovedServers(ctx, servers) {
 		ok = false
 	}
