@@ -91,6 +91,10 @@ func (app *Application) refreshHistory(ctx context.Context, servers []models.Oba
 	if app.historyStartupPending && app.reconcileUnmatchedStopsAtStartup(ctx, servers) {
 		app.historyStartupPending = false
 	}
+	// If flushing/reconciling removed servers fails (including vehicle-anomaly
+	// close), mark startup reconciliation pending so the next refresh retries.
+	// That also reruns reconcileUnmatchedStopsAtStartup on the next refresh,
+	// which is an idempotent no-op when unmatched stops are already reconciled.
 	if !app.flushRemovedServerHistory(ctx, servers) {
 		app.historyStartupPending = true
 	}

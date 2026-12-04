@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	remoteGtfs "github.com/OneBusAway/go-gtfs"
+	gtfsrt "github.com/OneBusAway/go-gtfs/proto"
 	"watchdog.onebusaway.org/internal/config"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/geo"
@@ -554,16 +556,46 @@ func TestReconcileHistoryAtStartup_RetriesVehicleCloseAfterDatabaseFailure(t *te
 	pool := dbtest.NewMigratedPool(t)
 	ctx := context.Background()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	departed := models.ObaServer{ObaBaseURL: "https://departed-vehicle.example.org", ServerName: "Departed"}
+	feedURL := "https://departed-vehicle.example.org/vehicles.pb"
+	departed := models.ObaServer{
+		ObaBaseURL: "https://departed-vehicle.example.org",
+		ServerName: "Departed",
+		AgencyID:   "d",
+		AgencyName: "Departed",
+		GtfsRTFeeds: []models.GtfsRTFeed{{
+			VehiclePositionURL: feedURL,
+		}},
+	}
 	kept := models.ObaServer{ObaBaseURL: "https://kept.example.org", ServerName: "Kept"}
 
-	// Seed an open vehicle-anomaly episode for a server that is no longer configured.
-	srvID := dbtest.ID(t, pool, `INSERT INTO onebusaway_server (normalized_base_url, display_name) VALUES ($1, $2) RETURNING server_id`, departed.ObaBaseURL, departed.ServerName)
-	epID := dbtest.ID(t, pool, `INSERT INTO vehicle_position_endpoint (server_id, normalized_vehicle_position_url) VALUES ($1, $2) RETURNING endpoint_id`, srvID, "https://departed-vehicle.example.org/vehicles.pb")
-	vehID := dbtest.ID(t, pool, `INSERT INTO vehicle_entity (endpoint_id, external_vehicle_id) VALUES ($1, 'bus-1') RETURNING vehicle_entity_id`, epID)
-	respID := dbtest.ID(t, pool, `INSERT INTO vehicle_position_response (endpoint_id, observed_at, incrementality) VALUES ($1, NOW() - INTERVAL '1 hour', 'FULL_DATASET') RETURNING vehicle_position_response_id`, epID)
-	ruleID := dbtest.ID(t, pool, `INSERT INTO vehicle_anomaly_rule_version (anomaly_type_id, rule_logic_version, version_name, effective_at) VALUES (1, 1, 'v1', NOW() - INTERVAL '1 day') RETURNING rule_version_id`)
-	dbtest.ID(t, pool, `INSERT INTO vehicle_anomaly_episode (vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id) VALUES ($1, 1, $2, $3) RETURNING vehicle_anomaly_episode_id`, vehID, ruleID, respID)
+	lat, lon := float32(0), float32(0)
+	at := time.Now().UTC().Add(-time.Minute)
+	sourceTime := at.Add(-10 * time.Second)
+	status := gtfsrt.VehiclePosition_IN_TRANSIT_TO
+	snapshot := &models.RealtimeData{
+		ObservationAt: at,
+		Vehicles: []models.RealtimeVehicle{{
+			FeedID: "0",
+			Vehicle: remoteGtfs.Vehicle{
+				ID:                &remoteGtfs.VehicleID{ID: "bus-1"},
+				Position:          &remoteGtfs.Position{Latitude: &lat, Longitude: &lon},
+				Timestamp:         &sourceTime,
+				CurrentStatus:     &status,
+				Trip:              &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: "trip-1", RouteID: "route-1"}},
+				IsEntityInMessage: true,
+			},
+		}},
+		Feeds: []models.RealtimeFeed{{
+			FeedID:             "0",
+			FeedURL:            feedURL,
+			FullDataset:        true,
+			SourceKey:          models.FeedSourceKey(feedURL),
+			ReportedVehicleIDs: map[string]struct{}{"bus-1": {}},
+		}},
+	}
+	boxes := geo.NewBoundingBoxStore()
+	boxes.Set(departed.ServerKey(), geo.BoundingBox{MinLat: 47, MaxLat: 48, MinLon: -123, MaxLon: -122})
+	history.NewHistoryService(pool, logger, "test", nil).RecordVehiclePositions(ctx, departed, snapshot, metrics.NewVehicleAttributor(departed, nil, nil), boxes, nil)
 
 	servers := []models.ObaServer{kept}
 	cfg := config.NewConfig(4000, "testing", servers)

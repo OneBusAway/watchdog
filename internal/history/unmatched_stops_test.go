@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"watchdog.onebusaway.org/internal/db/dbgen"
+	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
@@ -1344,5 +1345,30 @@ func TestRecordOBAMetrics_ReloadsCacheWhenSaveLastReportedMissesRows(t *testing.
 	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"1"}, map[string][]string{"1": {"s1"}}), t2)
 	if got := count(t, pool, "unmatched_stop_episode"); got != 1 {
 		t.Errorf("unmatched_stop_episode count after reload = %d, want 1", got)
+	}
+}
+
+func TestRecordOBAMetrics_SaveWithoutTimeMovementKeepsCacheLoaded(t *testing.T) {
+	h, _, _ := newCountedHistory(t)
+	ctx := context.Background()
+	agencies := stopAgencies("1")
+
+	t0 := stopT0
+	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"1"}, map[string][]string{"1": {"s1"}}), t0)
+	// Open a second stop at t0+1m so s1 is in `others` on the next save.
+	t1 := t0.Add(time.Minute)
+	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"1"}, map[string][]string{"1": {"s1", "s2"}}), t1)
+
+	// Flush saves all open episodes, then calling Flush again saves the same
+	// episodes with no time movement.
+	h.Flush(ctx)
+	h.Flush(ctx)
+
+	entry := h.stops.forServer(stopServer.ObaBaseURL, stopServer)
+	entry.mu.Lock()
+	loaded := entry.loaded
+	entry.mu.Unlock()
+	if !loaded {
+		t.Fatal("entry.loaded = false after SaveUnmatchedStopLastReported with no time movement; want true")
 	}
 }

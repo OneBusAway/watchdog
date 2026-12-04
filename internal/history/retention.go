@@ -3,6 +3,7 @@ package history
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/getsentry/sentry-go"
@@ -32,6 +33,7 @@ type retentionWindow struct {
 	configured        []string
 	refreshConfigured func() []string
 	batchSize         int32
+	logger            *slog.Logger
 	onDeleteStops     func([]int64)
 	onDeleteVehicles  func([]int64)
 }
@@ -244,6 +246,9 @@ func deleteUnreferenced(ctx context.Context, db retentionDB, window retentionWin
 		if step.snapshot && window.refreshConfigured != nil {
 			configured := window.refreshConfigured()
 			if len(configured) == 0 {
+				if window.logger != nil {
+					window.logger.Warn("Investigation history static retention skipped: no configured servers")
+				}
 				return nil
 			}
 			window.configured = configured
@@ -404,6 +409,7 @@ func (h *HistoryService) retainWith(ctx context.Context, servers []models.ObaSer
 	}
 	window := newRetentionWindow(time.Now().UTC(), servers, retentionBatchSize)
 	window.refreshConfigured = refreshConfigured
+	window.logger = h.logger
 	if h.stops != nil {
 		window.onDeleteStops = h.stops.dropEpisodes
 	}

@@ -82,16 +82,17 @@ LIMIT 1;
 -- name: SaveUnmatchedStopLastReported :execrows
 -- Saves the last_reported_at of several open episodes in one statement.
 -- last_reported_at[i] is the time for episode_ids[i]. A stored value only
--- moves forward.
+-- moves forward. Matching without the time guard lets RowsAffected() report
+-- how many episodes are still open in the database; any missing row means the
+-- in-memory cache is stale.
 UPDATE unmatched_stop_episode e
-SET last_reported_at = v.last_reported_at
+SET last_reported_at = GREATEST(e.last_reported_at, v.last_reported_at)
 FROM (
     SELECT unnest(@episode_ids::bigint[]) AS episode_id,
            unnest(@last_reported_at::timestamptz[]) AS last_reported_at
 ) v
 WHERE e.unmatched_stop_episode_id = v.episode_id
-  AND e.closing_response_agency_id IS NULL
-  AND e.last_reported_at < v.last_reported_at;
+  AND e.closing_response_agency_id IS NULL;
 
 -- name: GetNewestStopMetadataForStop :one
 -- The newest metadata row of a reported stop, by its version's published_at.
