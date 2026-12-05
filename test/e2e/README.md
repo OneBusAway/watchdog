@@ -58,6 +58,7 @@ A new scenario needs a hostname alias for feedsim in `docker-compose.yml` and an
 name: Vehicle anomaly episodes open on a fault and close on recovery
 scenario: vehicle-anomalies        # the feedsim scenario this case drives
 pending: "OneBusAway/watchdog#157" # optional: failures are skipped; a pass is an error
+independent_steps: false           # optional: true keeps running the later steps after a failing step; see below
 steps:
   - name: faulty
     phase: faulty                  # feedsim phase to switch to before the checks; see below
@@ -89,7 +90,9 @@ Collection only proves that Watchdog received the data. The checks still retry u
 
 - A check that uses a value a failed check should have saved is skipped, since it could only fail too. Checks that don't depend on the failure still run.
 - After a step with a failure, the case stops. Later steps build on earlier ones, through saved values and because a recovered phase checks what the faulty phase opened. They're listed as not run.
-- A case that stops early resets its scenario to the first phase and waits for two collections, so the episodes its last phase opened are closed before the next case on the scenario starts. Without that, the next case would see them close during its own time window.
+- A case whose steps don't build on each other can set `independent_steps: true`, and its later steps still run after a failing step. Checks that use a value a failed check should have saved are still skipped. `api-basics` sets it, since each of its steps checks another part of the API on the same healthy phase. Leave it out for a case that moves through phases.
+- If feedsim fails to switch a phase, the error is recorded as a failure of that step and the case stops, even with `independent_steps`, since the next steps need feedsim too. The report still lists every failure from before it.
+- A case that stops early, or a case with `independent_steps` that had a failing step, resets its scenario to the first phase and waits for two collections, so the episodes its last phase opened are closed before the next case on the scenario starts. Without that, the next case would see them close during its own time window.
 - Other cases keep running.
 
 The report lists the failures first, then what was skipped and what was not run.
