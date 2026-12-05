@@ -122,6 +122,16 @@ type Phase struct {
 	Vehicles map[string]VehicleState `yaml:"vehicles"`
 	OBA      OBAState                `yaml:"oba"`
 	Faults   Faults                  `yaml:"faults"`
+	// StaticStops are stops the phase adds to the scenario's static GTFS, so
+	// switching to the phase changes the bundle and the hash metadata.json
+	// reports for it; see Simulator.staticZip.
+	StaticStops []Stop `yaml:"static_stops"`
+}
+
+// staticKey identifies what the phase adds to the static GTFS. Two phases
+// with the same key serve the same bundle.
+func (p *Phase) staticKey() string {
+	return fmt.Sprint(p.StaticStops)
 }
 
 // OBAState is what the fake OBA server reports in metrics.json.
@@ -272,6 +282,16 @@ func (s *Scenario) validate() error {
 		}
 		if err := s.checkVehicleStops(p); err != nil {
 			return err
+		}
+		added := map[string]bool{}
+		for _, st := range p.StaticStops {
+			switch {
+			case st.ID == "":
+				return fmt.Errorf("phase %s: static_stops: every stop needs an id", p.Name)
+			case stops[st.ID] || added[st.ID]:
+				return fmt.Errorf("phase %s: static_stops: stop %q is already in the static GTFS", p.Name, st.ID)
+			}
+			added[st.ID] = true
 		}
 		if p.Requires == nil {
 			p.Requires = s.Requires
