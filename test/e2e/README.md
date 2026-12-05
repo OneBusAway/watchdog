@@ -141,4 +141,3 @@ Watchdog keeps history between runs until `make e2e-down`. To stay independent o
 ## Notes
 
 - Watchdog writes to the database only on a tick where an episode opens, changes or closes. A healthy agency therefore has no vehicles, vehicle-position endpoints or responses in the API.
-- The image's `HEALTHCHECK` uses `wget --spider`, which sends `HEAD`, and `/v1/healthcheck` answers `HEAD` with `405`. This stack's compose file overrides the check to use `GET`.
