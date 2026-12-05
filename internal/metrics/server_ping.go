@@ -49,6 +49,12 @@ func serverPing(ctx context.Context, client *onebusaway.Client, server models.Ob
 		return false
 	}
 
+	if response == nil {
+		reportPingFailure(fmt.Errorf("OBA server %s returned a null response", server.ObaBaseURL), server, serverURL)
+		ObaApiStatus.WithLabelValues(server.ServerName, serverURL).Set(0)
+		return false
+	}
+
 	if response.Data.Entry.ReadableTime != "" {
 		ObaApiStatus.WithLabelValues(server.ServerName, serverURL).Set(1)
 		return true
