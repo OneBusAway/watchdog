@@ -22,6 +22,7 @@ services:
           - unmatched.sim
           - feed-outage.sim
           - vehicle-departures.sim
+          - static-change.sim
 
   postgres:
     image: postgres:17

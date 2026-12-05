@@ -152,8 +152,8 @@ func TestTrackingPerResource(t *testing.T) {
 			t.Errorf("%s: %+v, want served with %d requests", res, got[res], n)
 		}
 	}
-	if got[resOBAMetadata].LastStatus != http.StatusNotFound {
-		t.Errorf("metadata's normal 404 should be served with status 404: %+v", got[resOBAMetadata])
+	if got[resOBAMetadata].LastStatus != http.StatusOK {
+		t.Errorf("metadata should be served with status 200: %+v", got[resOBAMetadata])
 	}
 
 	control(t, srv, "unmatched/phase", `{"phase":"reporting","activation_id":"two"}`)
