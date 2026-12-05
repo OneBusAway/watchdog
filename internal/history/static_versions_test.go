@@ -559,3 +559,118 @@ func TestStaticVersion_ServerScopeIgnoresAgencyEntries(t *testing.T) {
 		t.Errorf("agency reused version %d, want %d", got, agencyVersion)
 	}
 }
+
+func TestCurrentStaticPrune_DropsDepartedAndPreservesSharedBoxes(t *testing.T) {
+	h := NewHistoryService(nil, discardLogger(), "test-build", nil)
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+
+	sharedServer := models.ObaServer{ServerName: "shared", ObaBaseURL: "https://shared.example.com"}
+	sharedAgency := models.ObaServer{ServerName: "shared", ObaBaseURL: "https://shared.example.com", AgencyID: "A"}
+	goneAgency := models.ObaServer{ServerName: "gone", ObaBaseURL: "https://gone.example.com", AgencyID: "B"}
+
+	h.static.set(sharedServer.ServerKey(), now, staticVersion{
+		id: 1,
+		snapshots: map[string]*models.StaticData{
+			sharedServer.ServerKey(): {},
+			sharedAgency.ServerKey(): {},
+		},
+	}, map[string]int64{
+		sharedServer.ServerKey(): 10,
+		sharedAgency.ServerKey(): 11,
+	})
+	h.static.set(sharedAgency.ServerKey(), now.Add(time.Second), staticVersion{
+		id:        2,
+		snapshots: map[string]*models.StaticData{sharedAgency.ServerKey(): {}},
+	}, map[string]int64{
+		sharedAgency.ServerKey(): 12,
+	})
+	h.static.set(goneAgency.ServerKey(), now.Add(2*time.Second), staticVersion{
+		id:        3,
+		snapshots: map[string]*models.StaticData{goneAgency.ServerKey(): {}},
+	}, map[string]int64{
+		goneAgency.ServerKey(): 13,
+	})
+
+	// Drop goneAgency and the separately configured sharedAgency while keeping
+	// sharedServer on the same base URL: goneAgency's box must go, while
+	// sharedAgency's box key remains active through sharedServer.boxKeys.
+	h.PruneStaticVersions([]models.ObaServer{sharedServer})
+
+	if _, ok := h.CurrentStaticVersion(goneAgency.ServerKey()); ok {
+		t.Fatal("expected goneAgency static version to be pruned")
+	}
+	if _, ok := h.CurrentBoundingBox(goneAgency.ServerKey()); ok {
+		t.Fatal("expected goneAgency bounding box to be pruned")
+	}
+	if _, ok := h.CurrentStaticVersion(sharedAgency.ServerKey()); ok {
+		t.Fatal("expected removed sharedAgency entry to be pruned from versions")
+	}
+	if got, ok := h.CurrentStaticVersion(sharedServer.ServerKey()); !ok || got != 1 {
+		t.Fatalf("sharedServer version = (%d, %v), want (1, true)", got, ok)
+	}
+	if got, ok := h.CurrentBoundingBox(sharedAgency.ServerKey()); !ok || got != 12 {
+		t.Fatalf("sharedAgency box = (%d, %v), want (12, true) via surviving sharedServer", got, ok)
+	}
+	if _, exists := h.static.publishedAt[goneAgency.ServerKey()]; exists {
+		t.Fatal("expected goneAgency publishedAt entry to be pruned")
+	}
+	if _, exists := h.static.publishedAt[sharedAgency.ServerKey()]; exists {
+		t.Fatal("expected removed sharedAgency publishedAt entry to be pruned")
+	}
+
+	// Replacing sharedServer with sharedAgency (scope change) drops all
+	// server-scoped entries and boxes owned by sharedServer.
+	h.PruneStaticVersions([]models.ObaServer{sharedAgency})
+
+	if _, ok := h.CurrentStaticVersion(sharedServer.ServerKey()); ok {
+		t.Fatal("expected sharedServer static version to be pruned after scope change")
+	}
+	if _, ok := h.CurrentBoundingBox(sharedServer.ServerKey()); ok {
+		t.Fatal("expected sharedServer bounding box to be pruned after scope change")
+	}
+	if _, ok := h.CurrentBoundingBox(sharedAgency.ServerKey()); ok {
+		t.Fatal("expected old sharedServer box key for agency A to be pruned after scope change")
+	}
+	if len(h.static.versions) != 0 || len(h.static.boxes) != 0 || len(h.static.boxKeys) != 0 || len(h.static.publishedAt) != 0 {
+		t.Fatalf("expected all currentStatic maps empty after scope change, got versions=%d boxes=%d boxKeys=%d publishedAt=%d",
+			len(h.static.versions), len(h.static.boxes), len(h.static.boxKeys), len(h.static.publishedAt))
+	}
+}
+
+func TestCurrentStaticPrune_IgnoresUnconfiguredPublication(t *testing.T) {
+	kept := models.ObaServer{ServerName: "kept", ObaBaseURL: "https://kept.example.com", AgencyID: "A"}
+	gone := models.ObaServer{ServerName: "gone", ObaBaseURL: "https://gone.example.com", AgencyID: "B"}
+
+	staticStore := gtfs.NewStaticStore()
+	staticStore.SetConfiguredServers([]models.ObaServer{kept, gone})
+
+	h := NewHistoryService(nil, discardLogger(), "test-build", []models.ObaServer{kept, gone})
+	h.SetStaticStore(staticStore)
+
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	staticStore.SetConfiguredServers([]models.ObaServer{kept})
+	h.PruneStaticVersions([]models.ObaServer{kept})
+
+	// Simulate an in-flight DB commit or failed write finishing right after prune.
+	applied := h.updateStaticCache(gone, func(static *currentStatic, key string) bool {
+		return static.set(key, now, staticVersion{id: 99, snapshots: map[string]*models.StaticData{key: {}}}, map[string]int64{key: 77})
+	})
+	if applied {
+		t.Fatal("expected unconfigured server cache update to be skipped")
+	}
+	h.updateStaticCache(gone, func(static *currentStatic, key string) bool {
+		static.forget(key, now)
+		return false
+	})
+
+	if _, ok := h.CurrentStaticVersion(gone.ServerKey()); ok {
+		t.Fatal("expected gone server static version to remain absent")
+	}
+	if _, ok := h.CurrentBoundingBox(gone.ServerKey()); ok {
+		t.Fatal("expected gone server bounding box to remain absent")
+	}
+	if len(h.static.publishedAt) != 0 || len(h.static.versions) != 0 || len(h.static.boxes) != 0 {
+		t.Fatalf("expected no stale entries for unconfigured server, got versions=%d boxes=%d publishedAt=%d",
+			len(h.static.versions), len(h.static.boxes), len(h.static.publishedAt))
+	}
+}
