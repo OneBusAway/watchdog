@@ -541,3 +541,83 @@ func TestLoadConfigFromURLDoesNotExposeURLCredentials(t *testing.T) {
 		}
 	}
 }
+
+type errReader string
+
+func (e errReader) Read([]byte) (int, error) {
+	return 0, fmt.Errorf("%s", string(e))
+}
+
+func TestLoadConfigFromURLDoesNotExposeAuthPass(t *testing.T) {
+	const (
+		authUser = "config-user"
+		authPass = "super/secret@auth-pass"
+	)
+
+	assertRedacted := func(t *testing.T, err error, rec *report.RecordingTransport, wantMarker bool) {
+		t.Helper()
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if strings.Contains(err.Error(), authPass) {
+			t.Fatalf("returned error leaked authPass: %v", err)
+		}
+		if wantMarker && !strings.Contains(err.Error(), "[REDACTED]") {
+			t.Fatalf("expected [REDACTED] in returned error: %v", err)
+		}
+		events := rec.Events()
+		if len(events) == 0 {
+			t.Fatal("expected Sentry events to be captured")
+		}
+		for _, event := range events {
+			if len(event.Exception) > 0 && strings.Contains(event.Exception[0].Value, authPass) {
+				t.Fatalf("Sentry exception leaked authPass: %s", event.Exception[0].Value)
+			}
+			for _, value := range event.Tags {
+				if strings.Contains(value, authPass) {
+					t.Fatalf("Sentry tag leaked authPass: %s", value)
+				}
+			}
+		}
+	}
+
+	t.Run("request creation error", func(t *testing.T) {
+		rec := report.CaptureSentry(t)
+		client := &http.Client{}
+		badURL := "https://config.example.com/\n?pass=" + authPass
+
+		_, err := LoadConfigFromURL(context.Background(), client, badURL, authUser, authPass, 1, testLogger(), NewDroppedServersStore())
+		assertRedacted(t, err, rec, false)
+	})
+
+	t.Run("transport error", func(t *testing.T) {
+		rec := report.CaptureSentry(t)
+		client := &http.Client{
+			Transport: &mockRoundTripper{
+				handler: func(*http.Request) (*http.Response, error) {
+					return nil, fmt.Errorf("upstream rejected password %s", authPass)
+				},
+			},
+		}
+
+		_, err := LoadConfigFromURL(context.Background(), client, "https://config.example.com/config.json", authUser, authPass, 1, testLogger(), NewDroppedServersStore())
+		assertRedacted(t, err, rec, true)
+	})
+
+	t.Run("body read error", func(t *testing.T) {
+		rec := report.CaptureSentry(t)
+		client := &http.Client{
+			Transport: &mockRoundTripper{
+				handler: func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       io.NopCloser(errReader("stream broke with secret " + authPass)),
+					}, nil
+				},
+			},
+		}
+
+		_, err := LoadConfigFromURL(context.Background(), client, "https://config.example.com/config.json", authUser, authPass, 1, testLogger(), NewDroppedServersStore())
+		assertRedacted(t, err, rec, true)
+	})
+}
