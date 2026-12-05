@@ -23,7 +23,7 @@ import (
 //   - GET /v1/healthcheck:
 //     Provides a JSON-formatted snapshot of the application's current health and readiness status.
 //     Handled by `app.healthcheckHandler`.
-//   - GET /metrics:
+//   - GET and HEAD /metrics:
 //     Exposes all Prometheus metrics collected by the application for scraping by Prometheus.
 //     Handled by a cached Prometheus handler (`middleware.NewCachedPromHandler`), which
 //     reduces collection overhead by caching exposition output for a configurable duration.
@@ -56,7 +56,9 @@ func (app *Application) Routes(ctx context.Context) http.Handler {
 	// http.MethodPost are constants which equate to the strings "GET" and "POST"
 	// respectively.
 	router.HandlerFunc(http.MethodGet, "/v1/healthcheck", app.healthcheckHandler)
-	router.Handler(http.MethodGet, "/metrics", middleware.NewCachedPromHandler(ctx, prometheus.DefaultGatherer, 10*time.Second, app.Logger))
+	metricsHandler := middleware.NewCachedPromHandler(ctx, prometheus.DefaultGatherer, 10*time.Second, app.Logger)
+	router.Handler(http.MethodGet, "/metrics", metricsHandler)
+	router.Handler(http.MethodHead, "/metrics", metricsHandler)
 
 	// The Investigation API exposes entity history, so its routes exist only
 	// when INVESTIGATION_API_TOKEN is set. Otherwise they return 404.
