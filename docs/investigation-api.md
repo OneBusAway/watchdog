@@ -517,7 +517,7 @@ The following cannot be established from the stored data. The API must not prese
 | `401 Unauthorized` | Missing or wrong bearer token. The response includes `WWW-Authenticate: Bearer realm="watchdog-investigation"`. |
 | `404 Not Found` | No resource for that URI, including an ID whose episode has expired under the 90-day retention. |
 | `405 Method Not Allowed` | Any method other than `GET`, `HEAD`, `OPTIONS`. Includes `Allow`. |
-| `406 Not Acceptable` | The `Accept` header allows neither `application/json` nor `*/*`. |
+| `406 Not Acceptable` | The most specific `Accept` media range matching `application/json` (`application/json`, `application/*`, or `*/*`) has `q=0`, or no range matches (equally specific ranges resolve to the highest `q`). |
 | `500 Internal Server Error` | Unexpected failure; reported to Sentry. |
 | `503 Service Unavailable` | The investigation database is disabled or was unavailable at startup (`Application.InvestigationDB` is nil), or the request's queries exceeded the 5-second timeout (D4). |
 
