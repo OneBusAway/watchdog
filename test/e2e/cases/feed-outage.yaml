@@ -65,6 +65,40 @@ steps:
           body:
             - {path: closed_at, "null": true}
 
+  - name: vehicle positions are empty
+    phase: vehicle-positions-empty
+    checks:
+      # A feed with no vehicles would close V1 as not_present_in_full_dataset.
+      # An empty body has no GTFS-RT header, so it must fail to decode instead.
+      - name: V1's episode stays open
+        get: "{v1_episode}"
+        stays_for_collections: 2
+        expect:
+          body:
+            - {path: closed_at, "null": true}
+
+  - name: vehicle positions are cut short
+    phase: vehicle-positions-truncated
+    checks:
+      - name: V1's episode stays open
+        get: "{v1_episode}"
+        stays_for_collections: 2
+        expect:
+          body:
+            - {path: closed_at, "null": true}
+
+  - name: vehicle positions are too slow
+    phase: vehicle-positions-slow
+    # Each fetch now runs until Watchdog gives up, after about 10 seconds.
+    collect_within: 45s
+    checks:
+      - name: V1's episode stays open
+        get: "{v1_episode}"
+        stays_for_collections: 2
+        expect:
+          body:
+            - {path: closed_at, "null": true}
+
   - name: OBA answers 503
     phase: oba-down
     checks:
