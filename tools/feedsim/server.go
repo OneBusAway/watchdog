@@ -43,6 +43,9 @@ type Simulator struct {
 	scenarios map[string]*Scenario
 	now       func() time.Time
 	logger    *slog.Logger
+	// consumer is the consumer configuration served at
+	// /_sim/consumer-config.json, or nil when feedsim serves none.
+	consumer *consumerConfig
 
 	mu     sync.Mutex
 	seq    int // numbers activations, for generated IDs

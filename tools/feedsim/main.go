@@ -17,6 +17,7 @@ import (
 func main() {
 	addr := flag.String("addr", ":8080", "address to listen on")
 	dir := flag.String("scenarios", "scenarios", "directory of scenario YAML files")
+	consumerPath := flag.String("consumer-config", "", "JSON array of a consumer's servers, served at /_sim/consumer-config.json without the scenarios whose phase sets configured: false")
 	flag.Parse()
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
@@ -25,11 +26,22 @@ func main() {
 		logger.Error("loading scenarios", "error", err)
 		os.Exit(1)
 	}
+	sim := NewSimulator(scenarios, logger)
+	if *consumerPath != "" {
+		sim.consumer, err = loadConsumerConfig(*consumerPath, scenarios)
+		if err != nil {
+			logger.Error("loading the consumer configuration", "error", err)
+			os.Exit(1)
+		}
+	} else if msg := needsConsumerConfig(scenarios); msg != "" {
+		logger.Error(msg + ", so feedsim needs -consumer-config")
+		os.Exit(1)
+	}
 	logger.Info("feedsim ready", "addr", *addr, "scenarios", sortedNames(scenarios))
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           NewSimulator(scenarios, logger),
+		Handler:           sim,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	if err := srv.ListenAndServe(); err != nil {
