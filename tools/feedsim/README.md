@@ -23,6 +23,8 @@ docker run -p 8080:8080 feedsim
 
 Open <http://localhost:8080/> to see every scenario and switch phases.
 
+`-consumer-config file.json` makes feedsim serve a consumer's list of servers, so a scenario can leave it during a run; see [Consumer configuration](#consumer-configuration).
+
 ## Feed URLs
 
 A request picks its scenario in one of two ways:
@@ -51,6 +53,7 @@ API keys and GTFS-RT auth headers are accepted and ignored.
 | `POST /_sim/scenarios/{name}/phase` with `{"phase": "faulty"}` | Switch phase |
 | `POST /_sim/scenarios/{name}/reset` | Back to the first phase, counters cleared |
 | `GET /_sim/scenarios/{name}/requests` | What the current activation has served; see [Waiting for requests](#waiting-for-requests) |
+| `GET /_sim/consumer-config.json` | The consumer configuration, without the scenarios whose phase sets `configured: false`; see [Consumer configuration](#consumer-configuration) |
 
 ```sh
 curl -X POST localhost:8080/_sim/scenarios/vehicle-anomalies/phase -d '{"phase":"faulty","activation_id":"run-1-faulty"}'
@@ -74,7 +77,7 @@ A resource stays `served` once any of its requests was served. Each one also kee
 
 A request is recorded against the activation that was current when it arrived. If the phase changes while it's in flight, it still counts for the old activation, since that's the data it carried.
 
-The resources are `vehicle_positions`, `trip_updates`, `static`, `oba_current_time`, `oba_metrics`, `oba_vehicles` and `oba_metadata`. Each OBA call is its own resource. The request counts in the scenario state still use the older endpoint names, with one `oba` count for every OBA call.
+The resources are `vehicle_positions`, `trip_updates`, `static`, `oba_current_time`, `oba_metrics`, `oba_vehicles`, `oba_metadata` and `consumer_config`. Each OBA call is its own resource. The request counts in the scenario state still use the older endpoint names, with one `oba` count for every OBA call.
 
 ### Waiting for requests
 
@@ -139,9 +142,12 @@ phases:
       unmatched_trips: [T2]
     faults:
       vehicle_positions: {status: 500}
+  - name: removed
+    configured: false              # optional: leave the scenario out of the consumer configuration
+    requires: [consumer_config]
 ```
 
-`requires` lists the resources a consumer has to fetch in a phase before a test can check it. Every phase needs one, set on the phase or inherited from the scenario, and feedsim refuses to start without it. Only resources a consumer fetches on every collection can be listed: `vehicle_positions`, `oba_current_time`, `oba_metrics` and `oba_vehicles`. The static feed and `oba_metadata` are fetched at startup and on refreshes, and Watchdog doesn't fetch trip updates, so waiting for them would never end. A phase that injects a fault requires the resource it breaks, since the error is what the consumer is meant to see.
+`requires` lists the resources a consumer has to fetch in a phase before a test can check it. Every phase needs one, set on the phase or inherited from the scenario, and feedsim refuses to start without it. Only resources a consumer fetches on every collection, or re-reads on a schedule, can be listed: `vehicle_positions`, `oba_current_time`, `oba_metrics`, `oba_vehicles` and `consumer_config`. The static feed and `oba_metadata` are fetched at startup and on refreshes, and Watchdog doesn't fetch trip updates, so waiting for them would never end. A phase that injects a fault requires the resource it breaks, since the error is what the consumer is meant to see.
 
 Vehicle fields a phase can change: `lat`, `lon`, `status` (`INCOMING_AT`, `STOPPED_AT`, `IN_TRANSIT_TO`), `stop`, `timestamp_offset` (negative for an old timestamp, positive for one in the future), `no_position` and `absent`.
 
@@ -160,6 +166,20 @@ Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 | `delay: 20s` | Wait before answering |
 | `header_timestamp_offset: -15m` | Shift the GTFS-RT header timestamp |
 
+## Consumer configuration
+
+A consumer that reads its list of servers from a URL, as Watchdog does with `--config-url`, has to handle a server leaving the list while it runs. To test that, start feedsim with `-consumer-config` and point the consumer at `/_sim/consumer-config.json`:
+
+```sh
+go run ./tools/feedsim -scenarios tools/feedsim/scenarios -consumer-config test/e2e/watchdog-config.json
+```
+
+The file is a JSON array of objects, one per server. feedsim serves it as it is, except that it leaves out every entry whose scenario's current phase sets `configured: false`. An entry belongs to the scenario its `oba_base_url` selects by hostname, as a feed request does. An entry without one, or whose hostname isn't a scenario, is always served.
+
+Each request is tracked as `consumer_config`, for every scenario's current activation, since the file describes all of them. A phase that sets `configured: false` can only require `consumer_config`: the consumer stops fetching a server it no longer has, so the configuration without it is the only thing to wait for.
+
+feedsim refuses to start without `-consumer-config` when a phase sets `configured: false` or requires `consumer_config`, since the phase would change nothing or wait forever.
+
 ## Included scenarios
 
 | Scenario | Phases |
@@ -170,6 +190,7 @@ Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 | `unmatched` | `healthy`, `reporting` (stops S2, S3, S4 and GHOST, trip T2), `cleared`, `unlisted` (the agency is left out of `metrics.json`) |
 | `feed-outage` | `healthy`, `incident` (V1 at 0,0, stop S2 unmatched), then the incident continues with `vehicle-positions-500`, `vehicle-positions-garbage`, `stale-header` and `oba-down` |
 | `vehicle-departures` | `healthy`, `faulty` (`invalid_coordinate`, `stopped_out_of_bounds`), `departed` (V1 leaves the feed, V3 leaves its stop while still out of bounds), `recovered` |
+| `config-removal` | `healthy`, `incident` (V1 at 0,0, stop S2 unmatched), `removed` (the incident continues, and the scenario leaves the consumer configuration), `restored` (back in the configuration, healthy). Needs `-consumer-config` |
 
 ## Scope
 

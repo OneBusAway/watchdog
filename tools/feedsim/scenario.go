@@ -122,6 +122,16 @@ type Phase struct {
 	Vehicles map[string]VehicleState `yaml:"vehicles"`
 	OBA      OBAState                `yaml:"oba"`
 	Faults   Faults                  `yaml:"faults"`
+	// Configured false leaves the scenario out of the consumer configuration
+	// feedsim serves, as if it had been removed from the consumer's list of
+	// servers; see consumerConfig. Nil means configured.
+	Configured *bool `yaml:"configured"`
+}
+
+// configured reports whether the consumer configuration lists the scenario
+// while this phase is active.
+func (p *Phase) configured() bool {
+	return p.Configured == nil || *p.Configured
 }
 
 // OBAState is what the fake OBA server reports in metrics.json.
@@ -285,6 +295,16 @@ func (s *Scenario) validate() error {
 		}
 		if err := checkRequires("phase "+p.Name+": requires", p.Requires); err != nil {
 			return err
+		}
+		// A consumer stops fetching a scenario it no longer has in its
+		// configuration, so the configuration is the only thing it can still
+		// be waited for.
+		if !p.configured() {
+			for _, r := range p.Requires {
+				if r != resConsumerConfig {
+					return fmt.Errorf("phase %s: requires %q, but the phase sets configured: false, so a consumer stops fetching it; require only %s", p.Name, r, resConsumerConfig)
+				}
+			}
 		}
 	}
 	return nil

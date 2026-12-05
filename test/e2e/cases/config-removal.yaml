@@ -1,0 +1,97 @@
+name: Episodes close when their server leaves the configuration
+scenario: config-removal
+# When a server leaves Watchdog's configuration, no later response from it can
+# close what it left open, so Watchdog closes it on the configuration refresh:
+# vehicle anomalies as feed_removed and unmatched stops as agency_removed.
+# removed keeps the incident's data, so the episodes can only close because
+# the server left, not because the data recovered.
+#
+# Watchdog re-reads its configuration every minute, so the steps that change
+# it wait up to 90 seconds for Watchdog to fetch it.
+steps:
+  - name: healthy
+    phase: healthy
+    checks:
+      - name: the server is configured
+        get: /v1/servers/{server_id}
+        expect:
+          body:
+            - {path: configured, equals: true}
+      - name: no vehicle anomaly is open
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}
+      - name: no unmatched stop is open
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}
+
+  - name: incident
+    phase: incident
+    checks:
+      - name: V1 at 0,0 opens an invalid_coordinate episode
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items, contains: {vehicle_id: V1, anomaly_type: invalid_coordinate}}
+        save:
+          v1_episode: items.0.links.self
+      - name: S2 opens an unmatched-stop episode
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.stop_id, equals: S2}
+        save:
+          s2_episode: items.0.links.self
+
+  - name: removed
+    phase: removed
+    collect_within: 90s
+    checks:
+      - name: the server is no longer configured
+        get: /v1/servers/{server_id}
+        expect:
+          body:
+            - {path: configured, equals: false}
+      - name: V1's episode closes as feed_removed
+        get: "{v1_episode}"
+        expect:
+          body:
+            - {path: closed_at, not_null: true}
+            - {path: close_reason, equals: feed_removed}
+      - name: S2's episode closes as agency_removed
+        get: "{s2_episode}"
+        expect:
+          body:
+            - {path: closed_at, not_null: true}
+            - {path: close_reason, equals: agency_removed}
+
+  - name: restored
+    phase: restored
+    collect_within: 90s
+    checks:
+      - name: the server is configured again
+        get: /v1/servers/{server_id}
+        expect:
+          body:
+            - {path: configured, equals: true}
+      - name: nothing reopens
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        stays_for_collections: 3
+        expect:
+          body:
+            - {path: items, count: 0}
+      - name: no unmatched stop reopens
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}
+      - name: V1's episode keeps its close reason
+        get: "{v1_episode}"
+        expect:
+          body:
+            - {path: close_reason, equals: feed_removed}

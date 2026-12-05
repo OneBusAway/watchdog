@@ -318,12 +318,22 @@ func parseCollectWithin(step Step) (time.Duration, error) {
 // phase's data, but not that it has processed it. Watchdog doesn't start a
 // collection before the last one has finished, so once the second one has
 // fetched, the first has closed whatever it was going to close.
+//
+// Each wait gets the case's longest collection timeout. A phase that needs
+// longer than the default to be fetched, such as one that takes the scenario
+// out of Watchdog's configuration, can take as long to undo.
 func (r *runner) cleanUp() {
+	timeout := defaultCollectWithin
+	for _, step := range r.c.Steps {
+		if d, err := parseCollectWithin(step); err == nil && d > timeout {
+			timeout = d
+		}
+	}
 	for i := 1; i <= 2; i++ {
 		label := fmt.Sprintf("cleanup %d of 2", i)
 		id := r.newActivationID(label)
 		r.control("reset", "", id)
-		if !r.waitCollected(label, id, defaultCollectWithin) {
+		if !r.waitCollected(label, id, timeout) {
 			// Report it even for a pending case, since it can make the
 			// next case fail.
 			msg := r.fail[len(r.fail)-1]
@@ -984,9 +994,20 @@ var pollClient = &http.Client{Timeout: pollWait + requestTimeout}
 // fetches is how many times Watchdog has fetched the phase: the request count
 // of the required resource it fetched least. One collection fetches every
 // required resource once.
+//
+// Watchdog's configuration is left out when the phase requires feeds too.
+// Watchdog re-reads it once a minute, not on every collection, so counting it
+// would make a collection look twelve times slower than it is.
+// configResource is feedsim's resource for Watchdog's configuration, which
+// the stack serves from feedsim; see the config-removal case.
+const configResource = "consumer_config"
+
 func fetches(st collectionStatus) int {
 	n := -1
 	for _, name := range st.Requires {
+		if name == configResource && len(st.Requires) > 1 {
+			continue
+		}
 		if c := st.Resources[name].Requests; n < 0 || c < n {
 			n = c
 		}
