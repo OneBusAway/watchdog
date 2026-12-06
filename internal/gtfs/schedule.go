@@ -179,6 +179,19 @@ func (s *ScheduleStore) Expired(serverKey string, now time.Time) bool {
 	return ok && today > latest
 }
 
+// SetExpiredForTest sets an expired schedule snapshot for serverKey in tests.
+func (s *ScheduleStore) SetExpiredForTest(serverKey string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.data[serverKey] = scheduleState{
+		snapshot: &ScheduleSnapshot{
+			timezone: time.UTC,
+			complete: true,
+			services: []scheduleService{{end: 20200101}},
+		},
+	}
+}
+
 // agencyDateAndLatestService returns now's agency-local date and the latest
 // date the retained complete schedule covers, both as YYYYMMDD numbers.
 func (s *ScheduleStore) agencyDateAndLatestService(serverKey string, now time.Time) (today, latest int, ok bool) {

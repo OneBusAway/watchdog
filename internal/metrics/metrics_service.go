@@ -261,6 +261,22 @@ func (ms *MetricsService) RetireVehicleAttributionDiagnostics(server models.ObaS
 	GtfsRtUnattributedVehicleCandidateAssociations.DeletePartialMatch(labels)
 }
 
+// RetireServerDataQualityCatchAll deletes the server-scoped catch-all data-quality
+// gauge series (agency_id="") for a server when the vehicle pass is skipped.
+func (ms *MetricsService) RetireServerDataQualityCatchAll(server models.ObaServer) {
+	labels := prometheus.Labels{
+		"server_url": utils.SanitizeServerURL(server.ObaBaseURL),
+		"agency_id":  "",
+	}
+	for _, vec := range []*prometheus.GaugeVec{
+		InvalidVehicleCoordinatesGauge,
+		StoppedOutOfBoundsVehiclesGauge,
+		InvalidVehicleTimestampsGauge,
+	} {
+		vec.DeletePartialMatch(labels)
+	}
+}
+
 func (ms *MetricsService) CheckBundleExpiration(currentTime time.Time, server models.ObaServer) (int, int, error) {
 	return checkBundleExpiration(ms.StaticStore, currentTime, server)
 }

@@ -403,6 +403,7 @@ func (app *Application) collectForServerScope(ctx, campaignCtx context.Context, 
 	// filtered to one configured agency.
 	if len(reportedAgencyEntries) == 0 {
 		app.MetricsService.RetireVehicleAttributionDiagnostics(server)
+		app.MetricsService.RetireServerDataQualityCatchAll(server)
 		// No agency is reported, but the response is authoritative: record
 		// it so history closes the open episodes of agencies OBA stopped
 		// listing instead of leaving them open for good (#438).
@@ -514,6 +515,8 @@ agencyLaunch:
 		for _, entry := range reportedAgencyEntries {
 			app.MetricsService.RetireStaticDerivedVehicleSeries(entry)
 		}
+		app.MetricsService.RetireVehicleAttributionDiagnostics(server)
+		app.MetricsService.RetireServerDataQualityCatchAll(server)
 		return
 	}
 	app.collectVehicleMetrics(ctx, server, reportedAgencyEntries)
