@@ -754,6 +754,86 @@ func TestCalendarDatesOnlyRemovalDoesNotExtendCoverage(t *testing.T) {
 	}
 }
 
+// TestNextServiceEndDateSkipsFinishedServices covers #538: services whose
+// last service date has passed must not pull the next end date into the past
+// while the bundle still has service.
+func TestNextServiceEndDateSkipsFinishedServices(t *testing.T) {
+	feed := basicScheduleFiles("America/Los_Angeles", "12:00:00", "13:00:00")
+	// WK runs all year, EV is a one-day calendar.txt service (an event day),
+	// SP is a one-day special in calendar_dates.txt, and RM is a dates-only
+	// service whose trailing removal is not a service day.
+	feed["calendar.txt"] = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" +
+		"WK,1,1,1,1,1,1,1,20260101,20261231\n" +
+		"EV,0,0,0,0,0,0,1,20261108,20261108\n"
+	feed["calendar_dates.txt"] = "service_id,date,exception_type\n" +
+		"SP,20261030,1\n" +
+		"RM,20261115,1\nRM,20261130,2\n"
+	feed["trips.txt"] = "route_id,service_id,trip_id\nR,WK,T\nR,EV,T2\nR,SP,T3\nR,RM,T4\n"
+	feed["stop_times.txt"] = "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n" +
+		"T,12:00:00,12:00:00,S1,1\nT,13:00:00,13:00:00,S2,2\n" +
+		"T2,12:00:00,12:00:00,S1,1\nT2,13:00:00,13:00:00,S2,2\n" +
+		"T3,12:00:00,12:00:00,S1,1\nT3,13:00:00,13:00:00,S2,2\n" +
+		"T4,12:00:00,12:00:00,S1,1\nT4,13:00:00,13:00:00,S2,2\n"
+	server := scheduleServer("A", "https://next-end.zip")
+	snapshots, err := compileSchedules(server, downloadedStaticFeed{url: server.GtfsStaticFeeds[0], data: makeScheduleZip(t, feed)})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	store := NewScheduleStore()
+	store.Replace(server, snapshots)
+	location, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		now  time.Time
+		want time.Time
+	}{
+		{"before any service ends", time.Date(2026, 10, 1, 19, 0, 0, 0, time.UTC), time.Date(2026, 10, 30, 0, 0, 0, 0, location)},
+		{"finished special is skipped", time.Date(2026, 11, 1, 19, 0, 0, 0, time.UTC), time.Date(2026, 11, 8, 0, 0, 0, 0, location)},
+		// 05:00 UTC on 2026-11-09 is still 2026-11-08 in Los Angeles.
+		{"last day counts in agency time", time.Date(2026, 11, 9, 5, 0, 0, 0, time.UTC), time.Date(2026, 11, 8, 0, 0, 0, 0, location)},
+		{"one-day calendar service is skipped after its day", time.Date(2026, 11, 10, 19, 0, 0, 0, time.UTC), time.Date(2026, 11, 15, 0, 0, 0, 0, location)},
+		{"trailing removal is not a service day", time.Date(2026, 11, 20, 19, 0, 0, 0, time.UTC), time.Date(2026, 12, 31, 0, 0, 0, 0, location)},
+		{"every service finished", time.Date(2027, 1, 5, 19, 0, 0, 0, time.UTC), time.Date(2026, 12, 31, 0, 0, 0, 0, location)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := store.NextServiceEndDate(server.ServerKey(), tc.now)
+			if !ok || !got.Equal(tc.want) {
+				t.Fatalf("next service end = %s (ok=%t), want %s", got, ok, tc.want)
+			}
+		})
+	}
+
+	if _, ok := store.NextServiceEndDate("unknown", time.Now()); ok {
+		t.Fatal("an unknown server key reported a next service end date")
+	}
+}
+
+// TestNextServiceEndDateFixture checks the testdata bundle at the time
+// TestCheckBundleExpiration uses. Its earliest calendar end is 2024-11-22, but
+// services still run on 2025-01-12, the soonest ending one being a one-day
+// special on that date.
+func TestNextServiceEndDateFixture(t *testing.T) {
+	server := scheduleServer("40", "https://fixture.zip")
+	snapshots, err := compileSchedules(server, downloadedStaticFeed{url: server.GtfsStaticFeeds[0], data: readFixture(t, "gtfs.zip")})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	store := NewScheduleStore()
+	store.Replace(server, snapshots)
+	location, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := store.NextServiceEndDate(server.ServerKey(), time.Date(2025, 1, 12, 20, 16, 38, 0, time.UTC))
+	if want := time.Date(2025, 1, 12, 0, 0, 0, 0, location); !ok || !got.Equal(want) {
+		t.Fatalf("next service end = %s (ok=%t), want %s", got, ok, want)
+	}
+}
+
 // TestCalendarServiceKeepsEndDate checks that a calendar.txt service still
 // covers dates up to its end_date.
 func TestCalendarServiceKeepsEndDate(t *testing.T) {

@@ -18,6 +18,10 @@ import (
 // and then computes the number of days remaining until both the earliest and latest service
 // end dates based on the provided current time.
 //
+// The earliest end date skips services whose last service date has already
+// passed, so a finished one-day special does not make it negative while the
+// bundle still has service. The latest end date is when the bundle runs out.
+//
 // Parameters:
 //   - staticStore: a pointer to StaticStore that holds GTFS data for multiple servers.
 //   - currentTime: the current time used to calculate the expiration durations (converted to UTC).
@@ -46,10 +50,16 @@ func checkBundleExpiration(staticStore *gtfs.StaticStore, currentTime time.Time,
 		})
 		return 0, 0, err
 	}
-	earliestEndDate, latestEndDate, hasScheduleRange := staticStore.ScheduleStore().ServiceDateRange(server.ServerKey())
+	scheduleStore := staticStore.ScheduleStore()
+	earliestEndDate, latestEndDate, hasScheduleRange := scheduleStore.ServiceDateRange(server.ServerKey())
 	var err error
-	if !hasScheduleRange {
-		earliestEndDate, latestEndDate, err = gtfs.GetEarliestAndLatestServiceDates(staticData)
+	if hasScheduleRange {
+		earliestEndDate = latestEndDate
+		if nextEndDate, ok := scheduleStore.NextServiceEndDate(server.ServerKey(), currentTime); ok {
+			earliestEndDate = nextEndDate
+		}
+	} else {
+		earliestEndDate, latestEndDate, err = gtfs.GetEarliestAndLatestServiceDates(staticData, currentTime)
 	}
 
 	if err != nil {

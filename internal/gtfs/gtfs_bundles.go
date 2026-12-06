@@ -837,28 +837,28 @@ func getStopLocationsByIDs(serverKey string, stopIDs []string, staticStore *Stat
 }
 
 // getEarliestAndLatestServiceDates returns the earliest and latest service end dates
-// from the GTFS static data's calendar entries.
+// from the GTFS static data's calendar entries. It is the fallback for bundles
+// without a compiled schedule.
 //
 // This is used as a workaround because the GTFS library does not currently support
 // parsing `feed_info.txt`, which usually provides feed start/end dates.
 //
-// Instead, this function infers expiration information by scanning all `calendar.txt`
-// entries (i.e., service periods), and returns the minimum and maximum `EndDate` values.
+// The latest date is the maximum `EndDate` or added date of any service. The
+// earliest date is the soonest last service date among services that still run
+// on or after now's date in the bundle's timezone, as in
+// ScheduleStore.NextServiceEndDate, or the last service date when none does.
 //
 // Returns an error if no services are found in the bundle.
-func getEarliestAndLatestServiceDates(staticData *models.StaticData) (earliestEndDate, latestEndDate time.Time, err error) {
+func getEarliestAndLatestServiceDates(staticData *models.StaticData, now time.Time) (earliestEndDate, latestEndDate time.Time, err error) {
 	if staticData == nil {
 		return time.Time{}, time.Time{}, fmt.Errorf("static data is nil")
 	}
 	if len(staticData.Services) == 0 {
 		return time.Time{}, time.Time{}, fmt.Errorf("no services found in static data")
 	}
-	earliestEndDate = staticData.Services[0].EndDate
 	latestEndDate = staticData.Services[0].EndDate
+	var nextEndDate, lastEndDate time.Time
 	for _, service := range staticData.Services {
-		if service.EndDate.Before(earliestEndDate) {
-			earliestEndDate = service.EndDate
-		}
 		if service.EndDate.After(latestEndDate) {
 			latestEndDate = service.EndDate
 		}
@@ -867,8 +867,51 @@ func getEarliestAndLatestServiceDates(staticData *models.StaticData) (earliestEn
 				latestEndDate = addedDate
 			}
 		}
+
+		last := lastServiceDay(service)
+		if last.IsZero() {
+			continue
+		}
+		if last.After(lastEndDate) {
+			lastEndDate = last
+		}
+		if !last.Before(startOfDay(now, last.Location())) && (nextEndDate.IsZero() || last.Before(nextEndDate)) {
+			nextEndDate = last
+		}
+	}
+	switch {
+	case !nextEndDate.IsZero():
+		earliestEndDate = nextEndDate
+	case !lastEndDate.IsZero():
+		earliestEndDate = lastEndDate
+	default:
+		earliestEndDate = latestEndDate
 	}
 	return earliestEndDate, latestEndDate, nil
+}
+
+// lastServiceDay returns the last date a parsed service runs on, or the zero
+// time when it has none. The GTFS library does not mark services defined only
+// in calendar_dates.txt, and it extends a service's EndDate to its removed
+// dates too, so a service with no regular weekdays runs only on its added dates.
+func lastServiceDay(service remoteGtfs.Service) time.Time {
+	var last time.Time
+	if service.Monday || service.Tuesday || service.Wednesday || service.Thursday ||
+		service.Friday || service.Saturday || service.Sunday {
+		last = service.EndDate
+	}
+	for _, addedDate := range service.AddedDates {
+		if addedDate.After(last) {
+			last = addedDate
+		}
+	}
+	return last
+}
+
+// startOfDay returns midnight of t's date in location.
+func startOfDay(t time.Time, location *time.Location) time.Time {
+	year, month, day := t.In(location).Date()
+	return time.Date(year, month, day, 0, 0, 0, 0, location)
 }
 
 // fetchAndStoreGTFSRTFeed publishes one upstream-merged realtime snapshot per
