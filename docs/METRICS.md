@@ -68,7 +68,7 @@ Recording history never stops collection: a failed write is logged, reported to 
 | Metric Name                                  | Type  | Labels      | Unit | Description                                     |
 | -------------------------------------------- | ----- | ----------- | ---- | ----------------------------------------------- |
 | `gtfs_bundle_days_until_earliest_expiration` | Gauge | `agency_id`, `agency_name`, `server_name`, `server_url` | days | Days until the earliest GTFS bundle expiration. |
-| `gtfs_bundle_days_until_latest_expiration`   | Gauge | `agency_id`, `agency_name`, `server_name`, `server_url` | days | Days until the latest GTFS bundle expiration.   |
+| `gtfs_bundle_days_until_latest_expiration`   | Gauge | `agency_id`, `agency_name`, `server_name`, `server_url` | days | Days until the latest GTFS bundle expiration: the last date any service in the bundle covers. `GTFSBundleExpiringSoon` alerts on it. |
 | `gtfs_bundle_last_fetched_timestamp_seconds` | Gauge | `agency_id`, `agency_name`, `server_name`, `server_url` | unix_timestamp | When Watchdog last downloaded the server's GTFS static feed and stored its scoped snapshot. |
 | `gtfs_static_feed_agency_mapping_info` | Gauge | `feed_url`, `agency_id`, `agency_name`, `server_name`, `server_url` | presence | Always 1. One series for each relationship proven from that source feed while it is parsed. It is not crossed with the server's OBA-reported agency set. |
 | `gtfs_static_feed_agency_mapping_failure` | Gauge | `feed_url`, `server_name`, `server_url`, `reason` | presence | Always 1 when a successfully parsed source feed cannot be fully mapped. `reason` is bounded to `missing_agency`, `ambiguous_agency`, or `unknown_agency`. |
@@ -103,9 +103,10 @@ Static primary-ID collisions use `stage="parse"` and `reason="duplicate_id"`. Th
 - **Conservative recovery:** Watchdog never edits configuration or permanently blacklists a feed. Invalid URLs and authentication failures enter conservative mode immediately, and identical invalid archive, agency-discovery, or schedule content does so after three identical content hashes; these two rules apply in any campaign. 404/410 enter conservative mode after one failed fallback campaign, and network, 408/5xx, and unknown failures after seven; only fallback campaigns count toward these. Once a feed is conservative, every campaign ends after its first failed attempt, so a fallback download gives it a single try. A successful attempt clears the state and resumes a complete campaign immediately.
 - **Current versus usable:** An unexpired retained snapshot can be usable while non-current. It becomes unusable on the agency-local date after its latest service end date. An expired bundle, or a backend still serving the bundle Watchdog replaced, also reports `gtfs_schedule_available` 0 and withholds the vehicle-pass series, and Sentry receives one `fatal` event tagged with its cause (`no_newer_bundle`, `feed_unreachable`, `refresh_failing`, `backend_stale` or `feed_not_checked`; see `docs/FRESHNESS.md`). Gate current static-derived views on `gtfs_static_bundle_current`; show `usable == 1, current == 0` only as retained stale context.
 - **Spec reference:** GTFS [calendar.txt](https://gtfs.org/documentation/schedule/reference/#calendartxt) and GTFS [calendar_dates.txt](https://gtfs.org/documentation/schedule/reference/#calendar_datestxt) define service date ranges but do **not** mandate minimum lead time.
-- **Example alert:**
+- **Example alert** (`GTFSBundleExpiringSoon` in `prometheus/rules/operational.yml`):
 ```promql
-    gtfs_bundle_days_until_earliest_expiration < 3
+    (gtfs_bundle_days_until_latest_expiration < 3)
+    and on (agency_id, server_url) (gtfs_static_bundle_current == 1)
 ```
 ---
 ## 3. Tracked Agencies
