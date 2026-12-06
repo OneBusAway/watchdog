@@ -1,0 +1,86 @@
+name: A static bundle change during a run gives a new version and new static context
+scenario: static-change
+# metadata.json reports the hash of the bundle each phase serves. Watchdog
+# compares it with its own copy on every collection, and once the new hash
+# has held for 90 seconds over at least three collections, it downloads and
+# publishes the new bundle. So the checks for a new version wait up to 180
+# seconds.
+#
+# cleared takes GHOST out of the bundle again and waits for that version too,
+# so the next run starts with a bundle without GHOST.
+steps:
+  - name: healthy
+    phase: healthy
+    checks:
+      - name: no unmatched stop is open
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 0}
+
+  - name: reporting
+    phase: reporting
+    checks:
+      - name: GHOST opens an unmatched-stop episode
+        get: /v1/unmatched-stop-episodes?server_id={server_id}&status=open
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.stop_id, equals: GHOST}
+        save:
+          ghost_episode: items.0.links.self
+      - name: GHOST isn't in Watchdog's static GTFS
+        get: "{ghost_episode}/static-contexts"
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.static_stop_found, equals: false}
+
+  - name: ghost-added
+    phase: ghost-added
+    checks:
+      - name: Watchdog publishes a new static version
+        get: /v1/gtfs-static-versions?server_id={server_id}&published_from={now}&published_to={hour_ahead}
+        within: 180s
+        expect:
+          body:
+            - {path: items, count: 1}
+        save:
+          ghost_version: items.0.links.self
+      - name: the new version comes from the scenario's static feed
+        get: "{ghost_version}"
+        expect:
+          body:
+            - {path: sources, count: 1}
+            - {path: sources.0.normalized_source_url, equals: "{base_url}/gtfs.zip"}
+      - name: GHOST's episode gets a static context from the new version
+        get: "{ghost_episode}/static-contexts"
+        expect:
+          body:
+            - {path: items, count: 2}
+            - {path: items.0.static_stop_found, equals: false}
+            - {path: items.0.applies_until, not_null: true}
+            - {path: items.1.static_stop_found, equals: true}
+            - {path: items.1.stop_name, equals: Ghost Stop}
+            - {path: items.1.applies_until, "null": true}
+            - {path: items.1.links.gtfs_static_version, equals: "{ghost_version}"}
+      - name: the episode stays open
+        get: "{ghost_episode}"
+        expect:
+          body:
+            - {path: closed_at, "null": true}
+
+  - name: cleared
+    phase: cleared
+    checks:
+      - name: GHOST closes as not_reported
+        get: "{ghost_episode}"
+        expect:
+          body:
+            - {path: close_reason, equals: not_reported}
+      - name: Watchdog publishes the bundle without GHOST
+        get: /v1/gtfs-static-versions?server_id={server_id}&published_from={now}&published_to={hour_ahead}
+        within: 180s
+        expect:
+          body:
+            - {path: items, count: 1}

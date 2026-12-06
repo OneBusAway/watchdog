@@ -43,10 +43,11 @@ The last response of every check is saved in `test/e2e/out/{case}/`, which is gi
 | `vehicle-anomalies` | `vehicle-anomalies` | E06, E07, E21–E29, E33, E41. All four anomaly types open, then close with the matching reason |
 | `unmatched-stops` | `unmatched` | E08–E10, E14–E16, E20, E38, E41. Three stops in the static bundle, two of them in one cluster, and one not in it |
 | `agency-mode` | `agency-mode` | E14, E15, E24–E26. The only scenario Watchdog collects in agency mode, with `agency_id` in its configuration. Every other scenario is configured without it, so Watchdog collects it in server mode. A vehicle anomaly and an unmatched stop open and close, attributed to the configured agency |
-| `feed-outage` | `feed-outage` | E14, E15, E24, E25. A vehicle anomaly and an unmatched stop stay open while the vehicle positions feed answers 500 or garbage and while OBA answers 503, then close after recovery |
+| `feed-outage` | `feed-outage` | E14, E15, E24, E25. A vehicle anomaly and an unmatched stop stay open while the vehicle positions feed answers 500 or garbage, while OBA answers 503, and while the feed header is 15 minutes old, then close after recovery. A stale header opens no `stale_source_timestamp` episode, since Watchdog judges staleness from each vehicle's own timestamp |
 | `unmatched-stops-unlisted` | `unmatched` | E14, E15, E20, E41. When OBA stops listing the agency in `metrics.json`, its open unmatched stops close as `agency_unlisted`, against the last response that listed it |
 | `unmatched-trips` | `unmatched` | E11, E17. Pending [#157](https://github.com/OneBusAway/watchdog/issues/157): Watchdog does not record unmatched trips yet |
 | `config-removal` | `config-removal` | E03, E14, E15, E24, E25. When the scenario leaves Watchdog's configuration, its open vehicle anomaly closes as `feed_removed` and its open unmatched stop as `agency_removed`. When it comes back, nothing reopens. Its steps wait up to 90 seconds, since Watchdog re-reads its configuration every minute |
+| `static-change` | `static-change` | E14–E16, E34, E35. GHOST opens as unmatched with `static_stop_found: false`. When the static GTFS adds it, Watchdog publishes a new static version and GHOST's episode gets a static context from it with `static_stop_found: true`. When GHOST is taken out again, Watchdog publishes another version, so the next run starts without it. Watchdog downloads a changed bundle once its hash has held for 90 seconds, so the version checks wait up to 180 seconds |
 | `vehicle-departures` | `vehicle-departures` | E24–E26. An episode closes as `not_present_in_full_dataset` when its vehicle leaves the feed, and as `no_longer_stopped_at_stop` when the vehicle leaves its stop while still outside the bounding box |
 
 Cases on different scenarios run in parallel. Cases that share a scenario run one at a time.
@@ -59,6 +60,7 @@ A new scenario needs a hostname alias for feedsim in `docker-compose.yml` and an
 name: Vehicle anomaly episodes open on a fault and close on recovery
 scenario: vehicle-anomalies        # the feedsim scenario this case drives
 pending: "OneBusAway/watchdog#157" # optional: failures are skipped; a pass is an error
+independent_steps: false           # optional: true keeps running the later steps after a failing step; see below
 steps:
   - name: faulty
     phase: faulty                  # feedsim phase to switch to before the checks; see below
@@ -90,7 +92,9 @@ Collection only proves that Watchdog received the data. The checks still retry u
 
 - A check that uses a value a failed check should have saved is skipped, since it could only fail too. Checks that don't depend on the failure still run.
 - After a step with a failure, the case stops. Later steps build on earlier ones, through saved values and because a recovered phase checks what the faulty phase opened. They're listed as not run.
-- A case that stops early resets its scenario to the first phase and waits for two collections, so the episodes its last phase opened are closed before the next case on the scenario starts. Without that, the next case would see them close during its own time window.
+- A case whose steps don't build on each other can set `independent_steps: true`, and its later steps still run after a failing step. Checks that use a value a failed check should have saved are still skipped. `api-basics` sets it, since each of its steps checks another part of the API on the same healthy phase. Leave it out for a case that moves through phases.
+- If feedsim fails to switch a phase, the error is recorded as a failure of that step and the case stops, even with `independent_steps`, since the next steps need feedsim too. The report still lists every failure from before it.
+- A case that stops early, or a case with `independent_steps` that had a failing step, resets its scenario to the first phase and waits for two collections, so the episodes its last phase opened are closed before the next case on the scenario starts. Without that, the next case would see them close during its own time window.
 - Other cases keep running.
 
 The report lists the failures first, then what was skipped and what was not run.
@@ -142,4 +146,3 @@ Watchdog keeps history between runs until `make e2e-down`. To stay independent o
 ## Notes
 
 - Watchdog writes to the database only on a tick where an episode opens, changes or closes. A healthy agency therefore has no vehicles, vehicle-position endpoints or responses in the API.
-- The image's `HEALTHCHECK` uses `wget --spider`, which sends `HEAD`, and `/v1/healthcheck` answers `HEAD` with `405`. This stack's compose file overrides the check to use `GET`.

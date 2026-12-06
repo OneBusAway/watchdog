@@ -20,9 +20,10 @@ import (
 //   - ctx: Carries deadlines/cancellation and is passed to the cached Prometheus handler.
 //
 // Registered Routes:
-//   - GET /v1/healthcheck:
+//   - GET and HEAD /v1/healthcheck:
 //     Provides a JSON-formatted snapshot of the application's current health and readiness status.
-//     Handled by `app.healthcheckHandler`.
+//     Handled by `app.healthcheckHandler`. HEAD answers with the same status, so the Dockerfile's
+//     `wget --spider` HEALTHCHECK and other HEAD probes see readiness the way GET does.
 //   - GET and HEAD /metrics:
 //     Exposes all Prometheus metrics collected by the application for scraping by Prometheus.
 //     Handled by a cached Prometheus handler (`middleware.NewCachedPromHandler`), which
@@ -56,6 +57,7 @@ func (app *Application) Routes(ctx context.Context) http.Handler {
 	// http.MethodPost are constants which equate to the strings "GET" and "POST"
 	// respectively.
 	router.HandlerFunc(http.MethodGet, "/v1/healthcheck", app.healthcheckHandler)
+	router.HandlerFunc(http.MethodHead, "/v1/healthcheck", app.healthcheckHandler)
 	metricsHandler := middleware.NewCachedPromHandler(ctx, prometheus.DefaultGatherer, 10*time.Second, app.Logger)
 	router.Handler(http.MethodGet, "/metrics", metricsHandler)
 	router.Handler(http.MethodHead, "/metrics", metricsHandler)

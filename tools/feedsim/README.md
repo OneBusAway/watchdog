@@ -40,7 +40,7 @@ A request picks its scenario in one of two ways:
 | `/api/where/current-time.json` | OBA current time |
 | `/api/where/metrics.json` | OBA metrics, with the phase's unmatched stops and trips |
 | `/api/where/vehicles-for-agency/{id}.json` | OBA vehicle list |
-| `/api/v2/metadata.json` | `404`, like a backend without static-hash metadata |
+| `/api/v2/metadata.json` | `staticGtfsHash`: the SHA-256 of the `gtfs.zip` the current phase serves; see [Static bundle changes](#static-bundle-changes) |
 
 API keys and GTFS-RT auth headers are accepted and ignored.
 
@@ -142,6 +142,8 @@ phases:
       unmatched_trips: [T2]
     faults:
       vehicle_positions: {status: 500}
+    static_stops:                  # optional: stops this phase adds to the static GTFS
+      - {id: GHOST, name: Ghost Stop, lat: 47.607, lon: -122.337}
   - name: removed
     configured: false              # optional: leave the scenario out of the consumer configuration
     requires: [consumer_config]
@@ -180,6 +182,12 @@ Each request is tracked as `consumer_config`, for every scenario's current activ
 
 feedsim refuses to start without `-consumer-config` when a phase sets `configured: false` or requires `consumer_config`, since the phase would change nothing or wait forever.
 
+## Static bundle changes
+
+A phase can add stops to the scenario's static GTFS with `static_stops`. Switching to it changes the zip and the hash `metadata.json` reports, so a consumer that compares that hash with its own copy, as Watchdog does, downloads the new bundle. A stop in `static_stops` must not already be in the scenario.
+
+Every change of bundle, in either direction, gets a hash the consumer hasn't seen. A consumer such as Watchdog treats a backend that goes back to a hash it has replaced as behind, and keeps its newer bundle. So feedsim counts the changes of each scenario's bundle, and once that count is past zero, writes it into `feed_version`. A phase with the same `static_stops` as the one before keeps the bundle as it is, and a scenario without `static_stops` always serves the same bytes on the same day.
+
 ## Included scenarios
 
 | Scenario | Phases |
@@ -191,6 +199,7 @@ feedsim refuses to start without `-consumer-config` when a phase sets `configure
 | `feed-outage` | `healthy`, `incident` (V1 at 0,0, stop S2 unmatched), then the incident continues with `vehicle-positions-500`, `vehicle-positions-garbage`, `stale-header` and `oba-down` |
 | `vehicle-departures` | `healthy`, `faulty` (`invalid_coordinate`, `stopped_out_of_bounds`), `departed` (V1 leaves the feed, V3 leaves its stop while still out of bounds), `recovered` |
 | `config-removal` | `healthy`, `incident` (V1 at 0,0, stop S2 unmatched), `removed` (the incident continues, and the scenario leaves the consumer configuration), `restored` (back in the configuration, healthy). Needs `-consumer-config` |
+| `static-change` | `healthy`, `reporting` (stop GHOST unmatched, not in the static GTFS), `ghost-added` (GHOST still reported, and the static GTFS adds it), `cleared` (GHOST no longer reported, and the static GTFS is back to the scenario's stops) |
 
 ## Scope
 

@@ -62,12 +62,12 @@ var ObaApiStatus = tracked(promauto.NewGaugeVec(
 var (
 	BundleEarliestExpirationGauge = tracked(promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "gtfs_bundle_days_until_earliest_expiration",
-		Help: "Number of days until the earliest GTFS bundle expiration",
+		Help: "Number of days until the soonest last run date among services that still run today or later",
 	}, []string{"agency_id", "agency_name", "server_name", "server_url"}))
 
 	BundleLatestExpirationGauge = tracked(promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "gtfs_bundle_days_until_latest_expiration",
-		Help: "Number of days until the latest GTFS bundle expiration",
+		Help: "Number of days until the last date any service in the GTFS bundle runs",
 	}, []string{"agency_id", "agency_name", "server_name", "server_url"}))
 )
 

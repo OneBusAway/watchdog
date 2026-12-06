@@ -126,6 +126,9 @@ func (s *ScheduleStore) Replace(server models.ObaServer, snapshots map[string]*S
 		}
 	}
 	for key, snapshot := range snapshots {
+		if server.IsServerScoped() && s.preserved(key) {
+			continue
+		}
 		s.data[key] = scheduleState{snapshot: snapshot, available: snapshot != nil && snapshot.complete}
 	}
 }
@@ -199,6 +202,65 @@ func (s *ScheduleStore) agencyDateAndLatestService(serverKey string, now time.Ti
 		return 0, 0, false
 	}
 	return dateNumber(now.In(state.snapshot.timezone)), latest, true
+}
+
+// lastRunDate returns the last date a service actually runs on as a YYYYMMDD
+// number, or 0 when it never runs. That is its latest added date or the last
+// date up to its end that falls on one of its weekdays and is not removed,
+// whichever is later. A dates-only service, or a calendar.txt row with no
+// weekdays, runs only on its added dates.
+func lastRunDate(service scheduleService) int {
+	last := 0
+	if len(service.added) > 0 {
+		last = service.added[len(service.added)-1]
+	}
+	if service.datesOnly || service.weekdays == 0 {
+		return last
+	}
+	for date := dateFromNumber(service.end, time.UTC); ; date = date.AddDate(0, 0, -1) {
+		number := dateNumber(date)
+		if number < service.start || number <= last {
+			return last
+		}
+		if service.activeOn(number, date.Weekday()) {
+			return number
+		}
+	}
+}
+
+// ServiceEndDates returns the dates the expiration gauges count down to: the
+// soonest last run date among services that still run on or after now's
+// agency-local date, and the last date any service runs. Services whose last
+// run date has passed, such as a finished one-day special, are skipped, so
+// next is not in the past while the bundle still has service. When no service
+// runs on or after today, next is the last run date.
+func (s *ScheduleStore) ServiceEndDates(serverKey string, now time.Time) (next, latest time.Time, ok bool) {
+	s.mu.RLock()
+	state, exists := s.data[serverKey]
+	s.mu.RUnlock()
+	if !exists || state.snapshot == nil || !state.snapshot.complete || state.snapshot.timezone == nil {
+		return time.Time{}, time.Time{}, false
+	}
+
+	today := dateNumber(now.In(state.snapshot.timezone))
+	nextDate := 0
+	latestDate := 0
+	for _, service := range state.snapshot.services {
+		last := lastRunDate(service)
+		if last > latestDate {
+			latestDate = last
+		}
+		if last >= today && (nextDate == 0 || last < nextDate) {
+			nextDate = last
+		}
+	}
+	if latestDate == 0 {
+		return time.Time{}, time.Time{}, false
+	}
+	if nextDate == 0 {
+		nextDate = latestDate
+	}
+	return dateFromNumber(nextDate, state.snapshot.timezone), dateFromNumber(latestDate, state.snapshot.timezone), true
 }
 
 // ServiceDateRange returns the earliest regular service end date and the

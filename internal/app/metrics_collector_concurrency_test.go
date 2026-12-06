@@ -870,3 +870,118 @@ func TestAgencyOffsetsRotatePerServer(t *testing.T) {
 		t.Fatalf("re-added server a offset = %d, want 0", got)
 	}
 }
+
+// TestCollectOncePreservesSharedBaseURLServerAndAgencyEntries verifies that
+// server-scoped and agency-scoped entries sharing one oba_base_url run their
+// per-deployment metadata check once per tick and never overwrite or retire
+// each other's discovered agencies or tracked vehicles.
+func TestCollectOncePreservesSharedBaseURLServerAndAgencyEntries(t *testing.T) {
+	mergedRT := buildRoutedVehicleFeedProtobuf(t, []routedVehicle{
+		{vehicleID: "va", routeID: "route-a"},
+		{vehicleID: "vb", routeID: "route-b"},
+		// Same vehicle ID observed in soloRT: RemoveVehicleFromOtherAgencies
+		// in server mode must not evict solo's separately tracked vehicle.
+		{vehicleID: "v-solo", routeID: "route-a"},
+	})
+	soloRT := buildRoutedVehicleFeedProtobuf(t, []routedVehicle{
+		{vehicleID: "v-solo", routeID: "route-solo"},
+	})
+
+	var metadataRequests atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/metadata.json":
+			metadataRequests.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			// #nosec G104
+			w.Write([]byte(`{"staticGtfsHash":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}`))
+		case "/vehicles-merged.pb":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			// #nosec G104
+			w.Write(mergedRT)
+		case "/vehicles-solo.pb":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			// #nosec G104
+			w.Write(soloRT)
+		case "/api/where/metrics.json":
+			w.Header().Set("Content-Type", "application/json")
+			// #nosec G104
+			w.Write([]byte(`{"code":200,"version":2,"data":{"entry":{"agencyIDs":["agency-a","agency-b"]}}}`))
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			// #nosec G104
+			w.Write([]byte(`{"code":200,"version":2,"data":{"list":[],"entry":{"readableTime":"now"}}}`))
+		}
+	}))
+	t.Cleanup(ts.Close)
+	t.Cleanup(http.DefaultClient.CloseIdleConnections)
+
+	app := newTestApplication(t)
+	app.ConfigService.Config.FetchInterval = 30
+	baseURL := ts.URL
+
+	serverScoped := models.ObaServer{
+		ServerName:      "shared-server",
+		ObaBaseURL:      baseURL,
+		ObaApiKey:       "server-key",
+		GtfsStaticFeeds: []string{"https://feeds.example/merged.zip"},
+		GtfsRTFeeds:     []models.GtfsRTFeed{{VehiclePositionURL: baseURL + "/vehicles-merged.pb"}},
+	}
+	agencyScoped := models.ObaServer{
+		ServerName:      "shared-solo",
+		AgencyID:        "solo",
+		AgencyName:      "Solo Agency",
+		ObaBaseURL:      baseURL,
+		ObaApiKey:       "solo-key",
+		GtfsStaticFeeds: []string{"https://feeds.example/merged.zip"},
+		GtfsRTFeeds:     []models.GtfsRTFeed{{VehiclePositionURL: baseURL + "/vehicles-solo.pb"}},
+	}
+
+	entries := []models.ObaServer{serverScoped, agencyScoped}
+	app.ConfigService.Config.UpdateConfig(entries)
+	app.GtfsService.StaticStore.SetConfiguredServers(entries)
+
+	wholeWorld := geo.BoundingBox{MinLat: -90, MaxLat: 90, MinLon: -180, MaxLon: 180}
+	for _, agencyID := range []string{"agency-a", "agency-b", "solo"} {
+		key := models.ServerKey(baseURL, agencyID)
+		app.GtfsService.StaticStore.Set(key, &models.StaticData{})
+		app.GtfsService.BoundingBoxStore.Set(key, wholeWorld)
+	}
+	app.GtfsService.BoundingBoxStore.Set(serverScoped.ServerKey(), wholeWorld)
+	app.GtfsService.RouteAgencyIndex.Replace(serverScoped.ServerKey(), map[string]string{
+		"route-a": "agency-a",
+		"route-b": "agency-b",
+	}, nil, map[string]string{"agency-a": "Agency A", "agency-b": "Agency B"})
+	app.GtfsService.RouteAgencyIndex.Replace(agencyScoped.ServerKey(), map[string]string{
+		"route-solo": "solo",
+	}, nil, map[string]string{"solo": "Solo Agency"})
+
+	for cycle := int32(1); cycle <= 2; cycle++ {
+		app.collectOnce(context.Background())
+
+		if got := metadataRequests.Load(); got != cycle {
+			t.Fatalf("after cycle %d: metadata requests = %d, want %d (once per shared deployment per tick)", cycle, got, cycle)
+		}
+		if got := app.MetricsService.VehicleLastSeen.Count(models.ServerKey(baseURL, "agency-a")); got != 2 {
+			t.Fatalf("after cycle %d: agency-a vehicle count = %d, want 2", cycle, got)
+		}
+		if got := app.MetricsService.VehicleLastSeen.Count(models.ServerKey(baseURL, "agency-b")); got != 1 {
+			t.Fatalf("after cycle %d: agency-b vehicle count = %d, want 1", cycle, got)
+		}
+		if got := app.MetricsService.VehicleLastSeen.Count(agencyScoped.ServerKey()); got != 1 {
+			t.Fatalf("after cycle %d: solo vehicle count = %d, want 1", cycle, got)
+		}
+		if _, found := gaugeValueFor(metrics.GtfsStaticAgencyReportedByOBA, map[string]string{
+			"server_url": utils.SanitizeServerURL(baseURL),
+			"agency_id":  "solo",
+		}); found {
+			t.Fatalf("after cycle %d: server-scoped entry emitted reported-by-OBA gauge for configured agency entry", cycle)
+		}
+		if got, found := gaugeValueFor(metrics.RealtimeVehiclePositions, map[string]string{
+			"server_url": utils.SanitizeServerURL(baseURL),
+			"agency_id":  "solo",
+		}); !found || got != 1 {
+			t.Fatalf("after cycle %d: solo realtime vehicle positions = (%v, %v), want (1, true)", cycle, got, found)
+		}
+	}
+}

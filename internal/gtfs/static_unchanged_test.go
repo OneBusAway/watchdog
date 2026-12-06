@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	remoteGtfs "github.com/OneBusAway/go-gtfs"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/models"
 )
@@ -103,13 +104,23 @@ func (h *unchangedFeedHarness) published(t *testing.T) *models.StaticData {
 // refresh, so the bundle keeps reporting as current.
 func TestDailyRefreshOfUnchangedFeedsSkipsPublish(t *testing.T) {
 	h := newUnchangedFeedHarness(t)
+	var parseCalls atomic.Int32
+	h.service.parseStatic = func(data []byte, url, agencyID string) (*remoteGtfs.Static, error) {
+		parseCalls.Add(1)
+		return parseStaticBundleData(data, url, agencyID)
+	}
+
 	h.run(t, h.server, StaticRefreshStartup)
 	before := h.published(t)
 	stale := time.Now().UTC().Add(-time.Hour)
 	h.store.SetFetchTime(h.server.ServerKey(), stale)
 
+	parseCalls.Store(0)
 	h.run(t, h.server, StaticRefreshFallback)
 
+	if got := parseCalls.Load(); got != 0 {
+		t.Fatalf("unchanged fallback parsed the static feed %d time(s), want 0", got)
+	}
 	if h.published(t) != before {
 		t.Fatal("unchanged feeds were re-published")
 	}
@@ -119,6 +130,20 @@ func TestDailyRefreshOfUnchangedFeedsSkipsPublish(t *testing.T) {
 	}
 	if state, ok := h.store.GetRefreshState(h.server); !ok || !state.Success {
 		t.Fatalf("refresh state = %+v, want success", state)
+	}
+}
+
+// If the active store lost its snapshot while the coordinator still remembers
+// the hash, an unchanged download must still fall through to publish and parse.
+func TestUnchangedHashPublishesWhenSnapshotIsMissingFromStore(t *testing.T) {
+	h := newUnchangedFeedHarness(t)
+	h.run(t, h.server, StaticRefreshStartup)
+
+	h.store.Prune(func(string) bool { return false })
+	h.run(t, h.server, StaticRefreshFallback)
+
+	if _, ok := h.store.Get(h.server.ServerKey()); !ok {
+		t.Fatal("expected static snapshot to be published when missing from StaticStore")
 	}
 }
 

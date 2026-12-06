@@ -83,6 +83,10 @@ type activation struct {
 	phase     int
 	since     time.Time
 	resources map[string]*resourceOutcome
+	// staticGen is the scenario's bundle generation while this activation is
+	// current, so a request is served the bundle of the activation it was
+	// recorded for.
+	staticGen int
 }
 
 // resourceOutcome is what happened to one resource's requests in an

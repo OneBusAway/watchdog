@@ -208,8 +208,8 @@ func (gs *GtfsService) FetchAndStoreGTFSRTFeed(ctx context.Context, server model
 }
 
 // exported helper functions
-func GetEarliestAndLatestServiceDates(staticData *models.StaticData) (earliest, latest time.Time, err error) {
-	earliestTime, latestTime, err := getEarliestAndLatestServiceDates(staticData)
+func GetEarliestAndLatestServiceDates(staticData *models.StaticData, now time.Time) (earliest, latest time.Time, err error) {
+	earliestTime, latestTime, err := getEarliestAndLatestServiceDates(staticData, now)
 	if err != nil {
 		return time.Time{}, time.Time{}, err
 	}

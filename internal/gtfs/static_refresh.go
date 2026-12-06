@@ -487,7 +487,7 @@ func (gs *GtfsService) runStaticRefreshCampaign(ctx context.Context, server mode
 		maxRetryAfter := time.Duration(0)
 		if pending {
 			data, downloadErr := fetchGTFSBundleData(ctx, gs.Client, feedURL, server.AgencyID, maxRetries)
-			if downloadErr == nil {
+			if downloadErr == nil && !gs.refreshCoordinator.unchanged(server, contentSHA256(data)) {
 				admitted := gs.withStaticParseSlot(ctx, func() {
 					_, downloadErr = parseDownloadedGTFSBundle(gs.parseStatic, data, feedURL, server.AgencyID)
 				})
