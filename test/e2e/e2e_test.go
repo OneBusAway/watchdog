@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -221,6 +222,9 @@ type runner struct {
 	// stepFailed is set once a step fails, so a case with independent_steps
 	// still gets the cleanup although it didn't stop.
 	stepFailed bool
+	// controlFailed is set when feedsim rejects a scenario control request
+	// (e.g. an invalid phase name). Even pending cases must fail hard on it.
+	controlFailed bool
 }
 
 // runID keeps the activation IDs of different runs apart, since feedsim
@@ -229,18 +233,29 @@ var runID = strconv.FormatInt(time.Now().UnixNano(), 36)
 
 func runCase(t *testing.T, c *Case) {
 	r := &runner{t: t, c: c, vars: map[string]string{}, unsaved: map[string]string{}}
+	r.execute()
+	skipMsg, failMsg := r.outcome()
+	switch {
+	case failMsg != "":
+		t.Error(failMsg)
+	case skipMsg != "":
+		t.Skip(skipMsg)
+	}
+}
+
+func (r *runner) execute() {
 	start := time.Now().UTC().Add(-time.Second)
 	r.vars["case_start"] = start.Format(time.RFC3339)
-	r.vars["scenario"] = c.Scenario
-	r.vars["base_url"] = "http://" + c.Scenario + "." + *feedHost
+	r.vars["scenario"] = r.c.Scenario
+	r.vars["base_url"] = "http://" + r.c.Scenario + "." + *feedHost
 
 	// Nothing has been checked yet, so there are no failures to lose.
 	if err := r.control("reset", "", r.newActivationID("reset")); err != nil {
-		t.Fatal(err)
+		r.t.Fatal(err)
 	}
 	r.resolveIDs()
 
-	for i, step := range c.Steps {
+	for i, step := range r.c.Steps {
 		label := stepLabel(i, step)
 		// A step that switches phase waits until Watchdog has fetched the
 		// new phase's data before checking anything. Without this, a check
@@ -265,6 +280,7 @@ func runCase(t *testing.T, c *Case) {
 			if err := r.control("phase", step.Phase, id); err != nil {
 				r.fail = append(r.fail, label+": "+err.Error())
 				r.stepFailed = true
+				r.controlFailed = true
 				r.stopAfter(i, label+": every check, because feedsim didn't switch the phase")
 				break
 			}
@@ -292,19 +308,24 @@ func runCase(t *testing.T, c *Case) {
 		}
 	}
 
-	if len(r.notRun) > 0 || (c.IndependentSteps && r.stepFailed) {
+	if len(r.notRun) > 0 || (r.c.IndependentSteps && r.stepFailed) {
 		r.cleanUp()
 	}
+}
 
+func (r *runner) outcome() (skipMsg, failMsg string) {
 	report := r.report()
 	switch {
-	case c.Pending != "" && len(r.fail) > 0:
-		t.Skipf("pending %s; %d failure(s) as expected:\n%s", c.Pending, len(r.fail), report)
-	case c.Pending != "":
-		t.Errorf("case is marked pending %s but every check passed; remove the pending marker", c.Pending)
+	case r.controlFailed:
+		return "", fmt.Sprintf("%d failure(s):\n%s", len(r.fail), report)
+	case r.c.Pending != "" && len(r.fail) > 0:
+		return fmt.Sprintf("pending %s; %d failure(s) as expected:\n%s", r.c.Pending, len(r.fail), report), ""
+	case r.c.Pending != "":
+		return "", fmt.Sprintf("case is marked pending %s but every check passed; remove the pending marker", r.c.Pending)
 	case len(r.fail) > 0:
-		t.Errorf("%d failure(s):\n%s", len(r.fail), report)
+		return "", fmt.Sprintf("%d failure(s):\n%s", len(r.fail), report)
 	}
+	return "", ""
 }
 
 // parseCollectWithin returns the step's collection timeout. A collect_within
@@ -377,6 +398,10 @@ func (r *runner) failStep(i int, why string) bool {
 	if r.c.IndependentSteps {
 		if why != "" {
 			r.notRun = append(r.notRun, why)
+			label := stepLabel(i, r.c.Steps[i])
+			for _, check := range r.c.Steps[i].Checks {
+				r.markUnsaved(check, label)
+			}
 		}
 		return true
 	}
@@ -1134,4 +1159,93 @@ func TestMain(m *testing.M) {
 		fmt.Printf("\n%d check(s) passed only after their processing timeout was extended:\n  - %s\n", len(list), strings.Join(list, "\n  - "))
 	}
 	os.Exit(code)
+}
+
+func TestFailStep_IndependentStepsMarksSaveKeysUnsaved(t *testing.T) {
+	c := &Case{
+		Name:             "independent-unsaved",
+		Scenario:         "test",
+		IndependentSteps: true,
+		Steps: []Step{
+			{
+				Name:          "broken-step",
+				CollectWithin: "not-a-duration",
+				Checks: []Check{
+					{
+						Name: "save-check",
+						Get:  "/v1/items",
+						Save: map[string]string{"saved_id": "$.items[0].id"},
+					},
+				},
+			},
+			{
+				Name: "later-step",
+				Checks: []Check{
+					{
+						Name: "dependent-check",
+						Get:  "/v1/items/{saved_id}",
+					},
+				},
+			},
+		},
+	}
+	r := &runner{t: t, c: c, vars: map[string]string{}, unsaved: map[string]string{}}
+	if !r.failStep(0, "broken-step: every check, because collect_within is invalid") {
+		t.Fatal("failStep returned false with independent_steps=true")
+	}
+	if got := r.unsaved["saved_id"]; got != "broken-step" {
+		t.Fatalf("unsaved[saved_id] = %q, want %q", got, "broken-step")
+	}
+	r.runCheck("later-step", "dependent-check", c.Steps[1].Checks[0])
+	if len(r.fail) != 0 {
+		t.Fatalf("expected dependent check to be skipped rather than fail, got failures: %v", r.fail)
+	}
+	if len(r.skipped) != 1 {
+		t.Fatalf("expected 1 skipped check, got %d: %v", len(r.skipped), r.skipped)
+	}
+}
+
+func TestRunCase_PendingControlErrorFailsHard(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case strings.HasPrefix(req.URL.Path, "/v1/servers/") && strings.HasSuffix(req.URL.Path, "/agencies"):
+			_, _ = w.Write([]byte(`{"items":[{"agency_id":1}]}`))
+		case req.URL.Path == "/v1/servers":
+			_, _ = w.Write([]byte(`{"items":[{"server_id":1}]}`))
+		case req.URL.Path == "/_sim/scenarios/test/reset":
+			w.WriteHeader(http.StatusOK)
+		case req.URL.Path == "/_sim/scenarios/test/phase":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`unknown phase "typo"`))
+		case req.URL.Path == "/_sim/scenarios/test/requests":
+			_, _ = w.Write([]byte(`{"complete":true,"requires":["gtfs"]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	origFeedsim, origWatchdog := *feedsimURL, *watchdogURL
+	*feedsimURL, *watchdogURL = srv.URL, srv.URL
+	t.Cleanup(func() {
+		*feedsimURL, *watchdogURL = origFeedsim, origWatchdog
+	})
+
+	c := &Case{
+		Name:     "pending-control-error",
+		Scenario: "test",
+		Pending:  "https://github.com/OneBusAway/watchdog/issues/157",
+		Steps: []Step{
+			{Name: "bad-phase", Phase: "typo"},
+		},
+	}
+	r := &runner{t: t, c: c, vars: map[string]string{}, unsaved: map[string]string{}}
+	r.execute()
+	skipMsg, failMsg := r.outcome()
+	if skipMsg != "" {
+		t.Fatalf("expected hard failure on feedsim control error in pending case, got skip: %s", skipMsg)
+	}
+	if !strings.Contains(failMsg, "feedsim phase typo: 400") {
+		t.Fatalf("expected feedsim phase 400 error in failure message, got: %s", failMsg)
+	}
 }
