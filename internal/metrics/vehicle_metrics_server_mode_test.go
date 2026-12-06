@@ -10,6 +10,7 @@ import (
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/models"
+	"watchdog.onebusaway.org/internal/utils"
 )
 
 // serverModeFixture builds a server-scoped entry serving two agencies, a
@@ -1040,5 +1041,43 @@ func TestTrackVehicleTelemetryRepeatedIdenticalTickDoesNotDoubleCount(t *testing
 	aggLabels := map[string]string{"server_name": server.ServerName, "server_url": baseURL}
 	if got, _ := getMetricValue(GtfsRtUnattributedVehicles, aggLabels); got != 1 {
 		t.Fatalf("aggregate unattributed after two identical ticks = %v, want 1 (gauge must not accumulate)", got)
+	}
+}
+
+func TestRetireServerDataQualityCatchAll(t *testing.T) {
+	const baseURL = "https://retire-catchall.example.com"
+	const otherURL = "https://other.example.com"
+	server := models.ObaServer{ServerName: "multi", ObaBaseURL: baseURL}
+	other := models.ObaServer{ServerName: "other", ObaBaseURL: otherURL}
+	serverURL := utils.SanitizeServerURL(baseURL)
+	otherSanitizedURL := utils.SanitizeServerURL(otherURL)
+
+	InvalidVehicleCoordinatesGauge.WithLabelValues("", "", server.ServerName, serverURL).Set(2)
+	StoppedOutOfBoundsVehiclesGauge.WithLabelValues("", "", server.ServerName, serverURL).Set(1)
+	InvalidVehicleTimestampsGauge.WithLabelValues("", "", server.ServerName, serverURL).Set(3)
+	InvalidVehicleCoordinatesGauge.WithLabelValues("agency-a", "Agency A", server.ServerName, serverURL).Set(5)
+
+	// Another server's catch-all series must not be affected.
+	InvalidVehicleCoordinatesGauge.WithLabelValues("", "", other.ServerName, otherSanitizedURL).Set(7)
+
+	ms := &MetricsService{}
+	ms.RetireServerDataQualityCatchAll(server)
+
+	for _, vec := range []*prometheus.GaugeVec{
+		InvalidVehicleCoordinatesGauge,
+		StoppedOutOfBoundsVehiclesGauge,
+		InvalidVehicleTimestampsGauge,
+	} {
+		if matched := seriesMatching(vec, map[string]string{"server_url": serverURL, "agency_id": ""}); len(matched) != 0 {
+			t.Errorf("catch-all series for %v still present after RetireServerDataQualityCatchAll", vec)
+		}
+	}
+
+	if matched := seriesMatching(InvalidVehicleCoordinatesGauge, map[string]string{"server_url": serverURL, "agency_id": "agency-a"}); len(matched) != 1 {
+		t.Errorf("agency-specific series for InvalidVehicleCoordinatesGauge missing after RetireServerDataQualityCatchAll")
+	}
+
+	if matched := seriesMatching(InvalidVehicleCoordinatesGauge, map[string]string{"server_url": otherSanitizedURL, "agency_id": ""}); len(matched) != 1 {
+		t.Errorf("other server's catch-all series was deleted by RetireServerDataQualityCatchAll")
 	}
 }
