@@ -43,7 +43,7 @@ The last response of every check is saved in `test/e2e/out/{case}/`, which is gi
 | `vehicle-anomalies` | `vehicle-anomalies` | E06, E07, E21–E29, E33, E41. All four anomaly types open, then close with the matching reason |
 | `unmatched-stops` | `unmatched` | E08–E10, E14–E16, E20, E38, E41. Three stops in the static bundle, two of them in one cluster, and one not in it |
 | `agency-mode` | `agency-mode` | E14, E15, E24–E26. The only scenario Watchdog collects in agency mode, with `agency_id` in its configuration. Every other scenario is configured without it, so Watchdog collects it in server mode. A vehicle anomaly and an unmatched stop open and close, attributed to the configured agency |
-| `feed-outage` | `feed-outage` | E14, E15, E24, E25. A vehicle anomaly and an unmatched stop stay open while the vehicle positions feed answers 500 or garbage, while OBA answers 503, and while the feed header is 15 minutes old, then close after recovery. A stale header opens no `stale_source_timestamp` episode, since Watchdog judges staleness from each vehicle's own timestamp |
+| `feed-outage` | `feed-outage` | E14, E15, E24, E25. A vehicle anomaly and an unmatched stop stay open while the vehicle positions feed answers 500, garbage, an empty body or half the feed, while it answers only after Watchdog gives up, while OBA answers 503, and while the feed header is 15 minutes old, then close after recovery. A stale header opens no `stale_source_timestamp` episode, since Watchdog judges staleness from each vehicle's own timestamp |
 | `unmatched-stops-unlisted` | `unmatched` | E14, E15, E20, E41. When OBA stops listing the agency in `metrics.json`, its open unmatched stops close as `agency_unlisted`, against the last response that listed it |
 | `unmatched-trips` | `unmatched` | E11, E17. Pending [#157](https://github.com/OneBusAway/watchdog/issues/157): Watchdog does not record unmatched trips yet |
 | `static-change` | `static-change` | E14–E16, E34, E35. GHOST opens as unmatched with `static_stop_found: false`. When the static GTFS adds it, Watchdog publishes a new static version and GHOST's episode gets a static context from it with `static_stop_found: true`. When GHOST is taken out again, Watchdog publishes another version, so the next run starts without it. Watchdog downloads a changed bundle once its hash has held for 90 seconds, so the version checks wait up to 180 seconds |
@@ -64,6 +64,7 @@ steps:
   - name: faulty
     phase: faulty                  # feedsim phase to switch to before the checks; see below
     collect_within: 30s            # how long to wait for Watchdog to fetch the phase; the default is 30s; only on a step with phase
+    client_gave_up: [vehicle_positions] # optional: fail unless Watchdog gave up on these resources during an injected delay; only on a step with phase
     checks:
       - name: one open episode per anomaly
         get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open

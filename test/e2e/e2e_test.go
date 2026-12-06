@@ -73,8 +73,13 @@ type Step struct {
 	// CollectWithin is how long the step waits for Watchdog to fetch the
 	// phase before its checks run; see waitCollected. The default is
 	// defaultCollectWithin.
-	CollectWithin string  `yaml:"collect_within"`
-	Checks        []Check `yaml:"checks"`
+	CollectWithin string `yaml:"collect_within"`
+	// ClientGaveUp lists resources whose requests Watchdog must have
+	// abandoned during an injected delay. feedsim counts a client giving up
+	// as served, the same as a slow success, so without this a delay longer
+	// than Watchdog's timeout can't be told from one it waited out.
+	ClientGaveUp []string `yaml:"client_gave_up"`
+	Checks       []Check  `yaml:"checks"`
 }
 
 type Check struct {
@@ -291,6 +296,12 @@ func (r *runner) execute() {
 				}
 				break
 			}
+			if !r.checkGaveUp(label, id, step.ClientGaveUp) {
+				if r.failStep(i, label+": every check, because Watchdog didn't give up on the slow response") {
+					continue
+				}
+				break
+			}
 		}
 		r.vars["now"] = time.Now().UTC().Format(time.RFC3339)
 		r.vars["hour_ago"] = time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
@@ -328,11 +339,41 @@ func (r *runner) outcome() (skipMsg, failMsg string) {
 	return "", ""
 }
 
+// checkGaveUp fails for each resource whose last request feedsim didn't see
+// the client abandon. Its status says "gave up" in last_error only when the
+// request ended with the client closing the connection during the delay; a
+// request Watchdog waited out has no error. It returns false if any failed.
+func (r *runner) checkGaveUp(label, id string, resources []string) bool {
+	if len(resources) == 0 {
+		return true
+	}
+	label += " / client gave up"
+	st, ok := r.requestStatus(label, id, -1, 0)
+	if !ok {
+		return false
+	}
+	good := true
+	for _, name := range resources {
+		res, found := st.Resources[name]
+		if !found || !strings.Contains(res.LastError, "gave up") {
+			r.fail = append(r.fail, fmt.Sprintf("%s: Watchdog didn't give up on %s\n  feedsim saw %d request(s), last status %d, last error %q\n  The response arrived after the delay, so Watchdog's request timeout is longer than the phase's delay.",
+				label, name, res.Requests, res.LastStatus, res.LastError))
+			good = false
+			continue
+		}
+		r.t.Logf("ok   %s  %s: Watchdog gave up during the delay", label, name)
+	}
+	return good
+}
+
 // parseCollectWithin returns the step's collection timeout. A collect_within
 // on a step without phase is an error rather than being ignored: such a step
 // doesn't wait for a collection, so the value would have no effect, and the
 // case author most likely meant to put it on another step.
 func parseCollectWithin(step Step) (time.Duration, error) {
+	if step.Phase == "" && len(step.ClientGaveUp) > 0 {
+		return 0, fmt.Errorf("client_gave_up has no effect, because the step doesn't switch phase")
+	}
 	if step.CollectWithin == "" {
 		return defaultCollectWithin, nil
 	}

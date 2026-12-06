@@ -54,6 +54,39 @@ phases:
       unmatched_stops: [S2]
     faults:
       vehicle_positions: {body: garbage}
+  - name: vehicle-positions-empty
+    description: The incident continues, and the vehicle positions feed answers 200 with an empty body.
+    requires: [vehicle_positions]
+    vehicles:
+      V1: {lat: 0, lon: 0}
+    oba:
+      unmatched_stops: [S2]
+    faults:
+      vehicle_positions: {body: empty}
+  # The cut has to fall inside an entity. One that ends between two entities
+  # is a valid, smaller feed, which a consumer can't tell from vehicles
+  # leaving; a feedsim test checks this one doesn't decode.
+  - name: vehicle-positions-truncated
+    description: The incident continues, and the vehicle positions feed answers 200 with the first half of the feed.
+    requires: [vehicle_positions]
+    vehicles:
+      V1: {lat: 0, lon: 0}
+    oba:
+      unmatched_stops: [S2]
+    faults:
+      vehicle_positions: {body: truncated}
+  # Longer than Watchdog's 10-second request timeout, and than the cycle
+  # deadline the E2E stack's 5-second interval gives. A client giving up
+  # during the delay counts as served.
+  - name: vehicle-positions-slow
+    description: The incident continues, and the vehicle positions feed answers only after 20 seconds.
+    requires: [vehicle_positions]
+    vehicles:
+      V1: {lat: 0, lon: 0}
+    oba:
+      unmatched_stops: [S2]
+    faults:
+      vehicle_positions: {delay: 20s}
   - name: stale-header
     description: The incident continues, and the feed header timestamp is 15 minutes old.
     requires: [vehicle_positions]
