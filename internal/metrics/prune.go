@@ -53,6 +53,14 @@ func DeleteSeriesForAgency(serverURL, agencyID string) int {
 	return deleteMatching(prometheus.Labels{"server_url": serverURL, "agency_id": agencyID})
 }
 
+// DeleteSeriesForServerAgency retires the series one server-scoped entry wrote
+// for an agency it no longer covers. The server_name match is what keeps the
+// separately configured agency's own series, which carry its own server_name,
+// on /metrics: they share the base URL and agency_id with the series removed.
+func DeleteSeriesForServerAgency(serverName, serverURL, agencyID string) int {
+	return deleteMatching(prometheus.Labels{"server_name": serverName, "server_url": serverURL, "agency_id": agencyID})
+}
+
 // DeleteSeriesForServerScope retires the series a server-scoped entry emits
 // that belong to no agency: the agency_id="" catch-all that carries vehicles
 // the route index could not attribute, plus the server-scoped

@@ -65,6 +65,12 @@ type vehicleAttribution struct {
 
 func (a vehicleAttribution) resolved() bool { return a.reason == "" }
 
+// separate reports whether the vehicle belongs to an agency that has its own
+// configured entry on this base URL. The server-scoped pass leaves it out.
+func (a vehicleAttribution) separate() bool {
+	return a.reason == gtfs.AttributionSeparatelyConfigured
+}
+
 // VehicleAttributor attributes vehicles to agencies exactly as the vehicle
 // passes do, so investigation history files a vehicle under the same agency
 // as its metrics.
@@ -320,6 +326,11 @@ func trackVehicleTelemetry(server models.ObaServer, agencies []models.ObaServer,
 		vehicle := realtimeVehicle.Vehicle
 		feedID := realtimeVehicle.FeedID
 		attribution := attributeVehicle(server, agencyByID, routeAgencyIndex, vehicle)
+		if attribution.separate() {
+			// Its own entry on this URL collects it, so it is neither
+			// unattributed nor tracked here.
+			continue
+		}
 		if !attribution.resolved() {
 			if agencyByID != nil && vehicle.ID != nil && vehicle.ID.ID != "" {
 				vehicleLastSeen.RemoveVehicleFromOtherAgencies(server, feedID, vehicle.ID.ID, "")
@@ -637,6 +648,9 @@ func trackInvalidVehiclesAndStoppedOutOfBounds(server models.ObaServer, agencies
 		bucket := server.AgencyID
 		boundingBox := serverBox
 		attribution := attributeVehicle(server, agencyByID, routeAgencyIndex, v)
+		if attribution.separate() {
+			continue
+		}
 		if attribution.resolved() {
 			bucket = attribution.agency.AgencyID
 			if agencyBox, ok := agencyBoxes[attribution.agency.AgencyID]; ok {
