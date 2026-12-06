@@ -3,7 +3,7 @@
 These tests run Watchdog against simulated feeds and check what its investigation API returns. The stack has three services:
 
 - **feedsim** ([`tools/feedsim`](../../tools/feedsim/README.md)) serves one fake OBA server per scenario.
-- **Watchdog** collects from those servers every 5 seconds.
+- **Watchdog** collects from those servers every 5 seconds. It reads its configuration, [`watchdog-config.json`](watchdog-config.json), from feedsim with `--config-url` and re-reads it every minute, so a scenario can leave it during a run.
 - **PostgreSQL** is a throwaway database.
 
 The runner switches scenarios between phases, for example healthy → faulty → recovered, and checks the API responses against the expectations in `cases/*.yaml`.
@@ -46,12 +46,13 @@ The last response of every check is saved in `test/e2e/out/{case}/`, which is gi
 | `feed-outage` | `feed-outage` | E14, E15, E24, E25. A vehicle anomaly and an unmatched stop stay open while the vehicle positions feed answers 500, garbage, an empty body or half the feed, while it answers only after Watchdog gives up, while OBA answers 503, and while the feed header is 15 minutes old, then close after recovery. A stale header opens no `stale_source_timestamp` episode, since Watchdog judges staleness from each vehicle's own timestamp |
 | `unmatched-stops-unlisted` | `unmatched` | E14, E15, E20, E41. When OBA stops listing the agency in `metrics.json`, its open unmatched stops close as `agency_unlisted`, against the last response that listed it |
 | `unmatched-trips` | `unmatched` | E11, E17. Pending [#157](https://github.com/OneBusAway/watchdog/issues/157): Watchdog does not record unmatched trips yet |
+| `config-removal` | `config-removal` | E03, E14, E15, E24, E25. When the scenario leaves Watchdog's configuration, its open vehicle anomaly closes as `feed_removed` and its open unmatched stop as `agency_removed`. When it comes back, nothing reopens. Its steps wait up to 90 seconds, since Watchdog re-reads its configuration every minute |
 | `static-change` | `static-change` | E14–E16, E34, E35. GHOST opens as unmatched with `static_stop_found: false`. When the static GTFS adds it, Watchdog publishes a new static version and GHOST's episode gets a static context from it with `static_stop_found: true`. When GHOST is taken out again, Watchdog publishes another version, so the next run starts without it. Watchdog downloads a changed bundle once its hash has held for 90 seconds, so the version checks wait up to 180 seconds |
 | `vehicle-departures` | `vehicle-departures` | E24–E26. An episode closes as `not_present_in_full_dataset` when its vehicle leaves the feed, and as `no_longer_stopped_at_stop` when the vehicle leaves its stop while still outside the bounding box |
 
 Cases on different scenarios run in parallel. Cases that share a scenario run one at a time.
 
-A new scenario needs a hostname alias for feedsim in `docker-compose.yml` and an entry in `watchdog-config.json`. Watchdog reads that file only when it starts, so run `make e2e-down` before the next `make e2e`.
+A new scenario needs a hostname alias for feedsim in `docker-compose.yml` and an entry in `watchdog-config.json`. feedsim reads that file only when it starts, so run `make e2e-down` before the next `make e2e`.
 
 ## Writing a case
 
