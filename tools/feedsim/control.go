@@ -152,6 +152,7 @@ func (sim *Simulator) setPhase(s *Scenario, i int, clearCounts bool, id string) 
 	st.phase = i
 	st.since = sim.now()
 	st.act = sim.newActivation(i, id, st.since)
+	sim.noteStatic(s, st)
 	st.bump()
 	if clearCounts {
 		st.requests = map[string]int{}

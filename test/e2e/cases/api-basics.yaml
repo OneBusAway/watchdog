@@ -1,5 +1,8 @@
 name: API basics on a healthy agency
 scenario: baseline
+# Each step checks another part of the API on the same healthy phase, so one
+# failing step shouldn't hide whether the others work.
+independent_steps: true
 steps:
   - name: entry point and auth
     checks:

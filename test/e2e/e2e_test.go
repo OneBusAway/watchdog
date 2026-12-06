@@ -57,8 +57,13 @@ type Case struct {
 	// case still runs; a failure is reported as a skip, a pass as an error
 	// so the marker is removed.
 	Pending string `yaml:"pending"`
-	Steps   []Step `yaml:"steps"`
-	file    string
+	// IndependentSteps keeps the case going after a failing step. It is for
+	// a case whose steps don't build on each other, such as api-basics,
+	// where each step checks another part of the API against the same
+	// phase, so one failure shouldn't hide whether the rest works.
+	IndependentSteps bool   `yaml:"independent_steps"`
+	Steps            []Step `yaml:"steps"`
+	file             string
 }
 
 type Step struct {
@@ -67,8 +72,13 @@ type Step struct {
 	// CollectWithin is how long the step waits for Watchdog to fetch the
 	// phase before its checks run; see waitCollected. The default is
 	// defaultCollectWithin.
-	CollectWithin string  `yaml:"collect_within"`
-	Checks        []Check `yaml:"checks"`
+	CollectWithin string `yaml:"collect_within"`
+	// ClientGaveUp lists resources whose requests Watchdog must have
+	// abandoned during an injected delay. feedsim counts a client giving up
+	// as served, the same as a slow success, so without this a delay longer
+	// than Watchdog's timeout can't be told from one it waited out.
+	ClientGaveUp []string `yaml:"client_gave_up"`
+	Checks       []Check  `yaml:"checks"`
 }
 
 type Check struct {
@@ -213,6 +223,9 @@ type runner struct {
 	// activation is the activation the current step switched to, or empty
 	// when the step doesn't switch phase.
 	activation string
+	// stepFailed is set once a step fails, so a case with independent_steps
+	// still gets the cleanup although it didn't stop.
+	stepFailed bool
 }
 
 // runID keeps the activation IDs of different runs apart, since feedsim
@@ -226,7 +239,10 @@ func runCase(t *testing.T, c *Case) {
 	r.vars["scenario"] = c.Scenario
 	r.vars["base_url"] = "http://" + c.Scenario + "." + *feedHost
 
-	r.control("reset", "", r.newActivationID("reset"))
+	// Nothing has been checked yet, so there are no failures to lose.
+	if err := r.control("reset", "", r.newActivationID("reset")); err != nil {
+		t.Fatal(err)
+	}
 	r.resolveIDs()
 
 	for i, step := range c.Steps {
@@ -240,15 +256,34 @@ func runCase(t *testing.T, c *Case) {
 		collectWithin, err := parseCollectWithin(step)
 		if err != nil {
 			r.fail = append(r.fail, label+": "+err.Error())
-			r.stopAfter(i, label+": every check, because collect_within is invalid")
+			if r.failStep(i, label+": every check, because collect_within is invalid") {
+				continue
+			}
 			break
 		}
 		if step.Phase != "" {
 			id := r.newActivationID(label)
-			r.control("phase", step.Phase, id)
+			// A feedsim error stops the case even with independent_steps:
+			// the next steps need feedsim too. It is recorded as a failure
+			// rather than ending the test, so the case's report still shows
+			// what failed before it.
+			if err := r.control("phase", step.Phase, id); err != nil {
+				r.fail = append(r.fail, label+": "+err.Error())
+				r.stepFailed = true
+				r.stopAfter(i, label+": every check, because feedsim didn't switch the phase")
+				break
+			}
 			r.activation = id
 			if !r.waitCollected(label, id, collectWithin) {
-				r.stopAfter(i, label+": every check, because Watchdog didn't fetch the phase")
+				if r.failStep(i, label+": every check, because Watchdog didn't fetch the phase") {
+					continue
+				}
+				break
+			}
+			if !r.checkGaveUp(label, id, step.ClientGaveUp) {
+				if r.failStep(i, label+": every check, because Watchdog didn't give up on the slow response") {
+					continue
+				}
 				break
 			}
 		}
@@ -263,16 +298,12 @@ func runCase(t *testing.T, c *Case) {
 			}
 			r.runCheck(label, name, check)
 		}
-		// Later steps build on this one, through saved values and because a
-		// recovered phase checks what the faulty phase opened. After a
-		// failure they could only fail as side effects, so the case stops.
-		if len(r.fail) > failed {
-			r.stopAfter(i, "")
+		if len(r.fail) > failed && !r.failStep(i, "") {
 			break
 		}
 	}
 
-	if len(r.notRun) > 0 {
+	if len(r.notRun) > 0 || (c.IndependentSteps && r.stepFailed) {
 		r.cleanUp()
 	}
 
@@ -287,11 +318,41 @@ func runCase(t *testing.T, c *Case) {
 	}
 }
 
+// checkGaveUp fails for each resource whose last request feedsim didn't see
+// the client abandon. Its status says "gave up" in last_error only when the
+// request ended with the client closing the connection during the delay; a
+// request Watchdog waited out has no error. It returns false if any failed.
+func (r *runner) checkGaveUp(label, id string, resources []string) bool {
+	if len(resources) == 0 {
+		return true
+	}
+	label += " / client gave up"
+	st, ok := r.requestStatus(label, id, -1, 0)
+	if !ok {
+		return false
+	}
+	good := true
+	for _, name := range resources {
+		res, found := st.Resources[name]
+		if !found || !strings.Contains(res.LastError, "gave up") {
+			r.fail = append(r.fail, fmt.Sprintf("%s: Watchdog didn't give up on %s\n  feedsim saw %d request(s), last status %d, last error %q\n  The response arrived after the delay, so Watchdog's request timeout is longer than the phase's delay.",
+				label, name, res.Requests, res.LastStatus, res.LastError))
+			good = false
+			continue
+		}
+		r.t.Logf("ok   %s  %s: Watchdog gave up during the delay", label, name)
+	}
+	return good
+}
+
 // parseCollectWithin returns the step's collection timeout. A collect_within
 // on a step without phase is an error rather than being ignored: such a step
 // doesn't wait for a collection, so the value would have no effect, and the
 // case author most likely meant to put it on another step.
 func parseCollectWithin(step Step) (time.Duration, error) {
+	if step.Phase == "" && len(step.ClientGaveUp) > 0 {
+		return 0, fmt.Errorf("client_gave_up has no effect, because the step doesn't switch phase")
+	}
 	if step.CollectWithin == "" {
 		return defaultCollectWithin, nil
 	}
@@ -322,7 +383,10 @@ func (r *runner) cleanUp() {
 	for i := 1; i <= 2; i++ {
 		label := fmt.Sprintf("cleanup %d of 2", i)
 		id := r.newActivationID(label)
-		r.control("reset", "", id)
+		if err := r.control("reset", "", id); err != nil {
+			r.t.Errorf("the scenario may still be in a faulty phase for the next case:\n%s: %v", label, err)
+			return
+		}
 		if !r.waitCollected(label, id, defaultCollectWithin) {
 			// Report it even for a pending case, since it can make the
 			// next case fail.
@@ -339,6 +403,26 @@ func stepLabel(i int, step Step) string {
 		return step.Name
 	}
 	return fmt.Sprintf("step%d-%s", i+1, step.Phase)
+}
+
+// failStep handles step i failing, and reports whether the case goes on to
+// the next step. why, when set, describes what was not run in step i itself.
+//
+// Later steps usually build on earlier ones, through saved values and because
+// a recovered phase checks what the faulty phase opened. After a failure they
+// could only fail as side effects, so the case stops, unless it sets
+// independent_steps. Checks that use a value a failed check should have saved
+// are still skipped then; see failedDependency.
+func (r *runner) failStep(i int, why string) bool {
+	r.stepFailed = true
+	if r.c.IndependentSteps {
+		if why != "" {
+			r.notRun = append(r.notRun, why)
+		}
+		return true
+	}
+	r.stopAfter(i, why)
+	return false
 }
 
 // stopAfter records that the case stops at step i. why, when set, describes
@@ -360,7 +444,7 @@ func (r *runner) report() string {
 		out += "\n\nSkipped, because they depend on a failed check:\n  - " + strings.Join(r.skipped, "\n  - ")
 	}
 	if len(r.notRun) > 0 {
-		out += "\n\nNot run, because the case stopped:\n  - " + strings.Join(r.notRun, "\n  - ")
+		out += "\n\nNot run, because of an earlier failure:\n  - " + strings.Join(r.notRun, "\n  - ")
 	}
 	return out
 }
@@ -403,22 +487,30 @@ func (r *runner) resolveIDs() {
 
 // control resets the scenario or switches its phase, as a new activation
 // named id, so the case can later ask feedsim about that exact activation.
-func (r *runner) control(action, phase, id string) {
+//
+// It returns an error rather than ending the test, so a case that fails to
+// reach feedsim in the middle still reports the failures it collected before.
+func (r *runner) control(action, phase, id string) error {
 	u := *feedsimURL + "/_sim/scenarios/" + r.c.Scenario + "/" + action
 	req := map[string]string{"activation_id": id}
 	if phase != "" {
 		req["phase"] = phase
 	}
 	body, _ := json.Marshal(req)
+	what := "feedsim " + action
+	if phase != "" {
+		what += " " + phase
+	}
 	res, err := httpClient.Post(u, "application/json", bytes.NewReader(body))
 	if err != nil {
-		r.t.Fatalf("feedsim %s: %v", action, err)
+		return fmt.Errorf("%s: %w", what, err)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
 		b, _ := io.ReadAll(res.Body)
-		r.t.Fatalf("feedsim %s %s: %d %s", action, phase, res.StatusCode, b)
+		return fmt.Errorf("%s: %d %s", what, res.StatusCode, truncate(b, 300))
 	}
+	return nil
 }
 
 var varPattern = regexp.MustCompile(`\{([a-z_][a-z_0-9]*)\}`)

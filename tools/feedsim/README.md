@@ -38,7 +38,7 @@ A request picks its scenario in one of two ways:
 | `/api/where/current-time.json` | OBA current time |
 | `/api/where/metrics.json` | OBA metrics, with the phase's unmatched stops and trips |
 | `/api/where/vehicles-for-agency/{id}.json` | OBA vehicle list |
-| `/api/v2/metadata.json` | `404`, like a backend without static-hash metadata |
+| `/api/v2/metadata.json` | `staticGtfsHash`: the SHA-256 of the `gtfs.zip` the current phase serves; see [Static bundle changes](#static-bundle-changes) |
 
 API keys and GTFS-RT auth headers are accepted and ignored.
 
@@ -139,6 +139,8 @@ phases:
       unmatched_trips: [T2]
     faults:
       vehicle_positions: {status: 500}
+    static_stops:                  # optional: stops this phase adds to the static GTFS
+      - {id: GHOST, name: Ghost Stop, lat: 47.607, lon: -122.337}
 ```
 
 `requires` lists the resources a consumer has to fetch in a phase before a test can check it. Every phase needs one, set on the phase or inherited from the scenario, and feedsim refuses to start without it. Only resources a consumer fetches on every collection can be listed: `vehicle_positions`, `oba_current_time`, `oba_metrics` and `oba_vehicles`. The static feed and `oba_metadata` are fetched at startup and on refreshes, and Watchdog doesn't fetch trip updates, so waiting for them would never end. A phase that injects a fault requires the resource it breaks, since the error is what the consumer is meant to see.
@@ -160,6 +162,12 @@ Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 | `delay: 20s` | Wait before answering |
 | `header_timestamp_offset: -15m` | Shift the GTFS-RT header timestamp |
 
+## Static bundle changes
+
+A phase can add stops to the scenario's static GTFS with `static_stops`. Switching to it changes the zip and the hash `metadata.json` reports, so a consumer that compares that hash with its own copy, as Watchdog does, downloads the new bundle. A stop in `static_stops` must not already be in the scenario.
+
+Every change of bundle, in either direction, gets a hash the consumer hasn't seen. A consumer such as Watchdog treats a backend that goes back to a hash it has replaced as behind, and keeps its newer bundle. So feedsim counts the changes of each scenario's bundle, and once that count is past zero, writes it into `feed_version`. A phase with the same `static_stops` as the one before keeps the bundle as it is, and a scenario without `static_stops` always serves the same bytes on the same day.
+
 ## Included scenarios
 
 | Scenario | Phases |
@@ -170,6 +178,7 @@ Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 | `unmatched` | `healthy`, `reporting` (stops S2, S3, S4 and GHOST, trip T2), `cleared`, `unlisted` (the agency is left out of `metrics.json`) |
 | `feed-outage` | `healthy`, `incident` (V1 at 0,0, stop S2 unmatched), then the incident continues with `vehicle-positions-500`, `vehicle-positions-garbage`, `vehicle-positions-empty`, `vehicle-positions-truncated`, `vehicle-positions-slow` (20-second delay), `stale-header` and `oba-down` |
 | `vehicle-departures` | `healthy`, `faulty` (`invalid_coordinate`, `stopped_out_of_bounds`), `departed` (V1 leaves the feed, V3 leaves its stop while still out of bounds), `recovered` |
+| `static-change` | `healthy`, `reporting` (stop GHOST unmatched, not in the static GTFS), `ghost-added` (GHOST still reported, and the static GTFS adds it), `cleared` (GHOST no longer reported, and the static GTFS is back to the scenario's stops) |
 
 ## Scope
 

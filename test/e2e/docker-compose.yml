@@ -22,6 +22,7 @@ services:
           - unmatched.sim
           - feed-outage.sim
           - vehicle-departures.sim
+          - static-change.sim
 
   postgres:
     image: postgres:17
@@ -56,8 +57,7 @@ services:
       feedsim:
         condition: service_started
     healthcheck:
-      # GET, not --spider: /v1/healthcheck answers HEAD with 405.
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:4000/v1/healthcheck"]
+      # The Dockerfile's check, run more often so the suite starts sooner.
       interval: 3s
       timeout: 3s
       retries: 20

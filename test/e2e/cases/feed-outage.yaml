@@ -91,6 +91,9 @@ steps:
     phase: vehicle-positions-slow
     # Each fetch now runs until Watchdog gives up, after about 10 seconds.
     collect_within: 45s
+    # A request Watchdog waited out would pass the checks as well, so ask
+    # feedsim whether Watchdog gave up at its own timeout.
+    client_gave_up: [vehicle_positions]
     checks:
       - name: V1's episode stays open
         get: "{v1_episode}"
@@ -113,6 +116,22 @@ steps:
         expect:
           body:
             - {path: closed_at, "null": true}
+
+  - name: the feed header is stale
+    phase: stale-header
+    checks:
+      # Watchdog judges staleness from each vehicle's own timestamp, not from
+      # the feed header. So an old header opens no stale_source_timestamp
+      # episode, and V1 stays open.
+      - name: only V1's episode is open
+        get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
+        stays_for_collections: 2
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.vehicle_id, equals: V1}
+            - {path: items.0.anomaly_type, equals: invalid_coordinate}
+            - {path: items, not_contains: {anomaly_type: stale_source_timestamp}}
 
   - name: recovered
     phase: healthy

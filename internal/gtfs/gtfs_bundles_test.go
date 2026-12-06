@@ -350,18 +350,82 @@ func TestGetEarliestAndLatestServiceDates(t *testing.T) {
 	staticStore.Set(server.ServerKey(), staticData)
 	loc, _ := time.LoadLocation("America/Los_Angeles")
 	// make sure these already exist in the test data
-	expectedEarliestEndDate := time.Date(2024, 11, 22, 0, 0, 0, 0, loc)
 	expectedLatestEndDate := time.Date(2025, 03, 28, 0, 0, 0, 0, loc)
-	actualEarliest, actualLatest, err := getEarliestAndLatestServiceDates(staticData)
+	// The earliest date skips services that have already finished (#538).
+	for _, tc := range []struct {
+		name             string
+		now              time.Time
+		expectedEarliest time.Time
+	}{
+		// TLINE_Ext_Weekday runs only on 2024-11-22.
+		{"before any service ends", time.Date(2024, 11, 1, 20, 0, 0, 0, time.UTC), time.Date(2024, 11, 22, 0, 0, 0, 0, loc)},
+		// Services that ended before 2025-01-12 are skipped; one-day specials
+		// run that day.
+		{"finished services skipped", time.Date(2025, 1, 12, 20, 16, 38, 0, time.UTC), time.Date(2025, 1, 12, 0, 0, 0, 0, loc)},
+		{"every service finished", time.Date(2025, 4, 1, 20, 0, 0, 0, time.UTC), expectedLatestEndDate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actualEarliest, actualLatest, err := getEarliestAndLatestServiceDates(staticData, tc.now)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if !tc.expectedEarliest.Equal(actualEarliest) {
+				t.Fatalf("earliest date mismatch: expected %s, got %s", tc.expectedEarliest.Format("2006-01-02"), actualEarliest.Format("2006-01-02"))
+			}
+			if !expectedLatestEndDate.Equal(actualLatest) {
+				t.Fatalf("latest date mismatch: expected %s, got %s", expectedLatestEndDate.Format("2006-01-02"), actualLatest.Format("2006-01-02"))
+			}
+		})
+	}
+}
+
+// TestGetEarliestAndLatestServiceDatesIgnoresTrailingRemoval checks that a
+// removed date after a bundle's last service day does not push the latest
+// date out, which would hide a bundle that is about to run out (#538).
+func TestGetEarliestAndLatestServiceDatesIgnoresTrailingRemoval(t *testing.T) {
+	day := func(month time.Month, d int) time.Time { return time.Date(2027, month, d, 0, 0, 0, 0, time.UTC) }
+	staticData := &models.StaticData{Services: []remoteGtfs.Service{
+		{Id: "daily", Monday: true, Tuesday: true, Wednesday: true, Thursday: true, Friday: true, Saturday: true, Sunday: true, StartDate: day(1, 1), EndDate: day(1, 11)},
+		// The GTFS library extends a dates-only service's EndDate to its
+		// removal on 2027-04-30.
+		{Id: "special", StartDate: day(1, 10), EndDate: day(4, 30), AddedDates: []time.Time{day(1, 10)}, RemovedDates: []time.Time{day(4, 30)}},
+	}}
+	earliest, latest, err := getEarliestAndLatestServiceDates(staticData, day(1, 9))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-
-	if !expectedEarliestEndDate.Equal(actualEarliest) {
-		t.Fatalf("earliest date mismatch: expected %s, got %s", expectedEarliestEndDate.Format("2006-01-02"), actualEarliest.Format("2006-01-02"))
+	if !earliest.Equal(day(1, 10)) || !latest.Equal(day(1, 11)) {
+		t.Fatalf("dates = %s, %s, want 2027-01-10, 2027-01-11", earliest.Format("2006-01-02"), latest.Format("2006-01-02"))
 	}
-	if !expectedLatestEndDate.Equal(actualLatest) {
-		t.Fatalf("latest date mismatch: expected %s, got %s", expectedLatestEndDate.Format("2006-01-02"), actualLatest.Format("2006-01-02"))
+}
+
+// TestLastServiceDay covers how the fallback reads a parsed service: a
+// service with weekdays last runs on the last of those weekdays up to its
+// EndDate that is not removed, and one with none (as for a
+// calendar_dates.txt-only service) runs only on its added dates.
+func TestLastServiceDay(t *testing.T) {
+	// 2026-11-16 is a Monday and 2026-11-20 a Friday.
+	day := func(d int) time.Time { return time.Date(2026, 11, d, 0, 0, 0, 0, time.UTC) }
+	for _, tc := range []struct {
+		name    string
+		service remoteGtfs.Service
+		want    time.Time
+	}{
+		{"regular service ending on a day it runs", remoteGtfs.Service{Friday: true, StartDate: day(1), EndDate: day(20)}, day(20)},
+		{"regular service ending on a day it does not run", remoteGtfs.Service{Monday: true, StartDate: day(1), EndDate: day(20)}, day(16)},
+		{"regular service with its end date removed", remoteGtfs.Service{Friday: true, StartDate: day(1), EndDate: day(20), RemovedDates: []time.Time{day(20)}}, day(13)},
+		{"regular service with a later added date", remoteGtfs.Service{Sunday: true, StartDate: day(1), EndDate: day(20), AddedDates: []time.Time{day(25)}}, day(25)},
+		{"regular service that never runs in its range", remoteGtfs.Service{Monday: true, StartDate: day(17), EndDate: day(20)}, time.Time{}},
+		{"calendar row with no weekdays", remoteGtfs.Service{StartDate: day(1), EndDate: day(25), AddedDates: []time.Time{day(5)}}, day(5)},
+		{"dates-only service with a trailing removal", remoteGtfs.Service{StartDate: day(15), EndDate: day(30), AddedDates: []time.Time{day(15)}, RemovedDates: []time.Time{day(30)}}, day(15)},
+		{"dates-only service with only removals", remoteGtfs.Service{StartDate: day(30), EndDate: day(30), RemovedDates: []time.Time{day(30)}}, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := lastServiceDay(tc.service); !got.Equal(tc.want) {
+				t.Fatalf("last service day = %s, want %s", got, tc.want)
+			}
+		})
 	}
 }
 
