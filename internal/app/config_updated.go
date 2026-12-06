@@ -14,6 +14,8 @@ import (
 // the tracked-agency gauges, retires everything belonging to servers that have
 // left, and kicks an immediate bundle download for servers that have just
 // joined so they do not wait out the 24h refresh.
+// History removal relies on refreshConfig publishing Config.UpdateConfig
+// before OnConfigUpdated; refreshHistory then serializes the flush with ticks.
 //
 // It lives here rather than as a closure in main so that the ordering and the
 // empty-config guard below are under test; main has no test coverage.
@@ -50,6 +52,7 @@ func (app *Application) OnConfigUpdated(ctx context.Context, updated []models.Ob
 		app.HistoryService.SetServers(updated)
 	}
 
+	// RefreshConfig publishes the new config before calling OnConfigUpdated.
 	app.refreshHistory(ctx, updated)
 
 	var newcomers []models.ObaServer

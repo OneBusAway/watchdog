@@ -69,6 +69,12 @@ func buildVehiclePositions(s *Scenario, p *Phase, now time.Time) ([]byte, error)
 		}
 		if v.state.Stop != nil {
 			vp.StopId = proto.String(*v.state.Stop)
+			// The sequence is the stop's position in the trip, as in
+			// stop_times.txt, so the vehicle's trip, stop and sequence agree.
+			// validate makes sure the stop is on the trip.
+			if seq := trip.stopSequence(*v.state.Stop); seq > 0 {
+				vp.CurrentStopSequence = proto.Uint32(uint32(seq))
+			}
 		}
 		msg.Entity = append(msg.Entity, &gtfsrt.FeedEntity{Id: proto.String("vehicle-" + v.ID), Vehicle: vp})
 	}

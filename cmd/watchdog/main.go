@@ -20,6 +20,7 @@ import (
 	"github.com/getsentry/sentry-go"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"watchdog.onebusaway.org/internal/app"
+	"watchdog.onebusaway.org/internal/backup"
 	"watchdog.onebusaway.org/internal/config"
 	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/gtfs"
@@ -184,7 +185,12 @@ func main() {
 		logger,
 	)
 
-	app := app.New(&cfg, logger, client, version, droppedStore, investigationDB, investigationTokens)
+	// The sidecar backup freshness check is enabled only when every required
+	// WATCHDOG_SIDECAR_BACKUP_* variable is set. A partial configuration is logged and
+	// reported (by variable name, never value) and leaves it disabled.
+	backupCfg := sidecarBackupConfig(logger)
+
+	app := app.New(&cfg, logger, client, version, droppedStore, investigationDB, investigationTokens, backupCfg)
 
 	// Insert the stop cluster scheme investigation history assigns stops
 	// under, if it is missing. A no-op without the investigation store.
@@ -222,6 +228,16 @@ func main() {
 
 	// Cron job to prune unmatched-stop gauge series that have not been seen for 24 hours
 	go app.MetricsService.UnmatchedStopTracker.ClearRoutine(ctx, 15*time.Minute, 24*time.Hour)
+
+	// Cron job to delete expired investigation history now and every 24 hours.
+	// It reads the server list on every run, since --config-url can change it.
+	go app.HistoryService.RetentionRoutine(ctx, app.ConfigService.Config.GetServers)
+
+	// List the sidecar's Litestream replica every minute and export how old
+	// its newest backup object is. See internal/backup for the listing strategy.
+	if app.BackupService != nil {
+		go app.BackupService.Run(ctx, backup.DefaultCheckInterval)
+	}
 
 	// If a remote URL is specified, refresh the configuration every minute
 	if *configURL != "" {
@@ -319,4 +335,19 @@ func openInvestigationDB(ctx context.Context, databaseURL string, logger *slog.L
 
 	logger.Info("Investigation database connected and migrated")
 	return pool
+}
+
+// sidecarBackupConfig reads the sidecar backup freshness check's configuration
+// from the environment, or returns nil when the check is disabled. The
+// credentials are never logged.
+func sidecarBackupConfig(logger *slog.Logger) *backup.Config {
+	cfg, err := backup.ConfigFromEnv(os.Getenv)
+	switch {
+	case err != nil:
+		logger.Error("Sidecar backup freshness check disabled", "err", err)
+		report.ReportError(err, sentry.LevelWarning)
+	case cfg == nil:
+		logger.Info("WATCHDOG_SIDECAR_BACKUP_* is not set; sidecar backup freshness check is disabled")
+	}
+	return cfg
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"time"
 
 	"watchdog.onebusaway.org/internal/gtfs"
@@ -109,8 +110,8 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 	serverKey := models.ServerKey(serverBaseUrl, agencyID)
 	serverURL := utils.SanitizeServerURL(serverBaseUrl)
 
-	url := fmt.Sprintf("%s/api/where/metrics.json?key=%s", serverBaseUrl, apiKey)
-	sanitizedURL := utils.SanitizeServerURL(url)
+	endpoint := fmt.Sprintf("%s/api/where/metrics.json?key=%s", serverBaseUrl, url.QueryEscape(apiKey))
+	sanitizedURL := utils.SanitizeServerURL(endpoint)
 	receivedAt := prefetchedAt
 	// If prefetchedMetrics is nil, fetch the metrics from the OBA server. Otherwise, use the provided prefetchedMetrics data.
 	if prefetchedMetrics == nil {
@@ -128,7 +129,7 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 
 		logger.Info("Fetching metrics from OBA server", "agency_id", agencyID, "server_name", serverName, "url", sanitizedURL)
 
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			// The parse error can echo the request URL, which carries the API key.
 			err = utils.SanitizeErrorURL(fmt.Errorf("failed to create metrics request: %w", err), serverBaseUrl, apiKey)
@@ -140,7 +141,9 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 			})
 			return nil, time.Time{}, err
 		}
-		resp, err := client.Do(req)
+		// Go sets Referer to the previous URL, query included, so a redirect
+		// would otherwise send the API key to the next host.
+		resp, err := utils.ClientWithoutQueryReferer(client).Do(req)
 		if err != nil {
 			// The *url.Error from client.Do repeats the raw request URL,
 			// including ?key=, so sanitize the whole message.

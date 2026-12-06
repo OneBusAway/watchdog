@@ -2,6 +2,8 @@ package utils
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -235,4 +237,103 @@ func TestSanitizeErrorURLRedactsAppendedQueryAndRedirectApostrophe(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestClientWithoutQueryReferer(t *testing.T) {
+	const apiKey = "SUPERSECRETOBAKEY"
+
+	t.Run("nil client stays nil", func(t *testing.T) {
+		if ClientWithoutQueryReferer(nil) != nil {
+			t.Fatal("nil client was wrapped")
+		}
+	})
+
+	t.Run("does not modify the original client", func(t *testing.T) {
+		original := &http.Client{}
+		wrapped := ClientWithoutQueryReferer(original)
+		if original.CheckRedirect != nil {
+			t.Fatal("original client CheckRedirect was set")
+		}
+		if wrapped.CheckRedirect == nil {
+			t.Fatal("wrapped client has no CheckRedirect")
+		}
+	})
+
+	t.Run("cross-origin redirect drops the query", func(t *testing.T) {
+		var gotReferer, gotRawQuery string
+		destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotReferer = r.Referer()
+			gotRawQuery = r.URL.RawQuery
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer destination.Close()
+
+		var sourceSawKey bool
+		source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			sourceSawKey = r.URL.Query().Get("key") == apiKey
+			http.Redirect(w, r, destination.URL+"/api/where/metrics.json", http.StatusFound)
+		}))
+		defer source.Close()
+
+		client := ClientWithoutQueryReferer(&http.Client{})
+		resp, err := client.Get(source.URL + "/api/where/metrics.json?key=" + url.QueryEscape(apiKey))
+		if err != nil {
+			t.Fatalf("redirected request: %v", err)
+		}
+		resp.Body.Close()
+		if !sourceSawKey {
+			t.Fatal("first request did not receive the API key")
+		}
+		if strings.Contains(gotReferer, apiKey) || strings.Contains(gotReferer, "key=") {
+			t.Fatalf("cross-origin Referer %q contains the API key", gotReferer)
+		}
+		if strings.Contains(gotRawQuery, apiKey) || strings.Contains(gotRawQuery, "key=") {
+			t.Fatalf("cross-origin URL query %q contains the API key", gotRawQuery)
+		}
+		if !strings.Contains(gotReferer, "/api/where/metrics.json") {
+			t.Fatalf("cross-origin Referer %q lost the request path", gotReferer)
+		}
+	})
+
+	t.Run("same-origin redirect keeps the key on the next URL", func(t *testing.T) {
+		var gotReferer, gotKey string
+		mux := http.NewServeMux()
+		mux.HandleFunc("/next", func(w http.ResponseWriter, r *http.Request) {
+			gotReferer = r.Referer()
+			gotKey = r.URL.Query().Get("key")
+			w.WriteHeader(http.StatusNoContent)
+		})
+		mux.HandleFunc("/start", func(w http.ResponseWriter, r *http.Request) {
+			target := "/next?key=" + url.QueryEscape(apiKey)
+			http.Redirect(w, r, target, http.StatusFound)
+		})
+		server := httptest.NewServer(mux)
+		defer server.Close()
+
+		client := ClientWithoutQueryReferer(&http.Client{})
+		resp, err := client.Get(server.URL + "/start?key=" + url.QueryEscape(apiKey))
+		if err != nil {
+			t.Fatalf("redirected request: %v", err)
+		}
+		resp.Body.Close()
+		if gotKey != apiKey {
+			t.Fatalf("same-origin URL key = %q, want the API key kept", gotKey)
+		}
+		if strings.Contains(gotReferer, apiKey) || strings.Contains(gotReferer, "key=") {
+			t.Fatalf("same-origin Referer %q contains the API key", gotReferer)
+		}
+	})
+
+	t.Run("redirect loop is stopped", func(t *testing.T) {
+		loop := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/loop", http.StatusFound)
+		}))
+		defer loop.Close()
+
+		client := ClientWithoutQueryReferer(&http.Client{})
+		_, err := client.Get(loop.URL + "/loop")
+		if err == nil || !strings.Contains(err.Error(), "stopped after 10 redirects") {
+			t.Fatalf("redirect loop error = %v, want the redirect limit", err)
+		}
+	})
 }

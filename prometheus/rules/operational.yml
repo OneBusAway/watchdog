@@ -19,7 +19,7 @@ groups:
             unavailable for 2m+ (oba_api_status={{ $value }}).
       - alert: GTFSBundleExpiringSoon
         expr: |
-          (gtfs_bundle_days_until_earliest_expiration < 3)
+          (gtfs_bundle_days_until_latest_expiration < 3)
           and on (agency_id, server_url) (gtfs_static_bundle_current == 1)
         for: 10m
         labels:
@@ -27,8 +27,8 @@ groups:
         annotations:
           summary: "GTFS bundle expiring soon for {{ $labels.agency_name }} ({{ $labels.agency_id }})"
           description: >-
-            The earliest GTFS bundle for {{ $labels.agency_name }} ({{ $labels.agency_id }})
-            at {{ $labels.server_url }} expires in {{ $value }} days, below the 3-day threshold.
+            The GTFS bundle for {{ $labels.agency_name }} ({{ $labels.agency_id }})
+            at {{ $labels.server_url }} runs out of service in {{ $value }} days, below the 3-day threshold.
       - alert: GTFSStaticFeedAgencyMappingFailure
         expr: gtfs_static_feed_agency_mapping_failure == 1
         for: 10m

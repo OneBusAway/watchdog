@@ -1,5 +1,5 @@
 name: feed-outage
-description: Endpoint faults for consumers that need to handle broken feeds.
+description: An open incident, then endpoint faults, for consumers that need to handle broken feeds without losing track of what was already open.
 agency:
   id: sim
   name: Sim Transit
@@ -19,22 +19,58 @@ trips:
 vehicles:
   - {id: V1, trip: T1, lat: 47.6020, lon: -122.3320, status: IN_TRANSIT_TO, stop: S2}
   - {id: V2, trip: T2, lat: 47.6120, lon: -122.3420, status: IN_TRANSIT_TO, stop: S3}
-  - {id: V3, trip: T3, lat: 47.6050, lon: -122.3350, status: STOPPED_AT, stop: S2}
+  - {id: V3, trip: T3, lat: 47.6100, lon: -122.3400, status: STOPPED_AT, stop: S3}
+requires: [vehicle_positions, oba_metrics]
+# The incident is V1 at 0,0 (invalid_coordinate) and stop S2 reported as
+# unmatched. Every fault phase keeps it, so the only change a consumer sees
+# is the broken endpoint. A consumer that can't read a source mustn't treat
+# what it last saw there as gone, so the incident's episodes must stay open
+# through every fault, and close only once the healthy phase is served.
 phases:
   - name: healthy
+  - name: incident
+    description: V1 is at 0,0 and OBA reports stop S2 as unmatched.
+    vehicles:
+      V1: {lat: 0, lon: 0}
+    oba:
+      unmatched_stops: [S2]
+  # Each fault phase requires the resource it breaks, since the error is what
+  # a consumer is meant to see.
   - name: vehicle-positions-500
-    description: The vehicle positions feed answers 500.
+    description: The incident continues, and the vehicle positions feed answers 500.
+    requires: [vehicle_positions]
+    vehicles:
+      V1: {lat: 0, lon: 0}
+    oba:
+      unmatched_stops: [S2]
     faults:
       vehicle_positions: {status: 500}
   - name: vehicle-positions-garbage
-    description: The vehicle positions feed answers 200 with a body that is not protobuf.
+    description: The incident continues, and the vehicle positions feed answers 200 with a body that is not protobuf.
+    requires: [vehicle_positions]
+    vehicles:
+      V1: {lat: 0, lon: 0}
+    oba:
+      unmatched_stops: [S2]
     faults:
       vehicle_positions: {body: garbage}
   - name: stale-header
-    description: The feed header timestamp is 15 minutes old.
+    description: The incident continues, and the feed header timestamp is 15 minutes old.
+    requires: [vehicle_positions]
+    vehicles:
+      V1: {lat: 0, lon: 0}
+    oba:
+      unmatched_stops: [S2]
     faults:
       vehicle_positions: {header_timestamp_offset: -15m}
   - name: oba-down
-    description: Every OBA API call answers 503.
+    description: The incident continues, and every OBA API call answers 503.
+    # A consumer that can't reach current-time stops there, so metrics.json
+    # never gets requested.
+    requires: [oba_current_time]
+    vehicles:
+      V1: {lat: 0, lon: 0}
+    oba:
+      unmatched_stops: [S2]
     faults:
       oba: {status: 503}

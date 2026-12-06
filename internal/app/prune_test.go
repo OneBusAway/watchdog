@@ -1,11 +1,16 @@
 package app
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/geo"
+	"watchdog.onebusaway.org/internal/gtfs"
+	"watchdog.onebusaway.org/internal/history"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
 )
@@ -352,5 +357,63 @@ func TestPruneStaleServersRetiresServerScopedSeriesOnAScopeChange(t *testing.T) 
 	}
 	if seriesCount(metrics.RealtimeVehiclePositions, prometheus.Labels{"server_url": url, "agency_id": "agency-a"}) == 0 {
 		t.Error("the surviving agency's series must not be retired")
+	}
+}
+
+func TestPruneStaleServersWithHistoryServiceNoDB(t *testing.T) {
+	app := newTestApplication(t)
+	kept := models.ObaServer{ServerName: "kept", AgencyID: "agency-a", ObaBaseURL: "https://kept.example.com"}
+	app.HistoryService = history.NewHistoryService(nil, app.Logger, "test", []models.ObaServer{kept})
+
+	// Must run cleanly when investigation DB storage is disabled (pool == nil).
+	app.PruneStaleServers([]models.ObaServer{kept})
+}
+
+func TestPruneStaleServersPrunesHistoryStaticVersions(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	app := newTestApplication(t)
+
+	kept := models.ObaServer{ServerName: "kept", AgencyID: "agency-a", AgencyName: "Kept", ObaBaseURL: "https://kept.example.com"}
+	gone := models.ObaServer{ServerName: "gone", AgencyID: "agency-b", AgencyName: "Gone", ObaBaseURL: "https://gone.example.com"}
+
+	app.GtfsService.StaticStore.SetConfiguredServers([]models.ObaServer{kept, gone})
+	app.HistoryService = history.NewHistoryService(pool, app.Logger, "test", []models.ObaServer{kept, gone})
+	app.HistoryService.SetStaticStore(app.GtfsService.StaticStore)
+
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	for i, server := range []models.ObaServer{kept, gone} {
+		hash := strings.Repeat(string(rune('a'+i)), 64)
+		app.HistoryService.StaticVersionObserver()(gtfs.StaticVersionPublication{
+			Server:      server,
+			PublishedAt: now,
+			Feeds:       []gtfs.StaticFeedContent{{URL: "https://feeds.example.com/gtfs.zip", ContentSHA256: hash}},
+			Agencies:    []gtfs.StaticPublishedAgency{{AgencyID: server.AgencyID, AgencyName: server.AgencyName}},
+			BoundingBoxes: map[string]geo.BoundingBox{
+				server.ServerKey(): {MinLat: 47.0, MaxLat: 47.5, MinLon: -122.5, MaxLon: -122.0},
+			},
+		})
+	}
+
+	if _, ok := app.HistoryService.CurrentStaticVersion(gone.ServerKey()); !ok {
+		t.Fatal("expected gone static version to be cached before prune")
+	}
+	if _, ok := app.HistoryService.CurrentBoundingBox(gone.ServerKey()); !ok {
+		t.Fatal("expected gone bounding box to be cached before prune")
+	}
+
+	app.GtfsService.StaticStore.SetConfiguredServers([]models.ObaServer{kept})
+	app.PruneStaleServers([]models.ObaServer{kept})
+
+	if _, ok := app.HistoryService.CurrentStaticVersion(gone.ServerKey()); ok {
+		t.Error("expected departed server's HistoryService static version to be pruned")
+	}
+	if _, ok := app.HistoryService.CurrentBoundingBox(gone.ServerKey()); ok {
+		t.Error("expected departed server's HistoryService bounding box to be pruned")
+	}
+	if _, ok := app.HistoryService.CurrentStaticVersion(kept.ServerKey()); !ok {
+		t.Error("expected configured server's HistoryService static version to survive")
+	}
+	if _, ok := app.HistoryService.CurrentBoundingBox(kept.ServerKey()); !ok {
+		t.Error("expected configured server's HistoryService bounding box to survive")
 	}
 }

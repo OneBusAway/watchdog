@@ -1,0 +1,34 @@
+name: static-change
+description: OBA reports a stop that isn't in the static GTFS, then the static GTFS adds it, then takes it out again, for consumers that follow bundle changes while running.
+agency:
+  id: sim
+  name: Sim Transit
+  timezone: America/Los_Angeles
+stops:
+  - {id: S1, name: First Ave, lat: 47.6000, lon: -122.3300}
+  - {id: S2, name: Second Ave, lat: 47.6050, lon: -122.3350}
+  - {id: S3, name: Third Ave, lat: 47.6100, lon: -122.3400}
+routes:
+  - {id: R1, short_name: "1", long_name: Downtown Loop, type: 3}
+trips:
+  - {id: T1, route: R1, stops: [S1, S2, S3]}
+vehicles:
+  - {id: V1, trip: T1, lat: 47.6020, lon: -122.3320, status: IN_TRANSIT_TO, stop: S2}
+requires: [vehicle_positions, oba_metrics]
+# metadata.json reports the hash of the bundle each phase serves, so a
+# consumer that compares it with its own copy notices when ghost-added adds
+# GHOST and when cleared takes it out again.
+phases:
+  - name: healthy
+  - name: reporting
+    description: OBA reports stop GHOST, which isn't in the static GTFS, as unmatched.
+    oba:
+      unmatched_stops: [GHOST]
+  - name: ghost-added
+    description: OBA still reports GHOST, and the static GTFS now has it.
+    oba:
+      unmatched_stops: [GHOST]
+    static_stops:
+      - {id: GHOST, name: Ghost Stop, lat: 47.6070, lon: -122.3370}
+  - name: cleared
+    description: OBA no longer reports GHOST, and the static GTFS is back to the scenario's own stops.

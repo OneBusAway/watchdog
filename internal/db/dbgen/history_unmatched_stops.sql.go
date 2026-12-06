@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const closeUnmatchedStopEpisode = `-- name: CloseUnmatchedStopEpisode :exec
+const closeUnmatchedStopEpisode = `-- name: CloseUnmatchedStopEpisode :execrows
 UPDATE unmatched_stop_episode
 SET closing_response_agency_id = $1::bigint,
     close_reason = $2,
@@ -31,14 +31,17 @@ type CloseUnmatchedStopEpisodeParams struct {
 // closing response is the poll that no longer reported the stop, or one of
 // the agency-disappearance reasons when it is the agency's last complete
 // response (migration 00004).
-func (q *Queries) CloseUnmatchedStopEpisode(ctx context.Context, arg CloseUnmatchedStopEpisodeParams) error {
-	_, err := q.db.Exec(ctx, closeUnmatchedStopEpisode,
+func (q *Queries) CloseUnmatchedStopEpisode(ctx context.Context, arg CloseUnmatchedStopEpisodeParams) (int64, error) {
+	result, err := q.db.Exec(ctx, closeUnmatchedStopEpisode,
 		arg.ClosingResponseAgencyID,
 		arg.CloseReason,
 		arg.LastReportedAt,
 		arg.UnmatchedStopEpisodeID,
 	)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const ensureClusterScheme = `-- name: EnsureClusterScheme :exec
@@ -451,16 +454,15 @@ func (q *Queries) ListRemovedServersWithOpenUnmatchedStops(ctx context.Context, 
 	return items, nil
 }
 
-const saveUnmatchedStopLastReported = `-- name: SaveUnmatchedStopLastReported :exec
+const saveUnmatchedStopLastReported = `-- name: SaveUnmatchedStopLastReported :execrows
 UPDATE unmatched_stop_episode e
-SET last_reported_at = v.last_reported_at
+SET last_reported_at = GREATEST(e.last_reported_at, v.last_reported_at)
 FROM (
     SELECT unnest($1::bigint[]) AS episode_id,
            unnest($2::timestamptz[]) AS last_reported_at
 ) v
 WHERE e.unmatched_stop_episode_id = v.episode_id
   AND e.closing_response_agency_id IS NULL
-  AND e.last_reported_at < v.last_reported_at
 `
 
 type SaveUnmatchedStopLastReportedParams struct {
@@ -470,10 +472,15 @@ type SaveUnmatchedStopLastReportedParams struct {
 
 // Saves the last_reported_at of several open episodes in one statement.
 // last_reported_at[i] is the time for episode_ids[i]. A stored value only
-// moves forward.
-func (q *Queries) SaveUnmatchedStopLastReported(ctx context.Context, arg SaveUnmatchedStopLastReportedParams) error {
-	_, err := q.db.Exec(ctx, saveUnmatchedStopLastReported, arg.EpisodeIds, arg.LastReportedAt)
-	return err
+// moves forward. Matching without the time guard lets RowsAffected() report
+// how many episodes are still open in the database; any missing row means the
+// in-memory cache is stale.
+func (q *Queries) SaveUnmatchedStopLastReported(ctx context.Context, arg SaveUnmatchedStopLastReportedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, saveUnmatchedStopLastReported, arg.EpisodeIds, arg.LastReportedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const upsertS2Cell = `-- name: UpsertS2Cell :exec

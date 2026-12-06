@@ -22,7 +22,11 @@ type Scenario struct {
 	Routes      []Route   `yaml:"routes"`
 	Trips       []Trip    `yaml:"trips"`
 	Vehicles    []Vehicle `yaml:"vehicles"`
-	Phases      []Phase   `yaml:"phases"`
+	// Requires lists the resources a consumer must fetch in each phase before
+	// a test checks it, so the test knows the consumer has seen the phase's
+	// data. A phase can override it with its own list. See checkRequires.
+	Requires []string `yaml:"requires"`
+	Phases   []Phase  `yaml:"phases"`
 }
 
 type Agency struct {
@@ -110,16 +114,39 @@ type Phase struct {
 	Description string `yaml:"description"`
 	// Hold auto-advances to the next phase after this long. Zero (the
 	// default) keeps the phase until the control API changes it.
-	Hold     Duration                `yaml:"hold"`
+	Hold Duration `yaml:"hold"`
+	// Requires overrides the scenario's list for this phase, for phases that
+	// change a different resource from the rest, such as an outage of one
+	// feed. After loading, it holds the list that applies to the phase.
+	Requires []string                `yaml:"requires"`
 	Vehicles map[string]VehicleState `yaml:"vehicles"`
 	OBA      OBAState                `yaml:"oba"`
 	Faults   Faults                  `yaml:"faults"`
+	// StaticStops are stops the phase adds to the scenario's static GTFS, so
+	// switching to the phase changes the bundle and the hash metadata.json
+	// reports for it; see Simulator.staticZip.
+	StaticStops []Stop `yaml:"static_stops"`
+}
+
+// staticKey identifies what the phase adds to the static GTFS. Two phases
+// with the same key serve the same bundle.
+func (p *Phase) staticKey() string {
+	return fmt.Sprint(p.StaticStops)
 }
 
 // OBAState is what the fake OBA server reports in metrics.json.
 type OBAState struct {
 	UnmatchedStops []string `yaml:"unmatched_stops"`
 	UnmatchedTrips []string `yaml:"unmatched_trips"`
+	// AgencyListed false leaves the agency out of metrics.json, as OBA does
+	// when it stops serving the agency: out of agencyIDs and out of every
+	// per-agency count and list. Nil means listed.
+	AgencyListed *bool `yaml:"agency_listed"`
+}
+
+// agencyListed reports whether metrics.json lists the scenario's agency.
+func (o OBAState) agencyListed() bool {
+	return o.AgencyListed == nil || *o.AgencyListed
 }
 
 // Faults break individual endpoints.
@@ -235,8 +262,12 @@ func (s *Scenario) validate() error {
 	if len(s.Phases) == 0 {
 		s.Phases = []Phase{{Name: "baseline"}}
 	}
+	if err := checkRequires("requires", s.Requires); err != nil {
+		return err
+	}
 	names := map[string]bool{}
-	for _, p := range s.Phases {
+	for i := range s.Phases {
+		p := &s.Phases[i]
 		if p.Name == "" {
 			return fmt.Errorf("every phase needs a name")
 		}
@@ -249,6 +280,68 @@ func (s *Scenario) validate() error {
 				return fmt.Errorf("phase %s: unknown vehicle %q", p.Name, id)
 			}
 		}
+		if err := s.checkVehicleStops(p); err != nil {
+			return err
+		}
+		added := map[string]bool{}
+		for _, st := range p.StaticStops {
+			switch {
+			case st.ID == "":
+				return fmt.Errorf("phase %s: static_stops: every stop needs an id", p.Name)
+			case stops[st.ID] || added[st.ID]:
+				return fmt.Errorf("phase %s: static_stops: stop %q is already in the static GTFS", p.Name, st.ID)
+			}
+			added[st.ID] = true
+		}
+		if p.Requires == nil {
+			p.Requires = s.Requires
+		}
+		// Every phase must say what it needs. A phase exists to be checked, and
+		// a check only means something once the consumer has read the data the
+		// phase is about, healthy and recovered phases included. A default
+		// would be a guess that nobody notices going stale.
+		if len(p.Requires) == 0 {
+			return fmt.Errorf("phase %s: requires is missing; list the resources a consumer must fetch in this phase, on the phase or the scenario", p.Name)
+		}
+		if err := checkRequires("phase "+p.Name+": requires", p.Requires); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// checkVehicleStops rejects a vehicle whose stop, in the phase, isn't on its
+// trip. The feed would then describe a vehicle at a stop its trip never
+// visits, which is invalid transit data of its own, and a test meant for
+// another anomaly would also be testing that.
+func (s *Scenario) checkVehicleStops(p *Phase) error {
+	for _, v := range s.Vehicles {
+		st := v.VehicleState.merge(p.Vehicles[v.ID])
+		if st.Stop == nil {
+			continue
+		}
+		if s.trip(v.Trip).stopSequence(*st.Stop) == 0 {
+			return fmt.Errorf("phase %s: vehicle %s: stop %q isn't on trip %s", p.Name, v.ID, *st.Stop, v.Trip)
+		}
+	}
+	return nil
+}
+
+// checkRequires rejects unknown resources and those that can't be required,
+// at startup, so a mistake in a scenario file fails loudly instead of making
+// a test wait until it times out.
+func checkRequires(field string, list []string) error {
+	seen := map[string]bool{}
+	for _, r := range list {
+		switch {
+		case !knownResources[r]:
+			return fmt.Errorf("%s: unknown resource %q", field, r)
+		case !requirable[r]:
+			return fmt.Errorf("%s: %q can't be required: consumers don't fetch it on every collection, so a test would wait for it forever", field, r)
+		case seen[r]:
+			return fmt.Errorf("%s: %q is listed twice", field, r)
+		}
+		seen[r] = true
 	}
 	return nil
 }
@@ -260,6 +353,17 @@ func (s *Scenario) phaseIndex(name string) int {
 		}
 	}
 	return -1
+}
+
+// stopSequence returns the stop_sequence of stopID in the trip, numbered from
+// 1 as in stop_times.txt, or 0 if the trip doesn't visit it.
+func (t *Trip) stopSequence(stopID string) int {
+	for i, id := range t.Stops {
+		if id == stopID {
+			return i + 1
+		}
+	}
+	return 0
 }
 
 func (s *Scenario) trip(id string) *Trip {

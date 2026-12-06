@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 
 	"github.com/getsentry/sentry-go"
@@ -169,6 +170,7 @@ func serverIdentityFromRaw(raw json.RawMessage) (identity string, tags map[strin
 	if fields.AgencyName == "" {
 		fields.AgencyName = fields.LegacyName
 	}
+	fields.AgencyID = strings.TrimSpace(fields.AgencyID)
 	tags = make(map[string]string, 3)
 	if fields.ServerName != "" {
 		tags["server_name"] = fields.ServerName

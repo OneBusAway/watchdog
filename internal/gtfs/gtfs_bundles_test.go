@@ -350,18 +350,82 @@ func TestGetEarliestAndLatestServiceDates(t *testing.T) {
 	staticStore.Set(server.ServerKey(), staticData)
 	loc, _ := time.LoadLocation("America/Los_Angeles")
 	// make sure these already exist in the test data
-	expectedEarliestEndDate := time.Date(2024, 11, 22, 0, 0, 0, 0, loc)
 	expectedLatestEndDate := time.Date(2025, 03, 28, 0, 0, 0, 0, loc)
-	actualEarliest, actualLatest, err := getEarliestAndLatestServiceDates(staticData)
+	// The earliest date skips services that have already finished (#538).
+	for _, tc := range []struct {
+		name             string
+		now              time.Time
+		expectedEarliest time.Time
+	}{
+		// TLINE_Ext_Weekday runs only on 2024-11-22.
+		{"before any service ends", time.Date(2024, 11, 1, 20, 0, 0, 0, time.UTC), time.Date(2024, 11, 22, 0, 0, 0, 0, loc)},
+		// Services that ended before 2025-01-12 are skipped; one-day specials
+		// run that day.
+		{"finished services skipped", time.Date(2025, 1, 12, 20, 16, 38, 0, time.UTC), time.Date(2025, 1, 12, 0, 0, 0, 0, loc)},
+		{"every service finished", time.Date(2025, 4, 1, 20, 0, 0, 0, time.UTC), expectedLatestEndDate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			actualEarliest, actualLatest, err := getEarliestAndLatestServiceDates(staticData, tc.now)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if !tc.expectedEarliest.Equal(actualEarliest) {
+				t.Fatalf("earliest date mismatch: expected %s, got %s", tc.expectedEarliest.Format("2006-01-02"), actualEarliest.Format("2006-01-02"))
+			}
+			if !expectedLatestEndDate.Equal(actualLatest) {
+				t.Fatalf("latest date mismatch: expected %s, got %s", expectedLatestEndDate.Format("2006-01-02"), actualLatest.Format("2006-01-02"))
+			}
+		})
+	}
+}
+
+// TestGetEarliestAndLatestServiceDatesIgnoresTrailingRemoval checks that a
+// removed date after a bundle's last service day does not push the latest
+// date out, which would hide a bundle that is about to run out (#538).
+func TestGetEarliestAndLatestServiceDatesIgnoresTrailingRemoval(t *testing.T) {
+	day := func(month time.Month, d int) time.Time { return time.Date(2027, month, d, 0, 0, 0, 0, time.UTC) }
+	staticData := &models.StaticData{Services: []remoteGtfs.Service{
+		{Id: "daily", Monday: true, Tuesday: true, Wednesday: true, Thursday: true, Friday: true, Saturday: true, Sunday: true, StartDate: day(1, 1), EndDate: day(1, 11)},
+		// The GTFS library extends a dates-only service's EndDate to its
+		// removal on 2027-04-30.
+		{Id: "special", StartDate: day(1, 10), EndDate: day(4, 30), AddedDates: []time.Time{day(1, 10)}, RemovedDates: []time.Time{day(4, 30)}},
+	}}
+	earliest, latest, err := getEarliestAndLatestServiceDates(staticData, day(1, 9))
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-
-	if !expectedEarliestEndDate.Equal(actualEarliest) {
-		t.Fatalf("earliest date mismatch: expected %s, got %s", expectedEarliestEndDate.Format("2006-01-02"), actualEarliest.Format("2006-01-02"))
+	if !earliest.Equal(day(1, 10)) || !latest.Equal(day(1, 11)) {
+		t.Fatalf("dates = %s, %s, want 2027-01-10, 2027-01-11", earliest.Format("2006-01-02"), latest.Format("2006-01-02"))
 	}
-	if !expectedLatestEndDate.Equal(actualLatest) {
-		t.Fatalf("latest date mismatch: expected %s, got %s", expectedLatestEndDate.Format("2006-01-02"), actualLatest.Format("2006-01-02"))
+}
+
+// TestLastServiceDay covers how the fallback reads a parsed service: a
+// service with weekdays last runs on the last of those weekdays up to its
+// EndDate that is not removed, and one with none (as for a
+// calendar_dates.txt-only service) runs only on its added dates.
+func TestLastServiceDay(t *testing.T) {
+	// 2026-11-16 is a Monday and 2026-11-20 a Friday.
+	day := func(d int) time.Time { return time.Date(2026, 11, d, 0, 0, 0, 0, time.UTC) }
+	for _, tc := range []struct {
+		name    string
+		service remoteGtfs.Service
+		want    time.Time
+	}{
+		{"regular service ending on a day it runs", remoteGtfs.Service{Friday: true, StartDate: day(1), EndDate: day(20)}, day(20)},
+		{"regular service ending on a day it does not run", remoteGtfs.Service{Monday: true, StartDate: day(1), EndDate: day(20)}, day(16)},
+		{"regular service with its end date removed", remoteGtfs.Service{Friday: true, StartDate: day(1), EndDate: day(20), RemovedDates: []time.Time{day(20)}}, day(13)},
+		{"regular service with a later added date", remoteGtfs.Service{Sunday: true, StartDate: day(1), EndDate: day(20), AddedDates: []time.Time{day(25)}}, day(25)},
+		{"regular service that never runs in its range", remoteGtfs.Service{Monday: true, StartDate: day(17), EndDate: day(20)}, time.Time{}},
+		{"calendar row with no weekdays", remoteGtfs.Service{StartDate: day(1), EndDate: day(25), AddedDates: []time.Time{day(5)}}, day(5)},
+		{"dates-only service with a trailing removal", remoteGtfs.Service{StartDate: day(15), EndDate: day(30), AddedDates: []time.Time{day(15)}, RemovedDates: []time.Time{day(30)}}, day(15)},
+		{"dates-only service with only removals", remoteGtfs.Service{StartDate: day(30), EndDate: day(30), RemovedDates: []time.Time{day(30)}}, time.Time{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := lastServiceDay(tc.service); !got.Equal(tc.want) {
+				t.Fatalf("last service day = %s, want %s", got, tc.want)
+			}
+		})
 	}
 }
 
@@ -1898,5 +1962,166 @@ func TestStoreStaticSnapshotServerModeDropsBoxesWithoutUsableCoordinates(t *test
 	}
 	if len(published.boxes) != 0 {
 		t.Errorf("published boxes = %+v, want none", published.boxes)
+	}
+}
+
+func TestStoreStaticSnapshotServerModeReportsUnionBoundingBoxErrorOnce(t *testing.T) {
+	rec := report.CaptureSentry(t)
+
+	server := models.ObaServer{ServerName: "multi", ObaBaseURL: "https://example.com"}
+	serverScopedKey := models.ServerKey(server.ObaBaseURL, "")
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	store, boxes := NewStaticStore(), geo.NewBoundingBoxStore()
+	boxes.Set(serverScopedKey, geo.BoundingBox{MinLat: 47.0, MaxLat: 48.0, MinLon: -123.0, MaxLon: -122.0})
+
+	broken := makeSyntheticBundle(t, "agency-A", "Agency A", "https://a.example", []remoteGtfs.Stop{{Id: "S1"}})
+	broken.Agencies = append(broken.Agencies, remoteGtfs.Agency{Id: "agency-B", Name: "Agency B"})
+
+	observerCalls := 0
+	observer := func(models.ObaServer, string, string, *models.StaticData) {
+		observerCalls++
+		if _, ok := boxes.Get(serverScopedKey); ok {
+			t.Errorf("expected stale server-scoped box %q to be deleted before observer call %d", serverScopedKey, observerCalls)
+		}
+	}
+
+	if _, err := storeStaticSnapshot(server, broken, store, boxes, NewRouteAgencyIndex(), observer, logger); err != nil {
+		t.Fatalf("storeStaticSnapshot: %v", err)
+	}
+	if observerCalls != 2 {
+		t.Fatalf("observer calls = %d, want 2", observerCalls)
+	}
+
+	logStr := logBuf.String()
+	if got := strings.Count(logStr, "Could not compute server-wide bounding box"); got != 1 {
+		t.Fatalf("expected 1 server-wide bounding-box log, got %d:\n%s", got, logStr)
+	}
+	if !strings.Contains(logStr, fmt.Sprintf("server_key=%s", serverScopedKey)) {
+		t.Errorf("expected server-wide log to carry server_key=%s, got:\n%s", serverScopedKey, logStr)
+	}
+	if got := strings.Count(logStr, "Could not compute agency bounding box"); got != 2 {
+		t.Errorf("expected 2 per-agency bounding-box logs, got %d:\n%s", got, logStr)
+	}
+
+	var serverWideEvents, agencyEvents int
+	for _, event := range rec.Events() {
+		msg := event.Message
+		if len(event.Exception) > 0 {
+			msg = event.Exception[0].Value
+		}
+		if strings.Contains(msg, "could not compute server-wide bounding box") {
+			serverWideEvents++
+		}
+		if strings.Contains(msg, "could not compute agency bounding box") {
+			agencyEvents++
+		}
+	}
+	if serverWideEvents != 1 {
+		t.Fatalf("expected 1 server-wide Sentry event, got %d", serverWideEvents)
+	}
+	if agencyEvents != 2 {
+		t.Fatalf("expected 2 per-agency Sentry events, got %d", agencyEvents)
+	}
+}
+
+func TestVehicleFeedEntityIDs(t *testing.T) {
+	entities := []*gtfsrt.FeedEntity{
+		{
+			Id: proto.String("entity-1"),
+			Vehicle: &gtfsrt.VehiclePosition{
+				Vehicle: &gtfsrt.VehicleDescriptor{Id: proto.String("bus-1")},
+			},
+		},
+		{
+			Id: proto.String("entity-2"),
+			Vehicle: &gtfsrt.VehiclePosition{
+				Vehicle: &gtfsrt.VehicleDescriptor{Id: proto.String("bus-2")},
+			},
+		},
+		{
+			// Entity with no vehicle should be skipped.
+			Id: proto.String("entity-alert"),
+		},
+		{
+			// Entity with nil Id should map to empty string.
+			Vehicle: &gtfsrt.VehiclePosition{
+				Vehicle: &gtfsrt.VehicleDescriptor{Id: proto.String("bus-3")},
+			},
+		},
+		{
+			// Repeated vehicle ID preserves entity IDs in order.
+			Id: proto.String("entity-1-repeat"),
+			Vehicle: &gtfsrt.VehiclePosition{
+				Vehicle: &gtfsrt.VehicleDescriptor{Id: proto.String("bus-1")},
+			},
+		},
+	}
+	ids := vehicleFeedEntityIDs(entities)
+	if got := ids["bus-1"]; len(got) != 2 || got[0] != "entity-1" || got[1] != "entity-1-repeat" {
+		t.Errorf("bus-1 = %v, want [entity-1, entity-1-repeat]", got)
+	}
+	if got := ids["bus-2"]; len(got) != 1 || got[0] != "entity-2" {
+		t.Errorf("bus-2 = %v, want [entity-2]", got)
+	}
+	if got := ids["bus-3"]; len(got) != 1 || got[0] != "" {
+		t.Errorf("bus-3 = %v, want []string{\x22\x22}", got)
+	}
+	if _, ok := ids["entity-alert"]; ok {
+		t.Errorf("expected entity-alert to be excluded from vehicle feed entity IDs")
+	}
+}
+
+func TestFetchAndStoreGTFSRTFeedPopulatesFeedEntityID(t *testing.T) {
+	feed := &gtfsrt.FeedMessage{
+		Header: &gtfsrt.FeedHeader{GtfsRealtimeVersion: proto.String("2.0")},
+		Entity: []*gtfsrt.FeedEntity{
+			{
+				Id: proto.String("entity-1"),
+				Vehicle: &gtfsrt.VehiclePosition{
+					Vehicle:  &gtfsrt.VehicleDescriptor{Id: proto.String("bus-1")},
+					Position: &gtfsrt.Position{Latitude: proto.Float32(47.6), Longitude: proto.Float32(-122.3)},
+				},
+			},
+			{
+				Id: proto.String(""),
+				Vehicle: &gtfsrt.VehiclePosition{
+					Vehicle:  &gtfsrt.VehicleDescriptor{Id: proto.String("bus-2")},
+					Position: &gtfsrt.Position{Latitude: proto.Float32(47.6), Longitude: proto.Float32(-122.3)},
+				},
+			},
+		},
+	}
+	data, err := proto.Marshal(feed)
+	if err != nil {
+		t.Fatalf("marshal feed: %v", err)
+	}
+	rtServer := serveBytes(t, data)
+	defer rtServer.Close()
+
+	server := models.ObaServer{
+		ServerName: "server-1", ObaBaseURL: "https://example.com",
+		GtfsRTFeeds: []models.GtfsRTFeed{{VehiclePositionURL: rtServer.URL}},
+	}
+	store := NewRealtimeStore()
+	if err := fetchAndStoreGTFSRTFeed(context.Background(), server, store, &http.Client{}, NewRouteAgencyIndex()); err != nil {
+		t.Fatalf("fetch feed: %v", err)
+	}
+	snapshot := store.Get(server.ServerKey())
+	if snapshot == nil || len(snapshot.Vehicles) != 2 {
+		t.Fatalf("expected 2 vehicles in store, got %+v", snapshot)
+	}
+
+	got := make(map[string]string)
+	for _, v := range snapshot.Vehicles {
+		if v.Vehicle.ID != nil {
+			got[v.Vehicle.ID.ID] = v.FeedEntityID
+		}
+	}
+	if got["bus-1"] != "entity-1" {
+		t.Errorf("bus-1 FeedEntityID = %q, want entity-1", got["bus-1"])
+	}
+	if got["bus-2"] != "" {
+		t.Errorf("bus-2 FeedEntityID = %q, want empty string", got["bus-2"])
 	}
 }

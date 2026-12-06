@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -22,10 +24,10 @@ func obaEnvelope(now time.Time, data any) map[string]any {
 
 // serveOBA fakes the parts of the OBA REST API that feed consumers call:
 // current-time, metrics, vehicles-for-agency and v2 metadata.
-func (sim *Simulator) serveOBA(w http.ResponseWriter, r *http.Request, s *Scenario, p string, now time.Time) {
-	phase := sim.current(s, "oba")
-	if applyFault(w, phase.Faults.OBA, "application/json") {
-		return
+// It returns what serveResource returns.
+func (sim *Simulator) serveOBA(w http.ResponseWriter, r *http.Request, s *Scenario, phase *Phase, gen int, p string, now time.Time) error {
+	if written, err := applyFault(r.Context(), w, phase.Faults.OBA); written {
+		return err
 	}
 	var body any
 	switch {
@@ -43,24 +45,50 @@ func (sim *Simulator) serveOBA(w http.ResponseWriter, r *http.Request, s *Scenar
 			"references":    emptyReferences,
 		})
 	case p == "/api/v2/metadata.json":
-		// Answer like a backend without static-hash metadata.
-		http.NotFound(w, r)
-		return
+		// The hash of the static bundle the phase serves, so a consumer
+		// that compares it with its own copy notices a change on its next
+		// collection, as it would with a backend that loaded a new bundle.
+		zip, err := sim.staticZip(s, phase, gen)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return err
+		}
+		sum := sha256.Sum256(zip)
+		body = map[string]any{"staticGtfsHash": hex.EncodeToString(sum[:])}
 	default:
 		http.NotFound(w, r)
-		return
+		return nil
 	}
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(body); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+		return err
 	}
 	writeBody(w, phase.Faults.OBA, "application/json", buf.Bytes())
+	return nil
 }
 
 // metricsResponse builds /api/where/metrics.json from the scenario and the
 // phase's unmatched stops and trips.
 func metricsResponse(s *Scenario, p *Phase, now time.Time) map[string]any {
+	if !p.OBA.agencyListed() {
+		return obaEnvelope(now, map[string]any{
+			"entry": map[string]any{
+				"agenciesWithCoverageCount":   0,
+				"agencyIDs":                   []string{},
+				"realtimeRecordsTotal":        map[string]int{},
+				"realtimeTripCountsMatched":   map[string]int{},
+				"realtimeTripCountsUnmatched": map[string]int{},
+				"realtimeTripIDsUnmatched":    map[string][]string{},
+				"scheduledTripsCount":         map[string]int{},
+				"stopIDsMatchedCount":         map[string]int{},
+				"stopIDsUnmatched":            map[string][]string{},
+				"stopIDsUnmatchedCount":       map[string]int{},
+				"timeSinceLastRealtimeUpdate": map[string]int{},
+			},
+			"references": emptyReferences,
+		})
+	}
 	a := s.Agency.ID
 	vehicles := currentVehicles(s, p)
 	unmatchedTrips := uniq(p.OBA.UnmatchedTrips)

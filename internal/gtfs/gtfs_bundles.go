@@ -411,6 +411,26 @@ func storeStaticSnapshot(server models.ObaServer, bundle *remoteGtfs.Static, sta
 			}()
 		}
 	}
+	// The server-scoped key intentionally remains the union box because the
+	// vehicle pass uses it for unattributed vehicles. Update or drop it and
+	// report any union failure once per snapshot rather than once per agency.
+	serverScopedKey := models.ServerKey(server.ObaBaseURL, "")
+	if unionBoxErr == nil {
+		boundingBoxStore.Set(serverScopedKey, unionBox)
+	} else {
+		boundingBoxStore.Delete(serverScopedKey)
+		logger.Error("Could not compute server-wide bounding box", "server_key", serverScopedKey, "error", unionBoxErr)
+		unionErr := fmt.Errorf("server %q (%s): could not compute server-wide bounding box: %w",
+			server.ServerName, server.ObaBaseURL, unionBoxErr)
+		report.ReportErrorWithSentryOptions(
+			utils.SanitizeErrorURL(unionErr, server.ObaBaseURL, server.ObaApiKey),
+			report.SentryReportOptions{
+				Tags:  utils.MakeMap("server_name", server.ServerName),
+				Level: sentry.LevelError,
+			},
+		)
+	}
+
 	for _, declaredAgency := range storageAgencies {
 		serverKey := models.ServerKey(server.ObaBaseURL, declaredAgency.AgencyID)
 
@@ -431,16 +451,6 @@ func storeStaticSnapshot(server models.ObaServer, bundle *remoteGtfs.Static, sta
 						},
 					)
 				}
-				logger.Error("Could not compute server-wide bounding box", "server_key", serverKey, "error", unionBoxErr)
-				unionErr := fmt.Errorf("server %q (%s): could not compute server-wide bounding box: %w",
-					server.ServerName, server.ObaBaseURL, unionBoxErr)
-				report.ReportErrorWithSentryOptions(
-					utils.SanitizeErrorURL(unionErr, server.ObaBaseURL, server.ObaApiKey),
-					report.SentryReportOptions{
-						Tags:  utils.MakeMap("server_name", server.ServerName),
-						Level: sentry.LevelError,
-					},
-				)
 				// As in agency mode, a successful refresh must not leave the
 				// previous bundle's box in place: vehicle checks would use it,
 				// and this version would be recorded with it.
@@ -467,14 +477,6 @@ func storeStaticSnapshot(server models.ObaServer, bundle *remoteGtfs.Static, sta
 			}
 		} else {
 			boundingBoxStore.Set(serverKey, bbox)
-		}
-		// The server-scoped key intentionally remains the union box because
-		// the vehicle pass uses it for unattributed vehicles. Without a union
-		// box, drop the previous bundle's one for the same reason as above.
-		if unionBoxErr == nil {
-			boundingBoxStore.Set(models.ServerKey(server.ObaBaseURL, ""), unionBox)
-		} else {
-			boundingBoxStore.Delete(models.ServerKey(server.ObaBaseURL, ""))
 		}
 
 		if observer != nil {
@@ -835,38 +837,102 @@ func getStopLocationsByIDs(serverKey string, stopIDs []string, staticStore *Stat
 }
 
 // getEarliestAndLatestServiceDates returns the earliest and latest service end dates
-// from the GTFS static data's calendar entries.
+// from the GTFS static data's calendar entries. It is the fallback for bundles
+// without a compiled schedule.
 //
 // This is used as a workaround because the GTFS library does not currently support
 // parsing `feed_info.txt`, which usually provides feed start/end dates.
 //
-// Instead, this function infers expiration information by scanning all `calendar.txt`
-// entries (i.e., service periods), and returns the minimum and maximum `EndDate` values.
+// It uses each service's last run date, as ScheduleStore.ServiceEndDates does.
+// The latest date is the last date any service runs. The earliest date is the
+// soonest last run date among services that still run on or after now's date
+// in the bundle's timezone, or the latest date when none does. If no service
+// ever runs, both are the latest `EndDate` or added date of any service.
 //
 // Returns an error if no services are found in the bundle.
-func getEarliestAndLatestServiceDates(staticData *models.StaticData) (earliestEndDate, latestEndDate time.Time, err error) {
+func getEarliestAndLatestServiceDates(staticData *models.StaticData, now time.Time) (earliestEndDate, latestEndDate time.Time, err error) {
 	if staticData == nil {
 		return time.Time{}, time.Time{}, fmt.Errorf("static data is nil")
 	}
 	if len(staticData.Services) == 0 {
 		return time.Time{}, time.Time{}, fmt.Errorf("no services found in static data")
 	}
-	earliestEndDate = staticData.Services[0].EndDate
-	latestEndDate = staticData.Services[0].EndDate
+	var boundary time.Time
 	for _, service := range staticData.Services {
-		if service.EndDate.Before(earliestEndDate) {
-			earliestEndDate = service.EndDate
-		}
-		if service.EndDate.After(latestEndDate) {
-			latestEndDate = service.EndDate
+		if service.EndDate.After(boundary) {
+			boundary = service.EndDate
 		}
 		for _, addedDate := range service.AddedDates {
-			if addedDate.After(latestEndDate) {
-				latestEndDate = addedDate
+			if addedDate.After(boundary) {
+				boundary = addedDate
 			}
 		}
+		last := lastServiceDay(service)
+		if last.IsZero() {
+			continue
+		}
+		if last.After(latestEndDate) {
+			latestEndDate = last
+		}
+		if !last.Before(startOfDay(now, last.Location())) && (earliestEndDate.IsZero() || last.Before(earliestEndDate)) {
+			earliestEndDate = last
+		}
+	}
+	if latestEndDate.IsZero() {
+		latestEndDate = boundary
+	}
+	if earliestEndDate.IsZero() {
+		earliestEndDate = latestEndDate
 	}
 	return earliestEndDate, latestEndDate, nil
+}
+
+// lastServiceDay returns the last date a parsed service runs on, or the zero
+// time when it never runs: its latest added date or the last date up to its
+// EndDate that falls on one of its weekdays and is not removed, whichever is
+// later. The GTFS library does not mark services defined only in
+// calendar_dates.txt, and it extends a service's EndDate to its removed dates
+// too, so a service with no weekdays runs only on its added dates.
+func lastServiceDay(service remoteGtfs.Service) time.Time {
+	var last time.Time
+	for _, addedDate := range service.AddedDates {
+		if addedDate.After(last) {
+			last = addedDate
+		}
+	}
+	runsOn := map[time.Weekday]bool{
+		time.Sunday: service.Sunday, time.Monday: service.Monday, time.Tuesday: service.Tuesday,
+		time.Wednesday: service.Wednesday, time.Thursday: service.Thursday,
+		time.Friday: service.Friday, time.Saturday: service.Saturday,
+	}
+	hasWeekday := false
+	for _, runs := range runsOn {
+		hasWeekday = hasWeekday || runs
+	}
+	if !hasWeekday {
+		return last
+	}
+	for date := service.EndDate; !date.Before(service.StartDate) && date.After(last); date = date.AddDate(0, 0, -1) {
+		if runsOn[date.Weekday()] && !containsTime(service.RemovedDates, date) {
+			return date
+		}
+	}
+	return last
+}
+
+func containsTime(dates []time.Time, date time.Time) bool {
+	for _, d := range dates {
+		if d.Equal(date) {
+			return true
+		}
+	}
+	return false
+}
+
+// startOfDay returns midnight of t's date in location.
+func startOfDay(t time.Time, location *time.Location) time.Time {
+	year, month, day := t.In(location).Date()
+	return time.Date(year, month, day, 0, 0, 0, 0, location)
 }
 
 // fetchAndStoreGTFSRTFeed publishes one upstream-merged realtime snapshot per
@@ -1134,6 +1200,7 @@ func parseGTFSRTFeed(ctx context.Context, server models.ObaServer, client *http.
 
 	payloadHash := canonicalEntityHash(raw.Entity)
 	stateHashes := vehicleStateHashes(entities)
+	feedEntityIDs := vehicleFeedEntityIDs(entities)
 	vehicleEntities := 0
 	missingTimestamps := 0
 	reportedVehicleIDs := make(map[string]struct{})
@@ -1192,7 +1259,17 @@ func parseGTFSRTFeed(ctx context.Context, server models.ObaServer, client *http.
 			stateHash = hashes[0]
 			stateHashes[id] = hashes[1:]
 		}
-		snapshot.Vehicles = append(snapshot.Vehicles, models.RealtimeVehicle{Vehicle: vehicle, FeedID: feedID, StateHash: stateHash})
+		feedEntityID := ""
+		if ids := feedEntityIDs[id]; len(ids) > 0 {
+			feedEntityID = ids[0]
+			feedEntityIDs[id] = ids[1:]
+		}
+		snapshot.Vehicles = append(snapshot.Vehicles, models.RealtimeVehicle{
+			Vehicle:      vehicle,
+			FeedID:       feedID,
+			FeedEntityID: feedEntityID,
+			StateHash:    stateHash,
+		})
 	}
 	return snapshot, observation, nil
 }
@@ -1210,6 +1287,21 @@ func canonicalEntityHash(entities []*gtfsrt.FeedEntity) string {
 	sort.Strings(hashes)
 	sum := sha256.Sum256([]byte(strings.Join(hashes, "\n")))
 	return hex.EncodeToString(sum[:])
+}
+
+// vehicleFeedEntityIDs extracts GTFS-RT feed entity IDs for each vehicle
+// position, keyed by vehicle ID. Repeated vehicle IDs in the same message
+// preserve their entity IDs in appearance order.
+func vehicleFeedEntityIDs(entities []*gtfsrt.FeedEntity) map[string][]string {
+	ids := make(map[string][]string)
+	for _, entity := range entities {
+		if entity.GetVehicle() == nil {
+			continue
+		}
+		id := entity.GetVehicle().GetVehicle().GetId()
+		ids[id] = append(ids[id], entity.GetId())
+	}
+	return ids
 }
 
 func vehicleStateHashes(entities []*gtfsrt.FeedEntity) map[string][]string {

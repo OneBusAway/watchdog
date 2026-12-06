@@ -118,6 +118,39 @@ func (c *currentStatic) dropLocked(serverKey string) {
 	delete(c.versions, serverKey)
 }
 
+func (c *currentStatic) prune(configuredKeys map[string]bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for key := range c.versions {
+		if !configuredKeys[key] {
+			delete(c.versions, key)
+		}
+	}
+	for key := range c.boxKeys {
+		if !configuredKeys[key] {
+			delete(c.boxKeys, key)
+		}
+	}
+	for key := range c.publishedAt {
+		if !configuredKeys[key] {
+			delete(c.publishedAt, key)
+		}
+	}
+
+	activeBoxes := make(map[string]struct{})
+	for _, keys := range c.boxKeys {
+		for _, boxKey := range keys {
+			activeBoxes[boxKey] = struct{}{}
+		}
+	}
+	for boxKey := range c.boxes {
+		if _, active := activeBoxes[boxKey]; !active {
+			delete(c.boxes, boxKey)
+		}
+	}
+}
+
 // StaticVersionObserver returns the function that records a static GTFS
 // publication. app.New registers it with GtfsService.SetStaticVersionObserver.
 func (h *HistoryService) StaticVersionObserver() gtfs.StaticVersionObserver {
@@ -146,6 +179,41 @@ func (h *HistoryService) CurrentBoundingBox(boxKey string) (int64, bool) {
 	return h.static.box(boxKey)
 }
 
+// PruneStaticVersions drops cached static version metadata, snapshot pointers,
+// bounding box IDs, and publication timestamps for servers no longer present in
+// servers.
+func (h *HistoryService) PruneStaticVersions(servers []models.ObaServer) {
+	if h == nil || h.static == nil {
+		return
+	}
+	configured := make(map[string]bool, len(servers))
+	for _, server := range servers {
+		configured[server.ServerKey()] = true
+	}
+	h.static.prune(configured)
+}
+
+// updateStaticCache mutates h.static for server, serialized with StaticStore
+// configuration pruning when staticStore is attached so an in-flight publish
+// cannot repopulate state for a server that has just been removed.
+func (h *HistoryService) updateStaticCache(server models.ObaServer, fn func(*currentStatic, string) bool) bool {
+	if h == nil || h.static == nil {
+		return false
+	}
+	serverKey := server.ServerKey()
+	if h.staticStore == nil {
+		return fn(h.static, serverKey)
+	}
+	applied := false
+	h.staticStore.WithRefreshLock(func() {
+		if !h.staticStore.IsConfigured(server) {
+			return
+		}
+		applied = fn(h.static, serverKey)
+	})
+	return applied
+}
+
 // onStaticVersion is called after a publication is recorded and committed and
 // its version made current, whether the version is new or reused. It writes
 // stop metadata for the server's open unmatched-stop episodes whose static
@@ -166,7 +234,6 @@ func (h *HistoryService) recordStaticVersion(ctx context.Context, publication gt
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 
-	serverKey := publication.Server.ServerKey()
 	// Read before the write: this is the snapshot the publication installed.
 	snapshots := h.publishedSnapshots(publication)
 	var recorded staticVersionRecord
@@ -179,11 +246,16 @@ func (h *HistoryService) recordStaticVersion(ctx context.Context, publication gt
 		// The snapshot in use is no longer the recorded current version.
 		// Pointing new history at the old one would be wrong, so point at
 		// none until a publication records successfully.
-		h.static.forget(serverKey, publication.PublishedAt)
+		h.updateStaticCache(publication.Server, func(static *currentStatic, key string) bool {
+			static.forget(key, publication.PublishedAt)
+			return false
+		})
 		return
 	}
 	version := staticVersion{id: recorded.versionID, snapshots: snapshots}
-	if h.static.set(serverKey, publication.PublishedAt, version, recorded.boxes) {
+	if h.updateStaticCache(publication.Server, func(static *currentStatic, key string) bool {
+		return static.set(key, publication.PublishedAt, version, recorded.boxes)
+	}) {
 		// Also for a reused version: an episode opened before it was current
 		// has no metadata yet. Unchanged facts write nothing. The trigger
 		// bounds itself, so it does not share the timeout above.

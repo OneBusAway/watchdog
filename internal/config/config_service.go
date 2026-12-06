@@ -63,7 +63,7 @@ func LoadConfigFromURL(ctx context.Context, client *http.Client, url, authUser, 
 	servers, err := loadConfigFromURL(ctx, client, url, authUser, authPass, maxRetires, logger, droppedStore)
 	if err != nil {
 		safeURL := utils.SanitizeServerURL(url)
-		err = utils.SanitizeErrorURL(err, url)
+		err = utils.SanitizeErrorURL(err, url, authPass)
 		err = fmt.Errorf("failed to load config from URL %s: %w", safeURL, err)
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
 			Tags:  utils.MakeMap("config_url", safeURL),

@@ -56,7 +56,7 @@ func validateLegacy(server legacyObaServer) error {
 	if len(missing) > 0 {
 		return fmt.Errorf("legacy (v1) server %q is missing required fields: %s", server.Name, strings.Join(missing, ", "))
 	}
-	return nil
+	return validateBaseURL(server.Name, strings.TrimSpace(server.ObaBaseURL))
 }
 
 // legacyToCurrent converts a validated legacy v1 server to the current schema.
@@ -82,8 +82,8 @@ func legacyToCurrent(l legacyObaServer) models.ObaServer {
 		GtfsStaticFeeds: []string{l.GtfsUrl},
 		GtfsRTFeeds:     []models.GtfsRTFeed{feed},
 	}
-	if strings.TrimSpace(l.AgencyID) != "" {
-		out.AgencyID = l.AgencyID
+	if agencyID := strings.TrimSpace(l.AgencyID); agencyID != "" {
+		out.AgencyID = agencyID
 		out.AgencyName = l.Name
 	}
 	return out
@@ -113,17 +113,36 @@ func decodeServerEntry(raw json.RawMessage) (models.ObaServer, error) {
 		if err := validateLegacy(legacy); err != nil {
 			return models.ObaServer{}, err
 		}
-		return legacyToCurrent(legacy), nil
+		server := legacyToCurrent(legacy)
+		trimServerURLs(&server)
+		return server, nil
 	}
 
 	var server models.ObaServer
 	if err := json.Unmarshal(raw, &server); err != nil {
 		return models.ObaServer{}, err
 	}
+	server.AgencyID = strings.TrimSpace(server.AgencyID)
+	trimServerURLs(&server)
 	if err := ValidateServer(server); err != nil {
 		return models.ObaServer{}, err
 	}
 	return server, nil
+}
+
+// trimServerURLs trims the URLs every request is built from. Validation and
+// SanitizeServerURL (labels, server keys) already ignore surrounding
+// whitespace, so a padded URL would otherwise pass validation and look right
+// in metrics while every request built from the raw value fails.
+func trimServerURLs(server *models.ObaServer) {
+	server.ObaBaseURL = strings.TrimSpace(server.ObaBaseURL)
+	for i := range server.GtfsStaticFeeds {
+		server.GtfsStaticFeeds[i] = strings.TrimSpace(server.GtfsStaticFeeds[i])
+	}
+	for i := range server.GtfsRTFeeds {
+		server.GtfsRTFeeds[i].VehiclePositionURL = strings.TrimSpace(server.GtfsRTFeeds[i].VehiclePositionURL)
+		server.GtfsRTFeeds[i].TripUpdateURL = strings.TrimSpace(server.GtfsRTFeeds[i].TripUpdateURL)
+	}
 }
 
 // decodeServers decodes, validates, and deduplicates one configuration cycle.

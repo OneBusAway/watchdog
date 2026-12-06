@@ -13,9 +13,10 @@ import (
 	"testing"
 	"time"
 
+	remoteGtfs "github.com/OneBusAway/go-gtfs"
+	gtfsrt "github.com/OneBusAway/go-gtfs/proto"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-
 	"watchdog.onebusaway.org/internal/config"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/geo"
@@ -81,16 +82,40 @@ func TestCollector_NotCalledOnFailure(t *testing.T) {
 	recorder := &fakeOBAMetricsRecorder{}
 	app.obaMetricsHistory = recorder
 
-	app.CollectMetricsForServer(context.Background(), models.ObaServer{
+	server := models.ObaServer{
 		ServerName: "failing",
 		AgencyID:   "agency-x",
 		AgencyName: "Agency X",
 		ObaBaseURL: ts.URL,
 		ObaApiKey:  "test-key",
-	})
+	}
+	app.ConfigService.Config.UpdateConfig([]models.ObaServer{server})
+	app.CollectMetricsForServer(context.Background(), server)
 
 	if calls := recorder.recorded(); len(calls) != 0 {
 		t.Fatalf("a failed fetch recorded history %d times, want 0", len(calls))
+	}
+}
+
+func TestRecordOBAMetricsHistoryRequiresConfiguredServer(t *testing.T) {
+	app := newTestApplication(t)
+	recorder := &fakeOBAMetricsRecorder{}
+	app.obaMetricsHistory = recorder
+
+	configured := models.ObaServer{ServerName: "configured", ObaBaseURL: "https://configured.example.org", AgencyID: "a"}
+	unconfigured := models.ObaServer{ServerName: "unconfigured", ObaBaseURL: "https://unconfigured.example.org", AgencyID: "b"}
+	app.ConfigService.Config.UpdateConfig([]models.ObaServer{configured})
+	response := &metrics.OBAMetrics{CurrentTime: time.Now().UnixMilli(), Version: 2}
+	ctx := context.Background()
+
+	app.recordOBAMetricsHistory(ctx, unconfigured, []models.ObaServer{unconfigured}, response, time.Now())
+	if calls := recorder.recorded(); len(calls) != 0 {
+		t.Fatalf("unconfigured server recorded history %d times, want 0", len(calls))
+	}
+
+	app.recordOBAMetricsHistory(ctx, configured, []models.ObaServer{configured}, response, time.Now())
+	if calls := recorder.recorded(); len(calls) != 1 {
+		t.Fatalf("configured server recorded history %d times, want 1", len(calls))
 	}
 }
 
@@ -106,6 +131,7 @@ func TestCollector_AgencyModeRecordsResponse(t *testing.T) {
 		ObaBaseURL: ts.URL,
 		ObaApiKey:  "test-key",
 	}
+	app.ConfigService.Config.UpdateConfig([]models.ObaServer{server})
 
 	before := time.Now().UTC()
 	app.CollectMetricsForServer(context.Background(), server)
@@ -146,6 +172,7 @@ func TestCollector_ServerModeRecordsOncePerTick(t *testing.T) {
 	recorder := &fakeOBAMetricsRecorder{}
 	app.obaMetricsHistory = recorder
 	server := models.ObaServer{ServerName: "multi", ObaBaseURL: ts.URL, ObaApiKey: "test-key"}
+	app.ConfigService.Config.UpdateConfig([]models.ObaServer{server})
 	for _, agencyID := range []string{"agency-a", "agency-b"} {
 		app.GtfsService.StaticStore.Set(models.ServerKey(ts.URL, agencyID), &models.StaticData{})
 	}
@@ -227,7 +254,7 @@ func TestConfigRefreshFlushWaitsForHistoryRecording(t *testing.T) {
 				kept.ObaBaseURL = agencyModeOBA(t, http.StatusOK, `{"code":200,"version":2,"data":{"entry":{"agencyIDs":["kept"]}}}`).URL
 			}
 			cfg := config.NewConfig(4000, "testing", []models.ObaServer{removed, kept})
-			app := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ts.Client(), "test", nil, pool, nil)
+			app := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ts.Client(), "test", nil, pool, nil, nil)
 			initial := &metrics.OBAMetrics{}
 			initial.Data.Entry.AgencyIDs = []string{"removed"}
 			initial.Data.Entry.StopIDsUnmatched = map[string][]string{"removed": {"s1"}}
@@ -407,7 +434,7 @@ func TestReconcileHistoryAtStartup_WaitsForValidConfig(t *testing.T) {
 	history.NewHistoryService(pool, logger, "test", nil).RecordOBAMetrics(ctx, removed, []models.ObaServer{removed}, response, time.Now().UTC())
 
 	cfg := config.NewConfig(4000, "testing", nil)
-	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
 	app.ReconcileHistoryAtStartup(ctx, nil)
 	app.OnConfigUpdated(ctx, nil)
 	const openEpisodes = `SELECT count(*) FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL`
@@ -436,7 +463,7 @@ func TestReconcileHistoryAtStartup_RetriesAfterDatabaseFailure(t *testing.T) {
 
 	servers := []models.ObaServer{kept}
 	cfg := config.NewConfig(4000, "testing", servers)
-	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
 
 	// The startup pass fails on the database, so the departed server's
 	// episode is still open and the pass stays pending (#475).
@@ -469,7 +496,7 @@ func TestConfigRefresh_ClosesUnpolledRemovedServer(t *testing.T) {
 	// has recorded it, so history holds no entry for it.
 	initial := []models.ObaServer{scoped, kept}
 	cfg := config.NewConfig(4000, "testing", initial)
-	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
 	app.ReconcileHistoryAtStartup(ctx, initial)
 	if urls := app.HistoryService.TrackedServerURLs(); len(urls) != 0 {
 		t.Fatalf("tracked servers before any poll = %v, want none", urls)
@@ -606,7 +633,7 @@ func TestFlushRemovedServerHistory_BacklogAcrossMultipleBatches(t *testing.T) {
 	tracer.reset()
 
 	appCfg := config.NewConfig(4000, "testing", []models.ObaServer{removed, kept})
-	app := New(appCfg, logger, &http.Client{}, "test", nil, tracedPool, nil)
+	app := New(appCfg, logger, &http.Client{}, "test", nil, tracedPool, nil, nil)
 	app.HistoryService = hs
 
 	// Update configuration keeping only "kept", removing "removed".
@@ -679,7 +706,7 @@ func TestReconcileUnmatchedStopsAtStartup_BacklogAcrossMultipleBatches(t *testin
 	// Simulate Watchdog startup with a secondary New(...) instance over the same pool:
 	// in-memory state is empty and "removed" was removed while Watchdog was down.
 	appCfg := config.NewConfig(4000, "testing", []models.ObaServer{kept})
-	app := New(appCfg, logger, &http.Client{}, "test", nil, tracedPool, nil)
+	app := New(appCfg, logger, &http.Client{}, "test", nil, tracedPool, nil, nil)
 	app.HistoryService = history.NewHistoryService(tracedPool, logger, "test", nil)
 
 	if !app.reconcileUnmatchedStopsAtStartup(context.Background(), []models.ObaServer{kept}) {
@@ -704,7 +731,7 @@ func TestReconcileUnmatchedStopsAtStartup_FailsOnCancelledContext(t *testing.T) 
 	pool := dbtest.NewMigratedPool(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := config.NewConfig(4000, "testing", nil)
-	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
 	app.HistoryService = history.NewHistoryService(pool, logger, "test", nil)
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
@@ -719,5 +746,108 @@ func TestReconcileUnmatchedStopsAtStartup_FailsOnCancelledContext(t *testing.T) 
 
 	if app.reconcileUnmatchedStopsAtStartup(canceledCtx, []models.ObaServer{server}) {
 		t.Fatal("reconcileUnmatchedStopsAtStartup succeeded on cancelled context, want false")
+	}
+}
+
+func TestReconcileHistoryAtStartup_RetriesVehicleCloseAfterDatabaseFailure(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	feedURL := "https://departed-vehicle.example.org/vehicles.pb"
+	departed := models.ObaServer{
+		ObaBaseURL: "https://departed-vehicle.example.org",
+		ServerName: "Departed",
+		AgencyID:   "d",
+		AgencyName: "Departed",
+		GtfsRTFeeds: []models.GtfsRTFeed{{
+			VehiclePositionURL: feedURL,
+		}},
+	}
+	kept := models.ObaServer{ObaBaseURL: "https://kept.example.org", ServerName: "Kept"}
+
+	lat, lon := float32(0), float32(0)
+	at := time.Now().UTC().Add(-time.Minute)
+	sourceTime := at.Add(-10 * time.Second)
+	status := gtfsrt.VehiclePosition_IN_TRANSIT_TO
+	snapshot := &models.RealtimeData{
+		ObservationAt: at,
+		Vehicles: []models.RealtimeVehicle{{
+			FeedID: "0",
+			Vehicle: remoteGtfs.Vehicle{
+				ID:                &remoteGtfs.VehicleID{ID: "bus-1"},
+				Position:          &remoteGtfs.Position{Latitude: &lat, Longitude: &lon},
+				Timestamp:         &sourceTime,
+				CurrentStatus:     &status,
+				Trip:              &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: "trip-1", RouteID: "route-1"}},
+				IsEntityInMessage: true,
+			},
+		}},
+		Feeds: []models.RealtimeFeed{{
+			FeedID:             "0",
+			FeedURL:            feedURL,
+			FullDataset:        true,
+			SourceKey:          models.FeedSourceKey(feedURL),
+			ReportedVehicleIDs: map[string]struct{}{"bus-1": {}},
+		}},
+	}
+	boxes := geo.NewBoundingBoxStore()
+	boxes.Set(departed.ServerKey(), geo.BoundingBox{MinLat: 47, MaxLat: 48, MinLon: -123, MaxLon: -122})
+	history.NewHistoryService(pool, logger, "test", nil).RecordVehiclePositions(ctx, departed, snapshot, metrics.NewVehicleAttributor(departed, nil, nil), boxes, nil)
+
+	servers := []models.ObaServer{kept}
+	cfg := config.NewConfig(4000, "testing", servers)
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+
+	// Run ReconcileHistoryAtStartup with a live context so the unmatched-stop
+	// pass succeeds, while injecting a canceled context only into the vehicle
+	// pass. That isolates the vehicle-close failure propagation: without it,
+	// historyStartupPending would remain false here.
+	app.reconcileVehicleEpisodesHook = func(_ context.Context, s []models.ObaServer) bool {
+		failed, cancel := context.WithCancel(ctx)
+		cancel()
+		return app.HistoryService.ReconcileOpenVehicleEpisodes(failed, s)
+	}
+	app.ReconcileHistoryAtStartup(ctx, servers)
+	const openVehicleEpisodes = `SELECT count(*) FROM vehicle_anomaly_episode WHERE closing_response_id IS NULL`
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 1 {
+		t.Fatalf("open vehicle episodes after failed startup pass = %d, want 1", got)
+	}
+	if !app.historyStartupPending {
+		t.Fatal("historyStartupPending = false after failed vehicle startup pass, want true")
+	}
+
+	// Clearing the hook lets the next refresh close the episode and clear pending.
+	app.reconcileVehicleEpisodesHook = nil
+	app.OnConfigUpdated(ctx, servers)
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 0 {
+		t.Errorf("open vehicle episodes after next refresh = %d, want 0", got)
+	}
+	if app.historyStartupPending {
+		t.Error("historyStartupPending = true after successful refresh, want false")
+	}
+
+	// Verify the refresh path itself also sets historyStartupPending if
+	// vehicle reconciliation fails during OnConfigUpdated.
+	history.NewHistoryService(pool, logger, "test", nil).RecordVehiclePositions(ctx, departed, snapshot, metrics.NewVehicleAttributor(departed, nil, nil), boxes, nil)
+	app.reconcileVehicleEpisodesHook = func(_ context.Context, s []models.ObaServer) bool {
+		failed, cancel := context.WithCancel(ctx)
+		cancel()
+		return app.HistoryService.ReconcileOpenVehicleEpisodes(failed, s)
+	}
+	app.OnConfigUpdated(ctx, servers)
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 1 {
+		t.Fatalf("open vehicle episodes after failed refresh = %d, want 1", got)
+	}
+	if !app.historyStartupPending {
+		t.Fatal("historyStartupPending = false after failed refresh vehicle pass, want true")
+	}
+
+	app.reconcileVehicleEpisodesHook = nil
+	app.OnConfigUpdated(ctx, servers)
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 0 {
+		t.Errorf("open vehicle episodes after retry refresh = %d, want 0", got)
+	}
+	if app.historyStartupPending {
+		t.Error("historyStartupPending = true after retry refresh, want false")
 	}
 }

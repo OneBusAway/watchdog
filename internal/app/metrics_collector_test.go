@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -743,10 +742,9 @@ func TestServerScopeFailedCoverageProbeDoesNotRefreshStatic(t *testing.T) {
 // started by an agency-set mismatch runs under the long-lived campaign
 // context, not the per-cycle context collectOnce cancels when it returns.
 func TestServerScopeMismatchRefreshOutlivesCycle(t *testing.T) {
-	zip, err := os.ReadFile("../../testdata/gtfs.zip")
-	if err != nil {
-		t.Fatalf("read gtfs fixture: %v", err)
-	}
+	// A minimal feed: parsing the full testdata bundle takes seconds under
+	// -race, which is too close to the deadline below on a busy machine.
+	zip := backendHashTestFeed(t)
 	release := make(chan struct{})
 	downloadStarted := make(chan struct{}, 1)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -810,5 +808,49 @@ func TestServerScopeMismatchRefreshOutlivesCycle(t *testing.T) {
 			t.Fatalf("mismatch refresh did not succeed after the cycle ended: state=%+v attempted=%v", state, ok)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestProbeReportedAgencies_RedirectDoesNotForwardAPIKey(t *testing.T) {
+	const apiKey = "SUPERSECRETOBAKEY"
+	var gotReferer, gotRawQuery string
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReferer = r.Referer()
+		gotRawQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		// #nosec G104
+		_, _ = w.Write([]byte(`{"code":200,"data":{"entry":{"agencyIDs":["test-agency"]}}}`))
+	}))
+	defer destination.Close()
+
+	var sourceSawKey bool
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sourceSawKey = r.URL.Query().Get("key") == apiKey
+		http.Redirect(w, r, destination.URL+"/api/where/metrics.json", http.StatusFound)
+	}))
+	defer source.Close()
+
+	app := &Application{
+		MetricsService: &metrics.MetricsService{Client: &http.Client{Timeout: 5 * time.Second}},
+	}
+	reported, decoded, _, err := app.probeReportedAgencies(context.Background(), models.ObaServer{
+		ObaBaseURL: source.URL,
+		ObaApiKey:  apiKey,
+		AgencyID:   "test-agency",
+	})
+	if err != nil {
+		t.Fatalf("probe: %v", err)
+	}
+	if !sourceSawKey {
+		t.Fatal("first request did not receive the API key")
+	}
+	if !reported["test-agency"] || decoded == nil {
+		t.Fatalf("reported agencies = %v, decoded nil = %v", reported, decoded == nil)
+	}
+	if strings.Contains(gotReferer, apiKey) || strings.Contains(gotReferer, "key=") {
+		t.Fatalf("cross-origin Referer %q contains the API key", gotReferer)
+	}
+	if strings.Contains(gotRawQuery, apiKey) || strings.Contains(gotRawQuery, "key=") {
+		t.Fatalf("cross-origin URL query %q contains the API key", gotRawQuery)
 	}
 }

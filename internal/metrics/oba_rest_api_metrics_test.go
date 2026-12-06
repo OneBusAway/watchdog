@@ -857,3 +857,65 @@ func TestFetchObaAPIMetricsNilClient(t *testing.T) {
 		t.Fatal("expected error when passing nil http client, got none")
 	}
 }
+
+func TestFetchObaAPIMetrics_EscapesAPIKey(t *testing.T) {
+	// An API key is an opaque string; characters such as '&', '+' or '#' must
+	// reach the server intact rather than splitting or truncating the query.
+	const apiKey = "a+b&c#d"
+	var gotKey string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotKey = r.URL.Query().Get("key")
+		if gotKey != apiKey {
+			http.Error(w, "bad key", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		// #nosec G104
+		w.Write([]byte(`{"code":200,"text":"OK","version":2,"currentTime":123,"data":{"entry":{"agenciesWithCoverageCount":1,"agencyIDs":["1"]}}}`))
+	}))
+	defer server.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	_, _, err := fetchObaAPIMetrics(context.Background(), "1", "Escaped Key", "test-server", server.URL, apiKey, &http.Client{Timeout: 10 * time.Second}, gtfs.NewStaticStore(), logger, NewUnmatchedStopTracker(), nil, time.Time{}, false)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if gotKey != apiKey {
+		t.Fatalf("server received key %q, want %q", gotKey, apiKey)
+	}
+}
+
+func TestFetchObaAPIMetrics_RedirectDoesNotForwardAPIKey(t *testing.T) {
+	const apiKey = "SUPERSECRETOBAKEY"
+	var gotReferer, gotRawQuery string
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReferer = r.Referer()
+		gotRawQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		// #nosec G104
+		w.Write([]byte(`{"code":200,"text":"OK","version":2,"currentTime":123,"data":{"entry":{"agencyIDs":["42"]}}}`))
+	}))
+	defer destination.Close()
+
+	var sourceSawKey bool
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sourceSawKey = r.URL.Query().Get("key") == apiKey
+		http.Redirect(w, r, destination.URL+"/api/where/metrics.json", http.StatusFound)
+	}))
+	defer source.Close()
+
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	_, _, err := fetchObaAPIMetrics(context.Background(), "42", "Redirect Agency", "test-server", source.URL, apiKey, &http.Client{Timeout: 10 * time.Second}, gtfs.NewStaticStore(), logger, NewUnmatchedStopTracker(), nil, time.Time{}, false)
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if !sourceSawKey {
+		t.Fatal("first request did not receive the API key")
+	}
+	if strings.Contains(gotReferer, apiKey) || strings.Contains(gotReferer, "key=") {
+		t.Fatalf("cross-origin Referer %q contains the API key", gotReferer)
+	}
+	if strings.Contains(gotRawQuery, apiKey) || strings.Contains(gotRawQuery, "key=") {
+		t.Fatalf("cross-origin URL query %q contains the API key", gotRawQuery)
+	}
+}

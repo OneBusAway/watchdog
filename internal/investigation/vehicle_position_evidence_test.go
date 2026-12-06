@@ -228,7 +228,7 @@ func TestGetVehiclePositionEvidence_RawCoordinates(t *testing.T) {
 	if body["position_valid"] != false || body["position_validation_reason"] != "latitude_out_of_range" {
 		t.Errorf("position_valid = %v, reason = %v", body["position_valid"], body["position_validation_reason"])
 	}
-	for _, key := range []string{"trip_id", "route_id", "trip_start_date", "agency_id", "vehicle_source_time"} {
+	for _, key := range []string{"trip_id", "route_id", "trip_start_date", "agency_id", "vehicle_source_time", "feed_entity_id"} {
 		v, ok := body[key]
 		if !ok {
 			t.Errorf("%s is missing; nullable fields must be present", key)

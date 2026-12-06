@@ -19,14 +19,20 @@ trips:
 vehicles:
   - {id: V1, trip: T1, lat: 47.6020, lon: -122.3320, status: IN_TRANSIT_TO, stop: S2}
   - {id: V2, trip: T2, lat: 47.6120, lon: -122.3420, status: IN_TRANSIT_TO, stop: S3}
-  - {id: V3, trip: T3, lat: 47.6050, lon: -122.3350, status: STOPPED_AT, stop: S2}
+  - {id: V3, trip: T3, lat: 47.6100, lon: -122.3400, status: STOPPED_AT, stop: S3}
+# OBA reports unmatched stops and trips in metrics.json.
+requires: [oba_metrics]
 phases:
   - name: healthy
     description: Everything matches.
   - name: reporting
-    description: OBA reports stop S2 (in the static bundle) and stop GHOST (not in it) as unmatched, and trip T2 as unmatched.
+    description: OBA reports stops S2, S3 and S4 (in the static bundle) and stop GHOST (not in it) as unmatched, and trip T2 as unmatched. S2 and S3 share an S2 cell at level 13, and S4 is in another, so the stops form two clusters and an unassigned group.
     oba:
-      unmatched_stops: [S2, GHOST]
+      unmatched_stops: [S2, S3, S4, GHOST]
       unmatched_trips: [T2]
   - name: cleared
     description: OBA no longer reports them, so the episodes close.
+  - name: unlisted
+    description: OBA stops listing the agency in metrics.json, so its open unmatched stops close as agency_unlisted.
+    oba:
+      agency_listed: false

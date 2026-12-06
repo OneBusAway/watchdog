@@ -113,10 +113,14 @@ func negotiate(next httprouter.Handle) httprouter.Handle {
 
 // acceptsJSON reports whether the Accept header values allow
 // application/json. No header, or only empty values, means anything is
-// accepted. A media range with q=0 is refused, and malformed entries are
-// skipped.
+// accepted. The quality value from the most specific matching media range
+// takes precedence over less-specific wildcards, regardless of header order.
+// Malformed entries are skipped.
 func acceptsJSON(values []string) bool {
 	seen := false
+	bestSpecificity := -1
+	bestQuality := 0.0
+
 	for _, value := range values {
 		for _, part := range strings.Split(value, ",") {
 			part = strings.TrimSpace(part)
@@ -124,20 +128,87 @@ func acceptsJSON(values []string) bool {
 				continue
 			}
 			seen = true
+
 			mediaType, params, err := mime.ParseMediaType(part)
 			if err != nil {
 				continue
 			}
+
+			specificity := -1
+			switch mediaType {
+			case "*/*":
+				specificity = 0
+			case "application/*":
+				specificity = 1
+			case "application/json":
+				specificity = 2
+			default:
+				continue
+			}
+
+			quality := 1.0
 			if q, ok := params["q"]; ok {
-				if weight, err := strconv.ParseFloat(q, 64); err != nil || weight <= 0 {
+				var valid bool
+				quality, valid = parseQualityValue(q)
+				if !valid {
 					continue
 				}
 			}
-			switch mediaType {
-			case "application/json", "application/*", "*/*":
-				return true
+
+			if specificity > bestSpecificity {
+				bestSpecificity = specificity
+				bestQuality = quality
+				continue
+			}
+			// Multiple equally-specific entries for the same representation
+			// are treated as alternatives: retain the highest quality value.
+			if specificity == bestSpecificity && quality > bestQuality {
+				bestQuality = quality
 			}
 		}
 	}
-	return !seen
+
+	if !seen {
+		return true
+	}
+	return bestSpecificity >= 0 && bestQuality > 0
+}
+
+// parseQualityValue parses the qvalue grammar from RFC 9110: a number from
+// 0 through 1 with at most three fractional digits.
+func parseQualityValue(value string) (float64, bool) {
+	if value == "0" {
+		return 0, true
+	}
+	if value == "1" {
+		return 1, true
+	}
+
+	whole, fraction, hasFraction := strings.Cut(value, ".")
+	if !hasFraction || len(fraction) > 3 {
+		return 0, false
+	}
+	for _, digit := range fraction {
+		if digit < '0' || digit > '9' {
+			return 0, false
+		}
+	}
+
+	switch whole {
+	case "0":
+	case "1":
+		for _, digit := range fraction {
+			if digit != '0' {
+				return 0, false
+			}
+		}
+	default:
+		return 0, false
+	}
+
+	weight, err := strconv.ParseFloat(value, 64)
+	if err != nil {
+		return 0, false
+	}
+	return weight, true
 }

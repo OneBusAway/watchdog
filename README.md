@@ -188,7 +188,7 @@ Both v1 and v2 configurations accept one static feed and one realtime source per
 - **Environment** → `development` (default), `staging`, `production` (`--env <value>`)
 - **Port** → default `4000` (`--port <number>`)
 
-⚠️ If running with **Docker Compose**, Prometheus runs on `9090` and Grafana on `3000`. Don’t use those ports.
+⚠️ If running with **Docker Compose**, Prometheus runs on `9090`, Alertmanager on `9093`, and Grafana on `3000`. Don’t use those ports.
 
 ### Environment Variables
 
@@ -230,13 +230,32 @@ To rotate the token without downtime:
 2. Update the client to send the new token.
 3. Move the new token to `INVESTIGATION_API_TOKEN`, clear `INVESTIGATION_API_TOKEN_NEXT`, and restart Watchdog. The old token stops working.
 
+- **Sidecar backup freshness check (optional)**
+
+```bash
+    export WATCHDOG_SIDECAR_BACKUP_BUCKET="<bucket name>"
+    export WATCHDOG_SIDECAR_BACKUP_ENDPOINT="https://<account id>.r2.cloudflarestorage.com"
+    export WATCHDOG_SIDECAR_BACKUP_ACCESS_KEY_ID="<read-only access key id>"
+    export WATCHDOG_SIDECAR_BACKUP_SECRET_ACCESS_KEY="<read-only secret access key>"
+    export WATCHDOG_SIDECAR_BACKUP_PREFIX="sidecar"   # optional; the Litestream replica path, default "sidecar"
+    export WATCHDOG_SIDECAR_BACKUP_REGION="auto"      # optional; default "auto" (Cloudflare R2)
+```
+
+The OneBusAway sidecar streams its SQLite database to an S3-compatible bucket with [Litestream](https://litestream.io/). If uploads fail (a revoked key, a changed bucket policy), Litestream only logs, and the sidecar's health check stays green. With these variables set, Watchdog lists the replica's level-0 prefix (`<prefix>/0000/`) every minute and exports `sidecar_backup_newest_object_age_seconds` and `sidecar_backup_check_success`; the `SidecarBackupStale` and `SidecarBackupCheckFailing` rules in `prometheus/rules/sidecar_backup.yml` alert on them. See [METRICS.md](docs/METRICS.md#8-sidecar-backup-freshness) for the listing strategy.
+
+Setting these variables only produces the metrics. Production Prometheus does not load this repository's `prometheus/rules/`, so both rules must also be ported to the production alert rules (obacloud-monitoring's `alerts.yml`, with its `environment="production"` selector) before they can page.
+
+The check is enabled only when the bucket, endpoint and both credentials are set. If none are set it is disabled; if only some are, Watchdog logs which variables are missing (never their values), reports it to Sentry and leaves the check disabled. It never stops Watchdog from starting.
+
+Give Watchdog its own **read-only** credentials (on Cloudflare R2, an API token with *Object Read only* permission, scoped to the sidecar backup bucket). It only lists objects, and it must not share Litestream's read-write token: revoking that token is one of the failures this check exists to catch. The variables carry a `WATCHDOG_` prefix for the same reason: the sidecar configures Litestream with the unprefixed `SIDECAR_BACKUP_*` names and its read-write token, and Watchdog deliberately ignores those, so copying the sidecar's environment into Watchdog cannot hand it that token. These variables are environment-only rather than part of `config.json`, because `config.json` is a list of OBA servers and may be served from a remote URL; the secret belongs in the environment, like `DATABASE_URL`.
+
 ## Running
 
 It may take a few minutes for Watchdog to start exposing data to Prometheus, since initial setup includes tasks such as downloading the GTFS bundle.
 
 ### 1. Docker Compose (recommended)
 
-Run Watchdog with **Prometheus + Grafana**:
+Run Watchdog with **Prometheus, Alertmanager, and Grafana**:
 
 ```bash
 docker compose up --build
@@ -246,7 +265,10 @@ Services:
 
 - Watchdog → `4000`
 - Prometheus → `9090`
+- Alertmanager → `9093`
 - Grafana → `3000`
+
+Prometheus loads the alert rules in `prometheus/rules/` and forwards firing alerts to Alertmanager. The receiver in `prometheus/alertmanager.yml` is a placeholder that nothing serves, so replace it with your own webhook, Slack, PagerDuty, or email receiver before relying on notifications. Alertmanager keeps silences and its notification log in the `<project>_alertmanager-data` volume. Compose prefixes the project name, which defaults to the directory name, so a checkout in `watchdog/` uses `watchdog_alertmanager-data`. The volume survives container recreation; `docker compose down -v` removes it.
 
 Stop services:
 
@@ -262,7 +284,7 @@ docker compose restart
 
 Grafana auto-loads a Go runtime dashboard. Prometheus is pre-configured to scrape Watchdog.
 
-See [Endpoints](#endpoints) to access metrics, health checks, Grafana, and Prometheus.
+See [Endpoints](#endpoints) to access metrics, health checks, Grafana, Prometheus, and Alertmanager.
 
 ### 2. Watchdog Only
 
@@ -323,6 +345,7 @@ During **development** (using `localhost`):
 - Grafana: [http://localhost:3000/login](http://localhost:3000/login) → default user/pass: `admin` / `admin`
 - Prometheus Targets: [http://localhost:9090/targets](http://localhost:9090/targets)
 - Prometheus Query: [http://localhost:9090/query](http://localhost:9090/query)
+- Alertmanager: [http://localhost:9093](http://localhost:9093)
 
 During **production** (replace `<server-ip-or-domain>`):
 
@@ -331,6 +354,7 @@ During **production** (replace `<server-ip-or-domain>`):
 - Grafana: `http://<server-ip-or-domain>:3000/login`
 - Prometheus Targets: `http://<server-ip-or-domain>:9090/targets`
 - Prometheus Query: `http://<server-ip-or-domain>:9090/query`
+- Alertmanager: `http://<server-ip-or-domain>:9093`
 
 ## Testing
 

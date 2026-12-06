@@ -121,6 +121,15 @@ func TestCompileSchedulesFrequencyWindows(t *testing.T) {
 	}
 }
 
+// GTFS Time fields accept H:MM:SS as well as HH:MM:SS, so a feed that writes
+// a morning stop time as 8:00:00 must compile.
+func TestCompileSchedulesAcceptsSingleDigitHourTimes(t *testing.T) {
+	store, key := classifyStore(t, basicScheduleFiles("UTC", "8:00:00", "9:00:00"))
+	if available, active := store.Evaluate(key, utc(2026, 9, 9, 8, 30)); !available || !active {
+		t.Fatalf("trip from 8:00:00 to 9:00:00 should be active at 08:30: available=%t active=%t", available, active)
+	}
+}
+
 func TestCompileSchedulesApproximateFrequencyIsConservativelyActive(t *testing.T) {
 	files := basicScheduleFiles("UTC", "00:00:00", "00:10:00")
 	files["frequencies.txt"] = "trip_id,start_time,end_time,headway_secs,exact_times\nT,06:00:00,07:00:00,1800,0\n"
@@ -466,7 +475,7 @@ func TestClassifyTrip_MalformedStartFields(t *testing.T) {
 	store, key := classifyStore(t, basicScheduleFiles("UTC", "08:00:00", "09:00:00"))
 	for _, descriptor := range []TripDescriptor{
 		{TripID: "T", StartDate: "2026-09-09"},
-		{TripID: "T", StartTime: "8:00:00"},
+		{TripID: "T", StartTime: "8:0:00"},
 		{TripID: "T", StartTime: "08:75:00"},
 	} {
 		got := store.ClassifyTrip(key, descriptor, utc(2026, 9, 9, 8, 30))
@@ -742,6 +751,111 @@ func TestCalendarDatesOnlyRemovalDoesNotExtendCoverage(t *testing.T) {
 				t.Fatalf("service date range end = %s (ok=%t), want %s", latest, ok, want)
 			}
 		})
+	}
+}
+
+// TestServiceEndDatesSkipFinishedServices covers #538: services whose last
+// run date has passed must not pull the next end date into the past while the
+// bundle still has service, and neither date may count a day a service does
+// not run.
+func TestServiceEndDatesSkipFinishedServices(t *testing.T) {
+	feed := basicScheduleFiles("America/Los_Angeles", "12:00:00", "13:00:00")
+	// WK runs daily but its end date is removed, so it last runs on 12-30.
+	// EV is a one-day calendar.txt service (an event day). MO runs on Mondays
+	// and ends on Friday 11-20, so it last runs on Monday 11-16. NW is a
+	// calendar.txt row with no weekdays, so it runs only on its added date.
+	// SP is a one-day special in calendar_dates.txt. RM and LT are dates-only
+	// services whose trailing removals are not service days.
+	feed["calendar.txt"] = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n" +
+		"WK,1,1,1,1,1,1,1,20260101,20261231\n" +
+		"EV,0,0,0,0,0,0,1,20261108,20261108\n" +
+		"MO,1,0,0,0,0,0,0,20261101,20261120\n" +
+		"NW,0,0,0,0,0,0,0,20261101,20261225\n"
+	feed["calendar_dates.txt"] = "service_id,date,exception_type\n" +
+		"WK,20261231,2\n" +
+		"NW,20261105,1\n" +
+		"SP,20261030,1\n" +
+		"RM,20261115,1\nRM,20261130,2\n" +
+		"LT,20261229,1\nLT,20270430,2\n"
+	services := []string{"WK", "EV", "MO", "NW", "SP", "RM", "LT"}
+	trips := "route_id,service_id,trip_id\n"
+	stopTimes := "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+	for _, service := range services {
+		trips += fmt.Sprintf("R,%s,T%s\n", service, service)
+		stopTimes += fmt.Sprintf("T%s,12:00:00,12:00:00,S1,1\nT%s,13:00:00,13:00:00,S2,2\n", service, service)
+	}
+	feed["trips.txt"] = trips
+	feed["stop_times.txt"] = stopTimes
+	server := scheduleServer("A", "https://next-end.zip")
+	snapshots, err := compileSchedules(server, downloadedStaticFeed{url: server.GtfsStaticFeeds[0], data: makeScheduleZip(t, feed)})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	store := NewScheduleStore()
+	store.Replace(server, snapshots)
+	location, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	date := func(month time.Month, day int) time.Time { return time.Date(2026, month, day, 0, 0, 0, 0, location) }
+	// LT's removal on 2027-04-30 and WK's removed end date are not service days.
+	wantLatest := date(12, 30)
+
+	for _, tc := range []struct {
+		name     string
+		now      time.Time
+		wantNext time.Time
+	}{
+		{"before any service ends", time.Date(2026, 10, 1, 19, 0, 0, 0, time.UTC), date(10, 30)},
+		{"finished special is skipped", time.Date(2026, 11, 1, 19, 0, 0, 0, time.UTC), date(11, 5)},
+		// 05:00 UTC on 2026-11-09 is still 2026-11-08 in Los Angeles.
+		{"last day counts in agency time", time.Date(2026, 11, 9, 5, 0, 0, 0, time.UTC), date(11, 8)},
+		{"one-day calendar service is skipped after its day", time.Date(2026, 11, 10, 19, 0, 0, 0, time.UTC), date(11, 15)},
+		{"regular service counts on its last weekday", time.Date(2026, 11, 16, 19, 0, 0, 0, time.UTC), date(11, 16)},
+		{"end date on a day the service does not run", time.Date(2026, 11, 18, 19, 0, 0, 0, time.UTC), date(12, 29)},
+		{"dates-only trailing removal is not a service day", time.Date(2026, 11, 20, 19, 0, 0, 0, time.UTC), date(12, 29)},
+		{"weekday-less calendar row runs only on its added dates", time.Date(2026, 11, 21, 19, 0, 0, 0, time.UTC), date(12, 29)},
+		{"removed end date is not a service day", time.Date(2026, 12, 30, 19, 0, 0, 0, time.UTC), date(12, 30)},
+		{"every service finished", time.Date(2027, 1, 5, 19, 0, 0, 0, time.UTC), wantLatest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next, latest, ok := store.ServiceEndDates(server.ServerKey(), tc.now)
+			if !ok || !next.Equal(tc.wantNext) || !latest.Equal(wantLatest) {
+				t.Fatalf("service end dates = %s, %s (ok=%t), want %s, %s", next, latest, ok, tc.wantNext, wantLatest)
+			}
+		})
+	}
+
+	// ServiceDateRange keeps spanning every exception date (#343).
+	if _, latest, ok := store.ServiceDateRange(server.ServerKey()); !ok || !latest.Equal(time.Date(2027, 4, 30, 0, 0, 0, 0, location)) {
+		t.Fatalf("service date range end = %s (ok=%t), want 2027-04-30", latest, ok)
+	}
+	if _, _, ok := store.ServiceEndDates("unknown", time.Now()); ok {
+		t.Fatal("an unknown server key reported service end dates")
+	}
+}
+
+// TestServiceEndDatesFixture checks the testdata bundle at the time
+// TestCheckBundleExpiration uses. Its earliest calendar end is 2024-11-22, but
+// services still run on 2025-01-12, the soonest ending one being a one-day
+// special on that date.
+func TestServiceEndDatesFixture(t *testing.T) {
+	server := scheduleServer("40", "https://fixture.zip")
+	snapshots, err := compileSchedules(server, downloadedStaticFeed{url: server.GtfsStaticFeeds[0], data: readFixture(t, "gtfs.zip")})
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	store := NewScheduleStore()
+	store.Replace(server, snapshots)
+	location, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, latest, ok := store.ServiceEndDates(server.ServerKey(), time.Date(2025, 1, 12, 20, 16, 38, 0, time.UTC))
+	wantNext := time.Date(2025, 1, 12, 0, 0, 0, 0, location)
+	wantLatest := time.Date(2025, 3, 28, 0, 0, 0, 0, location)
+	if !ok || !next.Equal(wantNext) || !latest.Equal(wantLatest) {
+		t.Fatalf("service end dates = %s, %s (ok=%t), want %s, %s", next, latest, ok, wantNext, wantLatest)
 	}
 }
 

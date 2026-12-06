@@ -67,8 +67,8 @@ Recording history never stops collection: a failed write is logged, reported to 
 
 | Metric Name                                  | Type  | Labels      | Unit | Description                                     |
 | -------------------------------------------- | ----- | ----------- | ---- | ----------------------------------------------- |
-| `gtfs_bundle_days_until_earliest_expiration` | Gauge | `agency_id`, `agency_name`, `server_name`, `server_url` | days | Days until the earliest GTFS bundle expiration. |
-| `gtfs_bundle_days_until_latest_expiration`   | Gauge | `agency_id`, `agency_name`, `server_name`, `server_url` | days | Days until the latest GTFS bundle expiration.   |
+| `gtfs_bundle_days_until_earliest_expiration` | Gauge | `agency_id`, `agency_name`, `server_name`, `server_url` | days | Days until the next service pattern in the bundle ends: the soonest last run date among services that still run on or after the agency-local date. Services that have already finished, such as a past one-day special, are skipped, so it is not negative while the bundle has service. It can be 0 or close to 0 around one-day services, so alert on the latest expiration instead. |
+| `gtfs_bundle_days_until_latest_expiration`   | Gauge | `agency_id`, `agency_name`, `server_name`, `server_url` | days | Days until the latest GTFS bundle expiration: the last date any service in the bundle runs. Removed dates, and end dates that fall on a day the service does not run, are not counted. `GTFSBundleExpiringSoon` alerts on it. |
 | `gtfs_bundle_last_fetched_timestamp_seconds` | Gauge | `agency_id`, `agency_name`, `server_name`, `server_url` | unix_timestamp | When Watchdog last downloaded the server's GTFS static feed and stored its scoped snapshot. |
 | `gtfs_static_feed_agency_mapping_info` | Gauge | `feed_url`, `agency_id`, `agency_name`, `server_name`, `server_url` | presence | Always 1. One series for each relationship proven from that source feed while it is parsed. It is not crossed with the server's OBA-reported agency set. |
 | `gtfs_static_feed_agency_mapping_failure` | Gauge | `feed_url`, `server_name`, `server_url`, `reason` | presence | Always 1 when a successfully parsed source feed cannot be fully mapped. `reason` is bounded to `missing_agency`, `ambiguous_agency`, or `unknown_agency`. |
@@ -103,9 +103,10 @@ Static primary-ID collisions use `stage="parse"` and `reason="duplicate_id"`. Th
 - **Conservative recovery:** Watchdog never edits configuration or permanently blacklists a feed. Invalid URLs and authentication failures enter conservative mode immediately, and identical invalid archive, agency-discovery, or schedule content does so after three identical content hashes; these two rules apply in any campaign. 404/410 enter conservative mode after one failed fallback campaign, and network, 408/5xx, and unknown failures after seven; only fallback campaigns count toward these. Once a feed is conservative, every campaign ends after its first failed attempt, so a fallback download gives it a single try. A successful attempt clears the state and resumes a complete campaign immediately.
 - **Current versus usable:** An unexpired retained snapshot can be usable while non-current. It becomes unusable on the agency-local date after its latest service end date. An expired bundle, or a backend still serving the bundle Watchdog replaced, also reports `gtfs_schedule_available` 0 and withholds the vehicle-pass series, and Sentry receives one `fatal` event tagged with its cause (`no_newer_bundle`, `feed_unreachable`, `refresh_failing`, `backend_stale` or `feed_not_checked`; see `docs/FRESHNESS.md`). Gate current static-derived views on `gtfs_static_bundle_current`; show `usable == 1, current == 0` only as retained stale context.
 - **Spec reference:** GTFS [calendar.txt](https://gtfs.org/documentation/schedule/reference/#calendartxt) and GTFS [calendar_dates.txt](https://gtfs.org/documentation/schedule/reference/#calendar_datestxt) define service date ranges but do **not** mandate minimum lead time.
-- **Example alert:**
+- **Example alert** (`GTFSBundleExpiringSoon` in `prometheus/rules/operational.yml`):
 ```promql
-    gtfs_bundle_days_until_earliest_expiration < 3
+    (gtfs_bundle_days_until_latest_expiration < 3)
+    and on (agency_id, server_url) (gtfs_static_bundle_current == 1)
 ```
 ---
 ## 3. Tracked Agencies
@@ -225,7 +226,7 @@ Static primary-ID collisions use `stage="parse"` and `reason="duplicate_id"`. Th
   ```
   In agency-mode (an entry with an `agency_id`) only vehicles uniquely resolved to the configured agency reach these passes, so no empty-`agency_id`, aggregate unattributed, reason, or candidate-association series is published.
 - **Bounding box accuracy depends on attribution:** `gtfs_rt_stopped_out_of_bounds_vehicles` is attributed per agency. Agency-mode uses the box calculated from its owned static snapshot and does not fall back to a server union. In server-mode, attributed vehicles use their agency box when available and otherwise use the server-wide union; unattributed vehicles use that server-scoped union box.
-- **Series cleanup:** Successful `FULL_DATASET` snapshots retire per-vehicle state/source/speed series for entities that left the feed. The expiry routine also retires both in-memory state and Prometheus series. Differential feeds do not trigger absence cleanup.
+- **Series cleanup:** Successful `FULL_DATASET` snapshots retire per-vehicle state/source/speed series for entities that left the feed. The expiry routine also retires both in-memory state and Prometheus series. Differential feeds do not trigger absence cleanup. When an agency or server is renamed under the same server key, the vehicle's series under the old labels are retired on its next observation.
 - **Speed discrepancy ratio:** Persistent high ratios may mean faulty onboard GPS.
 - **Invalid coordinates:** If >0, indicates bad GPS or malformed feed data.
 - **Spec reference:**
@@ -298,3 +299,26 @@ Static primary-ID collisions use `stage="parse"` and `reason="duplicate_id"`. Th
 **Interpretation Guide:**
 - **Normal:** Mostly `200` and `304`, with latency well under the 5-second query timeout.
 - **Investigate if:** `401` rises (a client with a wrong or expired token), `503` appears (investigation storage disabled, or queries timing out), or latency on one route approaches 5 seconds.
+
+---
+## 8. Sidecar Backup Freshness
+
+Emitted only when the `WATCHDOG_SIDECAR_BACKUP_*` environment variables are set (see the README). The OneBusAway sidecar streams its SQLite database to an S3-compatible bucket (Cloudflare R2) with Litestream 0.5; these metrics come from Watchdog listing that bucket once a minute.
+
+| Metric Name | Type | Labels | Unit | Description |
+| --- | --- | --- | --- | --- |
+| `sidecar_backup_newest_object_age_seconds` | Gauge | `bucket`, `prefix` | seconds | Now minus the newest `LastModified` under `<prefix>/0000/`, as of the last successful listing. `+Inf` when that prefix holds no objects. Left unchanged by a failed check. |
+| `sidecar_backup_check_success` | Gauge | `bucket`, `prefix` | boolean (0/1) | `1` when the last check listed `<prefix>/0000/` to the end; `0` when listing failed (credentials, endpoint, network) or reached the page cap. |
+
+These are not per-OBA-server metrics, so they carry no `server_url`. `prefix` is the configured Litestream replica path (default `sidecar`), not the level-0 prefix.
+
+**Listing strategy:** Litestream writes LTX files under `<prefix>/<level as 4 hex digits>/`. Every sync with writes uploads a new level-0 file, so Watchdog lists only `<prefix>/0000/`, never the whole bucket, and takes the maximum `LastModified` it sees (it does not rely on key order). Litestream keeps level 0 small: its L0 retention deletes files that have been compacted into level 1 and are older than `l0-retention` (default 5 minutes), and it always keeps the newest L0 file. So a listing is normally one page, and level 0 is never empty once anything has been replicated. Listing is capped at 5 pages of 1,000 keys; a level 0 larger than that means Litestream's compaction is broken, and the check reports `success=0` rather than an age computed from the oldest keys. Resuming from a `StartAfter` cursor was rejected: it saves nothing when level 0 is one page, and it would hide new files if the database were restored and its transaction IDs restarted below the cursor.
+
+**Interpretation Guide:**
+- **Normal:** `sidecar_backup_check_success == 1` and the age between a few seconds and a few minutes. The sidecar writes continuously (Live Activities, alarms, device registrations), even overnight.
+- **Investigate if:** The age exceeds 15 minutes (`SidecarBackupStale`): Litestream has stopped uploading. The sidecar's `/healthz` stays green in this case; check its logs for Litestream upload errors and the token Litestream uses. `+Inf` means the prefix is empty or wrong.
+- **Investigate if:** `sidecar_backup_check_success == 0` for 10 minutes (`SidecarBackupCheckFailing`): Watchdog itself cannot list the bucket. Check Watchdog's logs and Sentry for the error, and Watchdog's read-only token.
+- **Example alert:**
+```promql
+  sidecar_backup_newest_object_age_seconds > 900
+```

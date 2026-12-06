@@ -38,7 +38,7 @@ A request picks its scenario in one of two ways:
 | `/api/where/current-time.json` | OBA current time |
 | `/api/where/metrics.json` | OBA metrics, with the phase's unmatched stops and trips |
 | `/api/where/vehicles-for-agency/{id}.json` | OBA vehicle list |
-| `/api/v2/metadata.json` | `404`, like a backend without static-hash metadata |
+| `/api/v2/metadata.json` | `staticGtfsHash`: the SHA-256 of the `gtfs.zip` the current phase serves; see [Static bundle changes](#static-bundle-changes) |
 
 API keys and GTFS-RT auth headers are accepted and ignored.
 
@@ -46,13 +46,66 @@ API keys and GTFS-RT auth headers are accepted and ignored.
 
 | Request | Effect |
 |---|---|
-| `GET /_sim/scenarios` | Every scenario: current phase, phases, request counts per endpoint |
+| `GET /_sim/scenarios` | Every scenario: current phase and activation ID, phases with their `requires`, request counts per endpoint |
 | `GET /_sim/scenarios/{name}` | One scenario |
 | `POST /_sim/scenarios/{name}/phase` with `{"phase": "faulty"}` | Switch phase |
 | `POST /_sim/scenarios/{name}/reset` | Back to the first phase, counters cleared |
+| `GET /_sim/scenarios/{name}/requests` | What the current activation has served; see [Waiting for requests](#waiting-for-requests) |
 
 ```sh
-curl -X POST localhost:8080/_sim/scenarios/vehicle-anomalies/phase -d '{"phase":"faulty"}'
+curl -X POST localhost:8080/_sim/scenarios/vehicle-anomalies/phase -d '{"phase":"faulty","activation_id":"run-1-faulty"}'
+```
+
+## Activations and request tracking
+
+Every phase switch, reset or `hold` transition starts a new **activation**, even when the phase stays the same. Both POST requests take an optional `activation_id` to name it. Without one, feedsim generates an ID that starts with `feedsim-`, and that prefix is refused in an `activation_id` you choose, so your IDs can't collide with generated ones. A test that chooses its own IDs can tell one visit to a phase from another.
+
+Both requests take their fields, `phase` and `activation_id`, in a JSON body, in the query string, or split between them. When a field is in both, the query string wins.
+
+For each activation, feedsim records what happened to every resource a consumer requested:
+
+| State | Meaning |
+|---|---|
+| `pending` | Not requested yet in this activation |
+| `served` | Served as the phase defines and fully written. An injected fault counts, because it's what the phase is meant to serve, and so does a client giving up during an injected `delay` |
+| `failed` | feedsim couldn't serve what the phase defines: its own error, or a response that couldn't be fully written |
+
+A resource stays `served` once any of its requests was served. Each one also keeps its number of requests, the last status, the last error and the time of the last request.
+
+A request is recorded against the activation that was current when it arrived. If the phase changes while it's in flight, it still counts for the old activation, since that's the data it carried.
+
+The resources are `vehicle_positions`, `trip_updates`, `static`, `oba_current_time`, `oba_metrics`, `oba_vehicles` and `oba_metadata`. Each OBA call is its own resource. The request counts in the scenario state still use the older endpoint names, with one `oba` count for every OBA call.
+
+### Waiting for requests
+
+`GET /_sim/scenarios/{name}/requests` returns the current activation's tracking:
+
+```json
+{
+  "scenario": "vehicle-anomalies",
+  "activation_id": "run-1-faulty",
+  "phase": "faulty",
+  "version": 7,
+  "requires": ["vehicle_positions"],
+  "complete": true,
+  "resources": {
+    "vehicle_positions": {"state": "served", "requests": 1, "last_status": 200, "last_at": "..."},
+    "oba_metrics": {"state": "pending", "requests": 0, "last_at": "0001-01-01T00:00:00Z"}
+  }
+}
+```
+
+`resources` lists every resource, pending ones included. `complete` is true once every resource in `requires` is `served`.
+
+| Query | Effect |
+|---|---|
+| `activation_id=run-1-faulty` | Answer `409`, with the current `activation_id`, if that isn't the current activation |
+| `version=7&wait=10s` | Long polling: hold the request while the status is still at version 7, until it changes or 10 seconds pass, then answer with the current status. `wait` is capped at 30 seconds |
+
+`version` moves on with every request recorded for the current activation and with every new activation, so a held request also returns when the phase changes. Without `version` and `wait`, the answer comes at once.
+
+```sh
+curl 'localhost:8080/_sim/scenarios/vehicle-anomalies/requests?activation_id=run-1-faulty&version=7&wait=10s'
 ```
 
 ## Scenario files
@@ -62,6 +115,7 @@ Every `*.yaml` file in the scenarios directory is one scenario. Unknown fields a
 ```yaml
 name: vehicle-anomalies            # defaults to the file name
 description: ...
+requires: [vehicle_positions]      # what a consumer must fetch in each phase
 agency: {id: sim, name: Sim Transit, timezone: America/Los_Angeles}
 stops:
   - {id: S1, name: First Ave, lat: 47.6000, lon: -122.3300}
@@ -75,6 +129,7 @@ phases:
   - name: healthy                  # the first phase is where every scenario starts
   - name: faulty
     hold: 2m                       # optional: auto-advance after 2 minutes
+    requires: [vehicle_positions, oba_metrics]   # optional: overrides the scenario's list
     vehicles:                      # only what differs from the baseline
       V1: {lat: 0, lon: 0}
       V2: {timestamp_offset: -10m}
@@ -84,9 +139,17 @@ phases:
       unmatched_trips: [T2]
     faults:
       vehicle_positions: {status: 500}
+    static_stops:                  # optional: stops this phase adds to the static GTFS
+      - {id: GHOST, name: Ghost Stop, lat: 47.607, lon: -122.337}
 ```
 
-Vehicle fields a phase can change: `lat`, `lon`, `status` (`INCOMING_AT`, `STOPPED_AT`, `IN_TRANSIT_TO`), `stop`, `timestamp_offset`, `no_position` and `absent`.
+`requires` lists the resources a consumer has to fetch in a phase before a test can check it. Every phase needs one, set on the phase or inherited from the scenario, and feedsim refuses to start without it. Only resources a consumer fetches on every collection can be listed: `vehicle_positions`, `oba_current_time`, `oba_metrics` and `oba_vehicles`. The static feed and `oba_metadata` are fetched at startup and on refreshes, and Watchdog doesn't fetch trip updates, so waiting for them would never end. A phase that injects a fault requires the resource it breaks, since the error is what the consumer is meant to see.
+
+Vehicle fields a phase can change: `lat`, `lon`, `status` (`INCOMING_AT`, `STOPPED_AT`, `IN_TRANSIT_TO`), `stop`, `timestamp_offset` (negative for an old timestamp, positive for one in the future), `no_position` and `absent`.
+
+A vehicle's `stop` must be on its trip, in the baseline and in every phase, and feedsim refuses to start otherwise. The feed sends the stop's position in the trip as `current_stop_sequence`, the same number as in `stop_times.txt`, so a vehicle's trip, stop and sequence always agree and a scenario only tests the anomaly it injects.
+
+OBA fields a phase can set: `unmatched_stops` and `unmatched_trips`, the IDs `metrics.json` reports as unmatched, and `agency_listed`. With `agency_listed: false`, `metrics.json` leaves the agency out, as OBA does when it stops serving it: out of `agencyIDs` and out of every per-agency count and list. It defaults to `true`.
 
 Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 
@@ -99,14 +162,23 @@ Faults can be set for `vehicle_positions`, `trip_updates`, `oba` and `static`:
 | `delay: 20s` | Wait before answering |
 | `header_timestamp_offset: -15m` | Shift the GTFS-RT header timestamp |
 
+## Static bundle changes
+
+A phase can add stops to the scenario's static GTFS with `static_stops`. Switching to it changes the zip and the hash `metadata.json` reports, so a consumer that compares that hash with its own copy, as Watchdog does, downloads the new bundle. A stop in `static_stops` must not already be in the scenario.
+
+Every change of bundle, in either direction, gets a hash the consumer hasn't seen. A consumer such as Watchdog treats a backend that goes back to a hash it has replaced as behind, and keeps its newer bundle. So feedsim counts the changes of each scenario's bundle, and once that count is past zero, writes it into `feed_version`. A phase with the same `static_stops` as the one before keeps the bundle as it is, and a scenario without `static_stops` always serves the same bytes on the same day.
+
 ## Included scenarios
 
 | Scenario | Phases |
 |---|---|
+| `agency-mode` | `healthy`, `faulty` (`invalid_coordinate`, stop S2 unmatched), `recovered`. The E2E stack configures it in agency mode |
 | `baseline` | `healthy` |
-| `vehicle-anomalies` | `healthy`, `faulty` (`invalid_coordinate`, `stale_source_timestamp`, `stopped_out_of_bounds`), `recovered` |
-| `unmatched` | `healthy`, `reporting` (stops S2 and GHOST, trip T2), `cleared` |
-| `feed-outage` | `healthy`, `vehicle-positions-500`, `vehicle-positions-garbage`, `stale-header`, `oba-down` |
+| `vehicle-anomalies` | `healthy`, `faulty` (`invalid_coordinate`, `stale_source_timestamp`, `stopped_out_of_bounds`, `invalid_timestamp`), `recovered` |
+| `unmatched` | `healthy`, `reporting` (stops S2, S3, S4 and GHOST, trip T2), `cleared`, `unlisted` (the agency is left out of `metrics.json`) |
+| `feed-outage` | `healthy`, `incident` (V1 at 0,0, stop S2 unmatched), then the incident continues with `vehicle-positions-500`, `vehicle-positions-garbage`, `stale-header` and `oba-down` |
+| `vehicle-departures` | `healthy`, `faulty` (`invalid_coordinate`, `stopped_out_of_bounds`), `departed` (V1 leaves the feed, V3 leaves its stop while still out of bounds), `recovered` |
+| `static-change` | `healthy`, `reporting` (stop GHOST unmatched, not in the static GTFS), `ghost-added` (GHOST still reported, and the static GTFS adds it), `cleared` (GHOST no longer reported, and the static GTFS is back to the scenario's stops) |
 
 ## Scope
 
