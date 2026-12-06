@@ -14,6 +14,12 @@ const (
 	AttributionAgencyNotReportedByOBA AttributionFailureReason = "agency_not_reported_by_oba"
 	AttributionAmbiguousIdentifier    AttributionFailureReason = "ambiguous_identifier"
 	AttributionRouteTripConflict      AttributionFailureReason = "route_trip_conflict"
+	// AttributionSeparatelyConfigured marks a vehicle whose route or trip
+	// belongs to an agency that is configured as its own entry on the same
+	// oba_base_url. That entry collects the vehicle, so a server-scoped entry
+	// must neither count it nor report it as unattributed. It is an outcome,
+	// not a failure, so it is deliberately absent from AttributionFailureReasons.
+	AttributionSeparatelyConfigured AttributionFailureReason = "separately_configured_agency"
 )
 
 var AttributionFailureReasons = []AttributionFailureReason{

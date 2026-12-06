@@ -365,7 +365,9 @@ func (app *Application) collectForServerScope(ctx, campaignCtx context.Context, 
 	for _, agency := range scope.StaticAgencies {
 		localAgencyIDs = append(localAgencyIDs, agency.AgencyID)
 	}
-	backendOnly, localOnly := gtfs.DiffAgencySets(reportedAgencies, localAgencyIDs)
+	separate := separateAgencyIDs(app.ConfigService.Config.GetServers(), utils.SanitizeServerURL(server.ObaBaseURL))
+	retireSeparateAgencySeries(server, separate)
+	backendOnly, localOnly := gtfs.DiffAgencySets(withoutSeparateAgencies(reportedAgencies, separate), localAgencyIDs)
 	app.GtfsService.RefreshOnAgencyMismatch(campaignCtx, server, backendOnly, localOnly, agencyMismatchRefreshRetries)
 
 	// Resolve the agencies reported by OBA. These entries carry the
@@ -708,7 +710,10 @@ func (app *Application) collectAgencyChecks(ctx context.Context, server models.O
 func (app *Application) collectVehicleMetrics(ctx context.Context, server models.ObaServer, agencies []models.ObaServer) {
 	resolver := gtfs.VehicleAttributionResolver(app.MetricsService.RouteAgencyIndex)
 	if agencies != nil {
-		resolver = app.MetricsService.RouteAgencyIndex.Snapshot(server.ServerKey())
+		resolver = separateAgencyResolver{
+			VehicleAttributionResolver: app.MetricsService.RouteAgencyIndex.Snapshot(server.ServerKey()),
+			separate:                   separateAgencyIDs(app.ConfigService.Config.GetServers(), utils.SanitizeServerURL(server.ObaBaseURL)),
+		}
 	}
 	// Each of the three passes reports its own failures to Sentry, so the
 	// errors they return are only logged here.
