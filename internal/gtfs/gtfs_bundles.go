@@ -843,10 +843,11 @@ func getStopLocationsByIDs(serverKey string, stopIDs []string, staticStore *Stat
 // This is used as a workaround because the GTFS library does not currently support
 // parsing `feed_info.txt`, which usually provides feed start/end dates.
 //
-// The latest date is the maximum `EndDate` or added date of any service. The
-// earliest date is the soonest last service date among services that still run
-// on or after now's date in the bundle's timezone, as in
-// ScheduleStore.NextServiceEndDate, or the last service date when none does.
+// It uses each service's last run date, as ScheduleStore.ServiceEndDates does.
+// The latest date is the last date any service runs. The earliest date is the
+// soonest last run date among services that still run on or after now's date
+// in the bundle's timezone, or the latest date when none does. If no service
+// ever runs, both are the latest `EndDate` or added date of any service.
 //
 // Returns an error if no services are found in the bundle.
 func getEarliestAndLatestServiceDates(staticData *models.StaticData, now time.Time) (earliestEndDate, latestEndDate time.Time, err error) {
@@ -856,56 +857,76 @@ func getEarliestAndLatestServiceDates(staticData *models.StaticData, now time.Ti
 	if len(staticData.Services) == 0 {
 		return time.Time{}, time.Time{}, fmt.Errorf("no services found in static data")
 	}
-	latestEndDate = staticData.Services[0].EndDate
-	var nextEndDate, lastEndDate time.Time
+	var boundary time.Time
 	for _, service := range staticData.Services {
-		if service.EndDate.After(latestEndDate) {
-			latestEndDate = service.EndDate
+		if service.EndDate.After(boundary) {
+			boundary = service.EndDate
 		}
 		for _, addedDate := range service.AddedDates {
-			if addedDate.After(latestEndDate) {
-				latestEndDate = addedDate
+			if addedDate.After(boundary) {
+				boundary = addedDate
 			}
 		}
-
 		last := lastServiceDay(service)
 		if last.IsZero() {
 			continue
 		}
-		if last.After(lastEndDate) {
-			lastEndDate = last
+		if last.After(latestEndDate) {
+			latestEndDate = last
 		}
-		if !last.Before(startOfDay(now, last.Location())) && (nextEndDate.IsZero() || last.Before(nextEndDate)) {
-			nextEndDate = last
+		if !last.Before(startOfDay(now, last.Location())) && (earliestEndDate.IsZero() || last.Before(earliestEndDate)) {
+			earliestEndDate = last
 		}
 	}
-	switch {
-	case !nextEndDate.IsZero():
-		earliestEndDate = nextEndDate
-	case !lastEndDate.IsZero():
-		earliestEndDate = lastEndDate
-	default:
+	if latestEndDate.IsZero() {
+		latestEndDate = boundary
+	}
+	if earliestEndDate.IsZero() {
 		earliestEndDate = latestEndDate
 	}
 	return earliestEndDate, latestEndDate, nil
 }
 
 // lastServiceDay returns the last date a parsed service runs on, or the zero
-// time when it has none. The GTFS library does not mark services defined only
-// in calendar_dates.txt, and it extends a service's EndDate to its removed
-// dates too, so a service with no regular weekdays runs only on its added dates.
+// time when it never runs: its latest added date or the last date up to its
+// EndDate that falls on one of its weekdays and is not removed, whichever is
+// later. The GTFS library does not mark services defined only in
+// calendar_dates.txt, and it extends a service's EndDate to its removed dates
+// too, so a service with no weekdays runs only on its added dates.
 func lastServiceDay(service remoteGtfs.Service) time.Time {
 	var last time.Time
-	if service.Monday || service.Tuesday || service.Wednesday || service.Thursday ||
-		service.Friday || service.Saturday || service.Sunday {
-		last = service.EndDate
-	}
 	for _, addedDate := range service.AddedDates {
 		if addedDate.After(last) {
 			last = addedDate
 		}
 	}
+	runsOn := map[time.Weekday]bool{
+		time.Sunday: service.Sunday, time.Monday: service.Monday, time.Tuesday: service.Tuesday,
+		time.Wednesday: service.Wednesday, time.Thursday: service.Thursday,
+		time.Friday: service.Friday, time.Saturday: service.Saturday,
+	}
+	hasWeekday := false
+	for _, runs := range runsOn {
+		hasWeekday = hasWeekday || runs
+	}
+	if !hasWeekday {
+		return last
+	}
+	for date := service.EndDate; !date.Before(service.StartDate) && date.After(last); date = date.AddDate(0, 0, -1) {
+		if runsOn[date.Weekday()] && !containsTime(service.RemovedDates, date) {
+			return date
+		}
+	}
 	return last
+}
+
+func containsTime(dates []time.Time, date time.Time) bool {
+	for _, d := range dates {
+		if d.Equal(date) {
+			return true
+		}
+	}
+	return false
 }
 
 // startOfDay returns midnight of t's date in location.
