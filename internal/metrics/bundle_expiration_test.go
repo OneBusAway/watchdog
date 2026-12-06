@@ -101,7 +101,16 @@ func TestCheckBundleExpiration_CompiledSchedulePath(t *testing.T) {
 	gtfsService := gtfs.NewGtfsService(staticStore, nil, geo.NewBoundingBoxStore(), gtfs.NewRouteAgencyIndex(), logger, ts.Client())
 	gtfsService.DownloadGTFSBundles(context.Background(), []models.ObaServer{testServer}, 0)
 
+	// Replace the StaticData entry with an empty struct (keeping the compiled
+	// ScheduleStore entry intact) so the GetEarliestAndLatestServiceDates
+	// fallback would fail with no services, ensuring this test can only pass
+	// through the compiled ScheduleStore branch.
+	staticStore.Set(testServer.ServerKey(), &models.StaticData{})
+
 	fixedTime := time.Date(2025, 1, 12, 20, 16, 38, 0, time.UTC)
+	if _, _, ok := staticStore.ScheduleStore().ServiceDateRange(testServer.ServerKey()); !ok {
+		t.Fatal("expected compiled ScheduleStore date range to be populated for compiled-path test")
+	}
 	if _, _, ok := staticStore.ScheduleStore().ServiceEndDates(testServer.ServerKey(), fixedTime); !ok {
 		t.Fatal("expected compiled ScheduleStore to be populated for compiled-path test")
 	}
