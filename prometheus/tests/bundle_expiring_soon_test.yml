@@ -1,0 +1,57 @@
+rule_files:
+  - ../rules/operational.yml
+evaluation_interval: 1m
+tests:
+  # A current bundle that still has a finished service: the earliest
+  # expiration can be negative or 0 (a one-day special), but the bundle has
+  # months of service left, so it never alerts (#538).
+  - interval: 1m
+    input_series:
+      - series: 'gtfs_bundle_days_until_earliest_expiration{agency_id="40",agency_name="Sound Transit",server_name="s1",server_url="http://s1"}'
+        values: '-35+0x30'
+      - series: 'gtfs_bundle_days_until_latest_expiration{agency_id="40",agency_name="Sound Transit",server_name="s1",server_url="http://s1"}'
+        values: '114+0x30'
+      - series: 'gtfs_static_bundle_current{agency_id="40",agency_name="Sound Transit",server_name="s1",server_url="http://s1"}'
+        values: '1+0x30'
+    alert_rule_test:
+      - alertname: GTFSBundleExpiringSoon
+        eval_time: 30m
+        exp_alerts: []
+
+  # A current bundle whose service runs out in 2 days alerts after 10m.
+  - interval: 1m
+    input_series:
+      - series: 'gtfs_bundle_days_until_earliest_expiration{agency_id="40",agency_name="Sound Transit",server_name="s1",server_url="http://s1"}'
+        values: '2+0x30'
+      - series: 'gtfs_bundle_days_until_latest_expiration{agency_id="40",agency_name="Sound Transit",server_name="s1",server_url="http://s1"}'
+        values: '2+0x30'
+      - series: 'gtfs_static_bundle_current{agency_id="40",agency_name="Sound Transit",server_name="s1",server_url="http://s1"}'
+        values: '1+0x30'
+    alert_rule_test:
+      - alertname: GTFSBundleExpiringSoon
+        eval_time: 9m
+        exp_alerts: []
+      - alertname: GTFSBundleExpiringSoon
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              agency_id: "40"
+              agency_name: Sound Transit
+              server_name: s1
+              server_url: http://s1
+            exp_annotations:
+              summary: "GTFS bundle expiring soon for Sound Transit (40)"
+              description: "The GTFS bundle for Sound Transit (40) at http://s1 runs out of service in 2 days, below the 3-day threshold."
+
+  # A bundle that is no longer current does not raise this alert.
+  - interval: 1m
+    input_series:
+      - series: 'gtfs_bundle_days_until_latest_expiration{agency_id="40",agency_name="Sound Transit",server_name="s1",server_url="http://s1"}'
+        values: '2+0x30'
+      - series: 'gtfs_static_bundle_current{agency_id="40",agency_name="Sound Transit",server_name="s1",server_url="http://s1"}'
+        values: '0+0x30'
+    alert_rule_test:
+      - alertname: GTFSBundleExpiringSoon
+        eval_time: 30m
+        exp_alerts: []
