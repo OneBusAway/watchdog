@@ -64,6 +64,10 @@ type VehicleLastSeen struct {
 	Mu                 sync.RWMutex
 	Store              map[string]map[string]LastSeen
 	collectionInterval time.Duration
+	// preserve reports server keys belonging to separately configured
+	// agency-scoped entries so server-scoped cleanup on the same oba_base_url
+	// leaves their vehicles alone. Nil preserves nothing.
+	preserve func(serverKey string) bool
 }
 
 // NewVehicleLastSeen creates and returns a new VehicleLastSeen instance
@@ -217,13 +221,23 @@ func (vehicleLastSeen *VehicleLastSeen) RemoveMissing(serverKey, feedID string, 
 	deleteVehicleSeries(removed)
 }
 
+func (vehicleLastSeen *VehicleLastSeen) ownsServerKey(server models.ObaServer, serverKey string) bool {
+	if !server.OwnsServerKey(serverKey) {
+		return false
+	}
+	if server.IsServerScoped() && vehicleLastSeen.preserve != nil && vehicleLastSeen.preserve(serverKey) {
+		return false
+	}
+	return true
+}
+
 // RemoveMissingForServer retires absent vehicles for a server-scoped full
 // snapshot, including agencies that disappeared from the current reported list.
 func (vehicleLastSeen *VehicleLastSeen) RemoveMissingForServer(server models.ObaServer, feedID string, seen map[string]map[string]bool) {
 	vehicleLastSeen.Mu.Lock()
 	var removed []LastSeen
 	for serverKey, vehicles := range vehicleLastSeen.Store {
-		if !server.OwnsServerKey(serverKey) {
+		if !vehicleLastSeen.ownsServerKey(server, serverKey) {
 			continue
 		}
 		feedSeen := seen[serverKey+"|"+feedID]
@@ -248,7 +262,7 @@ func (vehicleLastSeen *VehicleLastSeen) RemoveVehicleFromOtherAgencies(server mo
 	var removed []LastSeen
 	key := vehicleKey(feedID, vehicleID)
 	for serverKey, vehicles := range vehicleLastSeen.Store {
-		if serverKey == keepServerKey || !server.OwnsServerKey(serverKey) {
+		if serverKey == keepServerKey || !vehicleLastSeen.ownsServerKey(server, serverKey) {
 			continue
 		}
 		if lastSeen, ok := vehicles[key]; ok {
@@ -288,7 +302,7 @@ func (vehicleLastSeen *VehicleLastSeen) RemoveFeeds(server models.ObaServer, fee
 	vehicleLastSeen.Mu.Lock()
 	var removed []LastSeen
 	for serverKey, vehicles := range vehicleLastSeen.Store {
-		if !server.OwnsServerKey(serverKey) {
+		if !vehicleLastSeen.ownsServerKey(server, serverKey) {
 			continue
 		}
 		for key, lastSeen := range vehicles {
