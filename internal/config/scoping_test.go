@@ -183,3 +183,48 @@ func TestReportAgencyMissingStaticFeedSanitizesURL(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveScopeServerModeExcludesConfiguredAgencyEntries(t *testing.T) {
+	const baseURL = "https://shared-scope.example.com"
+	serverScoped := models.ObaServer{
+		ServerName:      "Shared Server",
+		ObaBaseURL:      baseURL,
+		ObaApiKey:       "key",
+		GtfsStaticFeeds: []string{"https://gtfs.example/merged.zip"},
+		GtfsRTFeeds:     []models.GtfsRTFeed{{VehiclePositionURL: "https://rt.example/merged.pb"}},
+	}
+	agencyScoped := models.ObaServer{
+		ServerName:      "Shared Solo",
+		AgencyID:        "solo",
+		AgencyName:      "Solo Agency",
+		ObaBaseURL:      baseURL,
+		ObaApiKey:       "key",
+		GtfsStaticFeeds: []string{"https://gtfs.example/solo.zip"},
+		GtfsRTFeeds:     []models.GtfsRTFeed{{VehiclePositionURL: "https://rt.example/solo.pb"}},
+	}
+
+	staticStore := gtfs.NewStaticStore()
+	staticStore.SetConfiguredServers([]models.ObaServer{serverScoped, agencyScoped})
+	staticStore.Set(models.ServerKey(baseURL, "agency-a"), &models.StaticData{})
+	staticStore.Set(models.ServerKey(baseURL, "agency-b"), &models.StaticData{})
+	staticStore.Set(agencyScoped.ServerKey(), &models.StaticData{})
+
+	index := gtfs.NewRouteAgencyIndex()
+	index.Replace(models.ServerKey(baseURL, ""), nil, nil, map[string]string{
+		"agency-a": "Agency A",
+		"agency-b": "Agency B",
+		"solo":     "Solo Agency",
+	})
+
+	scope := ResolveScope(serverScoped, staticStore, index).(ServerScope)
+	got := make(map[string]bool, len(scope.StaticAgencies))
+	for _, agency := range scope.StaticAgencies {
+		got[agency.AgencyID] = true
+	}
+	if got["solo"] {
+		t.Fatalf("server scope included separately configured agency entry %q: %+v", "solo", scope.StaticAgencies)
+	}
+	if !got["agency-a"] || !got["agency-b"] || len(got) != 2 {
+		t.Fatalf("server scope agencies = %+v, want agency-a and agency-b only", scope.StaticAgencies)
+	}
+}

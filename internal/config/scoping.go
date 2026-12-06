@@ -142,13 +142,23 @@ func discoverAgenciesForServer(obaBaseURL string, staticStore *gtfs.StaticStore,
 	// already populated.
 	agenciesByID := make(map[string]*AgencyIdentity)
 
+	var matchingKeys []string
 	staticStore.Range(func(serverKey string, _ *models.StaticData) bool {
-		if !strings.HasPrefix(serverKey, prefix) {
-			return true
+		if strings.HasPrefix(serverKey, prefix) {
+			matchingKeys = append(matchingKeys, serverKey)
+		}
+		return true
+	})
+
+	for _, serverKey := range matchingKeys {
+		// Check separately configured agency entries outside staticStore.Range
+		// because sync.RWMutex is not re-entrant when writers are waiting.
+		if staticStore.IsConfiguredAgencyEntry(serverKey) {
+			continue
 		}
 		agencyID := strings.TrimPrefix(serverKey, prefix)
 		if agencyID == "" {
-			return true
+			continue
 		}
 		identity, ok := agenciesByID[agencyID]
 		if !ok {
@@ -165,8 +175,7 @@ func discoverAgenciesForServer(obaBaseURL string, staticStore *gtfs.StaticStore,
 				identity.AgencyName = name
 			}
 		}
-		return true
-	})
+	}
 
 	out := make([]AgencyIdentity, 0, len(agenciesByID))
 	for _, id := range agenciesByID {

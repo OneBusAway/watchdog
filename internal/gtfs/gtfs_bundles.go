@@ -433,6 +433,9 @@ func storeStaticSnapshot(server models.ObaServer, bundle *remoteGtfs.Static, sta
 
 	for _, declaredAgency := range storageAgencies {
 		serverKey := models.ServerKey(server.ObaBaseURL, declaredAgency.AgencyID)
+		if staticStore.IsConfiguredAgencyEntry(serverKey) {
+			continue
+		}
 
 		bbox, ok := agencyBoxes[declaredAgency.AgencyID]
 		if !ok {
@@ -504,8 +507,12 @@ func storeStaticSnapshot(server models.ObaServer, bundle *remoteGtfs.Static, sta
 	}
 	boxKeys := []string{models.ServerKey(server.ObaBaseURL, "")}
 	for _, declaredAgency := range storageAgencies {
+		serverKey := models.ServerKey(server.ObaBaseURL, declaredAgency.AgencyID)
+		if staticStore.IsConfiguredAgencyEntry(serverKey) {
+			continue
+		}
 		published.agencies = append(published.agencies, StaticPublishedAgency{AgencyID: declaredAgency.AgencyID, AgencyName: declaredAgency.AgencyName})
-		boxKeys = append(boxKeys, models.ServerKey(server.ObaBaseURL, declaredAgency.AgencyID))
+		boxKeys = append(boxKeys, serverKey)
 	}
 	published.boxes = capturedBoxes(boundingBoxStore, boxKeys...)
 	return published, nil

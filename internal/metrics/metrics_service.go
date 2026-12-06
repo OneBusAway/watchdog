@@ -8,6 +8,7 @@ import (
 
 	onebusaway "github.com/OneBusAway/go-sdk"
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/models"
@@ -35,20 +36,15 @@ func NewMetricsService(static *gtfs.StaticStore, realtime *gtfs.RealtimeStore, b
 	feedFreshness := NewFeedFreshnessStore()
 	staticFeedMappings := NewStaticFeedMappingStore()
 	staticFeedHealth := NewStaticFeedHealthStore()
+	if static != nil && vehicleLastSeen != nil {
+		vehicleLastSeen.preserve = static.IsConfiguredAgencyEntry
+	}
 	realtime.SetObserver(feedFreshness.Observe)
 	realtime.SetConfigurationObserver(func(server models.ObaServer) {
 		removedFeeds := feedFreshness.Reconcile(server)
 		vehicleLastSeen.RemoveFeeds(server, removedFeeds)
 		for _, feedID := range removedFeeds {
-			labels := prometheus.Labels{"feed": feedID, "server_url": utils.SanitizeServerURL(server.ObaBaseURL)}
-			// Feed IDs are per-entry indexes, so another agency-mode entry on
-			// the same base URL also has a feed "0". Scope the delete to this
-			// entry's agency so its counters are not reset.
-			if !server.IsServerScoped() {
-				labels["agency_id"] = server.AgencyID
-			}
-			GtfsRtVehicleSourceTimestampAdvances.DeletePartialMatch(labels)
-			GtfsRtVehicleStateChanges.DeletePartialMatch(labels)
+			deleteRemovedFeedTransitionCounters(server, feedID, static)
 		}
 	})
 	return &MetricsService{
@@ -151,6 +147,57 @@ func boolValue(value bool) float64 {
 		return 1
 	}
 	return 0
+}
+
+func deleteRemovedFeedTransitionCounters(server models.ObaServer, feedID string, static *gtfs.StaticStore) {
+	serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
+	labels := prometheus.Labels{"feed": feedID, "server_url": serverURL}
+	// Feed IDs are per-entry indexes, so another agency-mode entry on
+	// the same base URL also has a feed "0". Scope the delete to this
+	// entry's agency so its counters are not reset.
+	if !server.IsServerScoped() {
+		labels["agency_id"] = server.AgencyID
+		GtfsRtVehicleSourceTimestampAdvances.DeletePartialMatch(labels)
+		GtfsRtVehicleStateChanges.DeletePartialMatch(labels)
+		return
+	}
+	if static == nil || !static.HasConfiguredAgencyEntryForServer(server.ObaBaseURL) {
+		GtfsRtVehicleSourceTimestampAdvances.DeletePartialMatch(labels)
+		GtfsRtVehicleStateChanges.DeletePartialMatch(labels)
+		return
+	}
+	for _, vec := range []*prometheus.CounterVec{GtfsRtVehicleSourceTimestampAdvances, GtfsRtVehicleStateChanges} {
+		deleteMatchingSeriesExceptConfiguredAgencies(vec, server.ObaBaseURL, serverURL, feedID, static)
+	}
+}
+
+func deleteMatchingSeriesExceptConfiguredAgencies(vec *prometheus.CounterVec, baseURL, serverURL, feedID string, static *gtfs.StaticStore) {
+	ch := make(chan prometheus.Metric)
+	go func() {
+		vec.Collect(ch)
+		close(ch)
+	}()
+	var toDelete []prometheus.Labels
+	for m := range ch {
+		pb := &dto.Metric{}
+		if err := m.Write(pb); err != nil {
+			continue
+		}
+		labels := make(prometheus.Labels, len(pb.Label))
+		for _, l := range pb.Label {
+			labels[l.GetName()] = l.GetValue()
+		}
+		if labels["server_url"] != serverURL || labels["feed"] != feedID {
+			continue
+		}
+		if static.IsConfiguredAgencyEntry(models.ServerKey(baseURL, labels["agency_id"])) {
+			continue
+		}
+		toDelete = append(toDelete, labels)
+	}
+	for _, labels := range toDelete {
+		vec.Delete(labels)
+	}
 }
 
 // CountVehiclePositions reports the GTFS-RT vehicle-position count. Pass nil

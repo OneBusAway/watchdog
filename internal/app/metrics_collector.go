@@ -163,7 +163,9 @@ func (app *Application) collectOnce(ctx context.Context) {
 	backendEntries := make(map[string][]models.ObaServer)
 	for _, target := range targets {
 		key := utils.SanitizeServerURL(target.server.ObaBaseURL)
-		metadataChecks[key] = &sync.Once{}
+		if _, exists := metadataChecks[key]; !exists {
+			metadataChecks[key] = &sync.Once{}
+		}
 		// A deployment is skipped only when every configured entry is backing
 		// off. Snapshot this before collection workers can change backoff.
 		retryAt, backingOff := app.ConfigService.BackoffStore.NextRetryAt(target.server.ServerKey())

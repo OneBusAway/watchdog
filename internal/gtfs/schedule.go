@@ -126,6 +126,9 @@ func (s *ScheduleStore) Replace(server models.ObaServer, snapshots map[string]*S
 		}
 	}
 	for key, snapshot := range snapshots {
+		if server.IsServerScoped() && s.preserved(key) {
+			continue
+		}
 		s.data[key] = scheduleState{snapshot: snapshot, available: snapshot != nil && snapshot.complete}
 	}
 }

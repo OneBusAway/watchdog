@@ -33,3 +33,66 @@ func TestRealtimeFeedRemovalDeletesTransitionCounters(t *testing.T) {
 		t.Fatalf("state counter retained %d removed-feed series", len(got))
 	}
 }
+
+func TestServerScopedFeedRemovalPreservesConfiguredAgencyCountersAndVehicles(t *testing.T) {
+	const baseURL = "https://shared-cleanup.example"
+	serverScoped := models.ObaServer{
+		ServerName:  "shared-server",
+		ObaBaseURL:  baseURL,
+		GtfsRTFeeds: []models.GtfsRTFeed{{VehiclePositionURL: "https://feeds.example/merged-a.pb"}},
+	}
+	agencyScoped := models.ObaServer{
+		ServerName:  "shared-solo",
+		AgencyID:    "solo",
+		AgencyName:  "Solo Agency",
+		ObaBaseURL:  baseURL,
+		GtfsRTFeeds: []models.GtfsRTFeed{{VehiclePositionURL: "https://feeds.example/solo.pb"}},
+	}
+
+	staticStore := gtfs.NewStaticStore()
+	staticStore.SetConfiguredServers([]models.ObaServer{serverScoped, agencyScoped})
+	realtime := gtfs.NewRealtimeStore()
+	lastSeen := NewVehicleLastSeen()
+	service := NewMetricsService(staticStore, realtime, geo.NewBoundingBoxStore(), gtfs.NewRouteAgencyIndex(), lastSeen, NewUnmatchedStopTracker(), slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
+
+	now := time.Now().UTC()
+	service.FeedFreshness.Observe(serverScoped, gtfs.FeedObservation{FeedID: "0", FeedURL: serverScoped.GtfsRTFeeds[0].VehiclePositionURL, Success: true, ObservedAt: now, PayloadHash: "h-server"})
+	service.FeedFreshness.Observe(agencyScoped, gtfs.FeedObservation{FeedID: "0", FeedURL: agencyScoped.GtfsRTFeeds[0].VehiclePositionURL, Success: true, ObservedAt: now, PayloadHash: "h-solo"})
+
+	discoveredKey := models.ServerKey(baseURL, "discovered")
+	lastSeen.Set(discoveredKey, "0", "v-discovered", LastSeen{
+		VehicleID: "v-discovered", FeedID: "0", AgencyID: "discovered", AgencyName: "Discovered", ServerName: serverScoped.ServerName, ServerURL: baseURL,
+	})
+	lastSeen.Set(agencyScoped.ServerKey(), "0", "v-solo", LastSeen{
+		VehicleID: "v-solo", FeedID: "0", AgencyID: agencyScoped.AgencyID, AgencyName: agencyScoped.AgencyName, ServerName: agencyScoped.ServerName, ServerURL: baseURL,
+	})
+
+	discoveredLabels := []string{"discovered", "Discovered", serverScoped.ServerName, baseURL, "0"}
+	soloLabels := []string{agencyScoped.AgencyID, agencyScoped.AgencyName, agencyScoped.ServerName, baseURL, "0"}
+	GtfsRtVehicleSourceTimestampAdvances.WithLabelValues(discoveredLabels...).Inc()
+	GtfsRtVehicleStateChanges.WithLabelValues(discoveredLabels...).Inc()
+	GtfsRtVehicleSourceTimestampAdvances.WithLabelValues(soloLabels...).Inc()
+	GtfsRtVehicleStateChanges.WithLabelValues(soloLabels...).Inc()
+
+	serverScoped.GtfsRTFeeds = []models.GtfsRTFeed{{VehiclePositionURL: "https://feeds.example/merged-b.pb"}}
+	realtime.ReconcileConfiguration(serverScoped)
+
+	if lastSeen.Count(discoveredKey) != 0 {
+		t.Fatal("expected server-owned vehicle history to be removed on feed replacement")
+	}
+	if lastSeen.Count(agencyScoped.ServerKey()) != 1 {
+		t.Fatal("server-scoped feed replacement removed separately configured agency vehicles")
+	}
+	if got := seriesMatching(GtfsRtVehicleSourceTimestampAdvances, map[string]string{"server_url": baseURL, "agency_id": "discovered", "feed": "0"}); len(got) != 0 {
+		t.Fatalf("discovered source counter survived feed replacement: %d", len(got))
+	}
+	if got := seriesMatching(GtfsRtVehicleStateChanges, map[string]string{"server_url": baseURL, "agency_id": "discovered", "feed": "0"}); len(got) != 0 {
+		t.Fatalf("discovered state counter survived feed replacement: %d", len(got))
+	}
+	if got := seriesMatching(GtfsRtVehicleSourceTimestampAdvances, map[string]string{"server_url": baseURL, "agency_id": "solo", "feed": "0"}); len(got) != 1 {
+		t.Fatalf("server-scoped feed replacement cleared configured agency source counter: %d", len(got))
+	}
+	if got := seriesMatching(GtfsRtVehicleStateChanges, map[string]string{"server_url": baseURL, "agency_id": "solo", "feed": "0"}); len(got) != 1 {
+		t.Fatalf("server-scoped feed replacement cleared configured agency state counter: %d", len(got))
+	}
+}
