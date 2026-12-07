@@ -2,6 +2,7 @@ package history
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -479,5 +480,50 @@ func TestRecordOBAMetrics_TripFailedWriteReplayedWithOwnTime(t *testing.T) {
 	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), reported, stopT0.Add(time.Minute))
 	if got := onlyTripEpisode(t, pool).openedAt; !got.Equal(stopT0) {
 		t.Fatalf("opened at %v, want the failed poll's time %v", got, stopT0)
+	}
+}
+
+func TestRecordOBAMetrics_LargeTripListCommitsWithinTimeout(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	const numTrips = 2500
+	tripIDs := make([]string, numTrips)
+	for i := 0; i < numTrips; i++ {
+		tripIDs[i] = fmt.Sprintf("trip-%04d", i)
+	}
+
+	reported := tripsResponse([]string{"a"}, map[string][]string{"a": tripIDs})
+	reported.Data.Entry.StopIDsUnmatched = map[string][]string{"a": {"stop-1", "stop-2"}}
+	reported.Data.Entry.StopIDsUnmatchedCount = map[string]int{"a": 2}
+
+	start := time.Now()
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), reported, stopT0)
+	elapsed := time.Since(start)
+
+	if elapsed >= writeTimeout {
+		t.Fatalf("opening %d unmatched trips took %v, want < %v", numTrips, elapsed, writeTimeout)
+	}
+	if n := count(t, pool, "unmatched_trip_episode"); n != numTrips {
+		t.Fatalf("got %d trip episodes, want %d", n, numTrips)
+	}
+	if n := count(t, pool, "unmatched_stop_episode"); n != 2 {
+		t.Fatalf("got %d stop episodes, want 2 (stops must not be starved by trip spikes)", n)
+	}
+
+	// The subsequent poll closing them must also commit within writeTimeout.
+	quiet := tripsResponse([]string{"a"}, map[string][]string{})
+	startClose := time.Now()
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), quiet, stopT0.Add(time.Minute))
+	elapsedClose := time.Since(startClose)
+
+	if elapsedClose >= writeTimeout {
+		t.Fatalf("closing %d unmatched trips took %v, want < %v", numTrips, elapsedClose, writeTimeout)
+	}
+
+	var closedCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM unmatched_trip_episode WHERE close_reason = 'not_reported'`).Scan(&closedCount); err != nil {
+		t.Fatal(err)
+	}
+	if closedCount != numTrips {
+		t.Fatalf("closed trip episodes = %d, want %d", closedCount, numTrips)
 	}
 }

@@ -91,3 +91,81 @@ INSERT INTO unmatched_trip_episode_metadata (
 )
 VALUES (@unmatched_trip_episode_id, @trip_metadata_version_id, @reported_trip_id, @agency_id)
 ON CONFLICT DO NOTHING;
+
+-- name: InsertUnmatchedTripEpisodes :many
+INSERT INTO unmatched_trip_episode (
+    reported_trip_id, agency_id, first_response_agency_id, last_reported_at
+)
+SELECT unnest(@reported_trip_ids::bigint[]),
+       unnest(@agency_ids::bigint[]),
+       unnest(@first_response_agency_ids::bigint[]),
+       unnest(@last_reported_ats::timestamptz[])
+RETURNING unmatched_trip_episode_id, reported_trip_id;
+
+-- name: CloseUnmatchedTripEpisodes :execrows
+UPDATE unmatched_trip_episode e
+SET closing_response_agency_id = v.closing_response_agency_id,
+    close_reason = v.close_reason,
+    last_reported_at = v.last_reported_at
+FROM (
+    SELECT unnest(@episode_ids::bigint[]) AS episode_id,
+           unnest(@closing_response_agency_ids::bigint[]) AS closing_response_agency_id,
+           unnest(@close_reasons::text[]) AS close_reason,
+           unnest(@last_reported_ats::timestamptz[]) AS last_reported_at
+) v
+WHERE e.unmatched_trip_episode_id = v.episode_id
+  AND e.closing_response_agency_id IS NULL;
+
+-- name: InsertTripMetadataVersions :many
+WITH input AS (
+    SELECT DISTINCT unnest(@gtfs_static_version_ids::bigint[]) AS gtfs_static_version_id,
+                    unnest(@agency_ids::bigint[]) AS agency_id,
+                    unnest(@reported_trip_ids::bigint[]) AS reported_trip_id,
+                    unnest(@static_trip_founds::boolean[]) AS static_trip_found,
+                    unnest(@route_ids::text[]) AS route_id,
+                    unnest(@service_ids::text[]) AS service_id,
+                    unnest(@block_ids::text[]) AS block_id
+),
+inserted AS (
+    INSERT INTO trip_metadata_version (
+        gtfs_static_version_id, agency_id, reported_trip_id, static_trip_found,
+        route_id, service_id, block_id
+    )
+    SELECT gtfs_static_version_id, agency_id, reported_trip_id, static_trip_found,
+           NULLIF(route_id, ''), NULLIF(service_id, ''), NULLIF(block_id, '')
+    FROM input
+    ON CONFLICT (gtfs_static_version_id, reported_trip_id) DO NOTHING
+    RETURNING trip_metadata_version_id, reported_trip_id
+)
+SELECT i.trip_metadata_version_id, i.reported_trip_id FROM inserted i
+UNION ALL
+SELECT v.trip_metadata_version_id, v.reported_trip_id
+FROM trip_metadata_version v
+JOIN input inp ON v.gtfs_static_version_id = inp.gtfs_static_version_id AND v.reported_trip_id = inp.reported_trip_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM inserted i WHERE i.reported_trip_id = inp.reported_trip_id
+);
+
+-- name: LinkUnmatchedTripEpisodeMetadatas :exec
+INSERT INTO unmatched_trip_episode_metadata (
+    unmatched_trip_episode_id, trip_metadata_version_id, reported_trip_id, agency_id
+)
+SELECT unnest(@unmatched_trip_episode_ids::bigint[]),
+       unnest(@trip_metadata_version_ids::bigint[]),
+       unnest(@reported_trip_ids::bigint[]),
+       unnest(@agency_ids::bigint[])
+ON CONFLICT DO NOTHING;
+
+-- name: GetNewestTripMetadataForTrips :many
+SELECT DISTINCT ON (v.reported_trip_id)
+    v.trip_metadata_version_id,
+    v.gtfs_static_version_id,
+    v.agency_id,
+    v.reported_trip_id,
+    v.static_trip_found,
+    v.route_id,
+    v.service_id,
+    v.block_id
+FROM trip_metadata_version v
+WHERE v.reported_trip_id = ANY(@reported_trip_ids::bigint[])
+ORDER BY v.reported_trip_id, v.trip_metadata_version_id DESC;

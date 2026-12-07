@@ -1013,8 +1013,8 @@ List items use exactly the same representation as the single-resource endpoint (
   "from": "2026-10-17T00:00:00Z",
   "to": "2026-10-24T00:00:00Z",
   "items": [
-    { "episode_type": "unmatched_stop", "opened": 41, "closed": { "not_reported": 38 }, "open_at_to": 3 },
-    { "episode_type": "unmatched_trip", "opened": 112, "closed": { "not_reported": 110 }, "open_at_to": 2 },
+    { "episode_type": "unmatched_stop", "opened": 41, "closed": { "not_reported": 35, "agency_unlisted": 2, "agency_removed": 1 }, "open_at_to": 3 },
+    { "episode_type": "unmatched_trip", "opened": 112, "closed": { "not_reported": 108, "agency_unlisted": 1, "agency_removed": 1 }, "open_at_to": 2 },
     { "episode_type": "stale_source_timestamp", "opened": 260, "closed": { "fresh_source_timestamp": 201, "not_present_in_full_dataset": 57 }, "open_at_to": 2 },
     { "episode_type": "invalid_coordinate", "opened": 4, "closed": { "coordinates_valid_again": 4 }, "open_at_to": 0 },
     { "episode_type": "stopped_out_of_bounds", "opened": 9, "closed": { "inside_bounding_box": 6, "no_longer_stopped_at_stop": 3 }, "open_at_to": 0 }

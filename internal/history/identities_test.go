@@ -3,6 +3,7 @@ package history
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -442,5 +443,98 @@ func TestEnsureServer_SharedBaseURL_RenamePropagates(t *testing.T) {
 	}
 	if name != "New Transit" {
 		t.Fatalf("display_name = %q, want 'New Transit' after config rename", name)
+	}
+}
+
+func TestEnsureReportedTrips_ConcurrentFirstInsert(t *testing.T) {
+	pool := newMigratedPool(t)
+	serverID := mustEnsureServer(t, pool, testServer)
+
+	var agencyID int64
+	inTx(t, pool, func(q *dbgen.Queries) error {
+		var err error
+		agencyID, err = ensureAgency(ctx, q, serverID, "S", "1", "")
+		return err
+	})
+
+	const concurrency = 10
+	const tripCount = 50
+	agencyIDs := make([]int64, tripCount)
+	tripIDs := make([]string, tripCount)
+	for i := 0; i < tripCount; i++ {
+		agencyIDs[i] = agencyID
+		tripIDs[i] = fmt.Sprintf("trip_%d", i)
+	}
+
+	type result struct {
+		rows []dbgen.EnsureReportedTripsRow
+		err  error
+	}
+	results := make([]result, concurrency)
+
+	var wg sync.WaitGroup
+	wg.Add(concurrency)
+
+	for i := 0; i < concurrency; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			err := runInTx(ctx, pool, func(q *dbgen.Queries) error {
+				rows, err := q.EnsureReportedTrips(ctx, dbgen.EnsureReportedTripsParams{
+					AgencyIds:  agencyIDs,
+					ObaTripIds: tripIDs,
+				})
+				if err != nil {
+					return err
+				}
+				reportedMap := make(map[string]int64, len(rows))
+				for _, r := range rows {
+					reportedMap[r.ObaTripID] = r.ReportedTripID
+				}
+				var missingAgencies []int64
+				var missingTrips []string
+				for _, tid := range tripIDs {
+					if _, ok := reportedMap[tid]; !ok {
+						missingAgencies = append(missingAgencies, agencyID)
+						missingTrips = append(missingTrips, tid)
+					}
+				}
+				if len(missingAgencies) > 0 {
+					second, err := q.GetReportedTrips(ctx, dbgen.GetReportedTripsParams{
+						AgencyIds:  missingAgencies,
+						ObaTripIds: missingTrips,
+					})
+					if err != nil {
+						return err
+					}
+					for _, r := range second {
+						rows = append(rows, dbgen.EnsureReportedTripsRow{
+							ReportedTripID: r.ReportedTripID,
+							AgencyID:       r.AgencyID,
+							ObaTripID:      r.ObaTripID,
+						})
+					}
+				}
+				results[idx] = result{rows: rows}
+				return nil
+			})
+			if err != nil {
+				results[idx] = result{err: err}
+			}
+		}(i)
+	}
+
+	wg.Wait()
+
+	for i, res := range results {
+		if res.err != nil {
+			t.Fatalf("goroutine %d failed: %v", i, res.err)
+		}
+		if len(res.rows) != tripCount {
+			t.Fatalf("goroutine %d returned %d rows, want %d", i, len(res.rows), tripCount)
+		}
+	}
+
+	if got := count(t, pool, "reported_trip"); got != tripCount {
+		t.Fatalf("reported_trip table has %d rows, want %d", got, tripCount)
 	}
 }

@@ -44,6 +44,41 @@ func (q *Queries) CloseUnmatchedStopEpisode(ctx context.Context, arg CloseUnmatc
 	return result.RowsAffected(), nil
 }
 
+const closeUnmatchedStopEpisodes = `-- name: CloseUnmatchedStopEpisodes :execrows
+UPDATE unmatched_stop_episode e
+SET closing_response_agency_id = v.closing_response_agency_id,
+    close_reason = v.close_reason,
+    last_reported_at = v.last_reported_at
+FROM (
+    SELECT unnest($1::bigint[]) AS episode_id,
+           unnest($2::bigint[]) AS closing_response_agency_id,
+           unnest($3::text[]) AS close_reason,
+           unnest($4::timestamptz[]) AS last_reported_at
+) v
+WHERE e.unmatched_stop_episode_id = v.episode_id
+  AND e.closing_response_agency_id IS NULL
+`
+
+type CloseUnmatchedStopEpisodesParams struct {
+	EpisodeIds               []int64
+	ClosingResponseAgencyIds []int64
+	CloseReasons             []string
+	LastReportedAts          []time.Time
+}
+
+func (q *Queries) CloseUnmatchedStopEpisodes(ctx context.Context, arg CloseUnmatchedStopEpisodesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, closeUnmatchedStopEpisodes,
+		arg.EpisodeIds,
+		arg.ClosingResponseAgencyIds,
+		arg.CloseReasons,
+		arg.LastReportedAts,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const ensureClusterScheme = `-- name: EnsureClusterScheme :exec
 INSERT INTO cluster_scheme (scheme_version, s2_level, station_grouping, description)
 VALUES ($1, $2, $3, $4)
