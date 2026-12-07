@@ -289,6 +289,11 @@ func (app *Application) pruneAgencyOffsets(keep func(serverKey string) bool) {
 // once per agency would multiply transition observations and file every
 // vehicle under every agency's last-seen slot; attribution is the pass's job.
 func (app *Application) collectForServerScope(ctx, campaignCtx context.Context, server models.ObaServer, scope config.ServerScope) {
+	// The configuration alone decides this, so it runs before every early
+	// return below: an empty scope or an unreachable server must not keep the
+	// series of an agency that another entry now collects.
+	retireSeparateAgencySeries(server, scope.SeparateAgencies)
+
 	if len(scope.StaticAgencies) == 0 {
 		app.Logger.Info("Server-scope entry has no static agencies yet; skipping tick", "server_name", server.ServerName)
 		return
@@ -365,9 +370,7 @@ func (app *Application) collectForServerScope(ctx, campaignCtx context.Context, 
 	for _, agency := range scope.StaticAgencies {
 		localAgencyIDs = append(localAgencyIDs, agency.AgencyID)
 	}
-	separate := separateAgencyIDs(app.ConfigService.Config.GetServers(), utils.SanitizeServerURL(server.ObaBaseURL))
-	retireSeparateAgencySeries(server, separate)
-	backendOnly, localOnly := gtfs.DiffAgencySets(withoutSeparateAgencies(reportedAgencies, separate), localAgencyIDs)
+	backendOnly, localOnly := gtfs.DiffAgencySets(withoutSeparateAgencies(reportedAgencies, scope.SeparateAgencies), localAgencyIDs)
 	app.GtfsService.RefreshOnAgencyMismatch(campaignCtx, server, backendOnly, localOnly, agencyMismatchRefreshRetries)
 
 	// Resolve the agencies reported by OBA. These entries carry the
@@ -518,7 +521,11 @@ agencyLaunch:
 		}
 		return
 	}
-	app.collectVehicleMetrics(ctx, server, reportedAgencyEntries)
+	resolver := separateAgencyResolver{
+		VehicleAttributionResolver: app.MetricsService.RouteAgencyIndex.Snapshot(server.ServerKey()),
+		separate:                   scope.SeparateAgencies,
+	}
+	app.collectVehicleMetrics(ctx, server, reportedAgencyEntries, resolver)
 }
 
 // CollectMetricsForServer performs all metric collection and validation logic
@@ -590,7 +597,7 @@ func (app *Application) CollectMetricsForServer(ctx context.Context, server mode
 	}
 	// nil agencies: the fetch has already filtered the store to vehicles
 	// resolved to this configured agency.
-	app.collectVehicleMetrics(ctx, server, nil)
+	app.collectVehicleMetrics(ctx, server, nil, app.MetricsService.RouteAgencyIndex)
 }
 
 // agencyEntryAvailable applies the backoff and ping gate for one agency-scoped
@@ -705,16 +712,9 @@ func (app *Application) collectAgencyChecks(ctx context.Context, server models.O
 //
 // agencies is nil for an agency-scoped entry (the store is pre-filtered) and
 // holds the OBA-reported agency entries for a server-scoped one (each vehicle is
-// attributed through the route/trip index). See the
+// attributed through resolver, the route/trip index). See the
 // scope-dispatch comment at the top of internal/metrics/vehicle_metrics.go.
-func (app *Application) collectVehicleMetrics(ctx context.Context, server models.ObaServer, agencies []models.ObaServer) {
-	resolver := gtfs.VehicleAttributionResolver(app.MetricsService.RouteAgencyIndex)
-	if agencies != nil {
-		resolver = separateAgencyResolver{
-			VehicleAttributionResolver: app.MetricsService.RouteAgencyIndex.Snapshot(server.ServerKey()),
-			separate:                   separateAgencyIDs(app.ConfigService.Config.GetServers(), utils.SanitizeServerURL(server.ObaBaseURL)),
-		}
-	}
+func (app *Application) collectVehicleMetrics(ctx context.Context, server models.ObaServer, agencies []models.ObaServer, resolver gtfs.VehicleAttributionResolver) {
 	// Each of the three passes reports its own failures to Sentry, so the
 	// errors they return are only logged here.
 	if err := app.MetricsService.CountVehiclePositions(server, agencies, resolver); err != nil {

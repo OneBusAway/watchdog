@@ -98,7 +98,11 @@ func NewVehicleAttributor(server models.ObaServer, agencies []models.ObaServer, 
 }
 
 // Attribute returns the agency entry a vehicle belongs to, or the reason it
-// could not be attributed. The reason is empty exactly when it was.
+// was not attributed. The reason is empty exactly when it was attributed.
+//
+// gtfs.AttributionSeparatelyConfigured is not a failure: the vehicle's agency
+// has its own configured entry, which collects it. Callers must skip such a
+// vehicle, as the vehicle passes do.
 func (a VehicleAttributor) Attribute(vehicle remoteGtfs.Vehicle) (models.ObaServer, gtfs.AttributionFailureReason) {
 	attribution := attributeVehicle(a.server, a.agencyByID, a.resolver, vehicle)
 	return attribution.agency, attribution.reason
@@ -116,6 +120,11 @@ func attributeVehicle(server models.ObaServer, agencyByID map[string]models.ObaS
 	resolution := gtfs.AttributionResult{Reason: gtfs.AttributionMissingRouteID}
 	if routeAgencyIndex != nil {
 		resolution = routeAgencyIndex.ResolveVehicleAttribution(server.ServerKey(), routeID, tripID)
+	}
+	// Before the vehicle ID check: a separate entry also collects its agency's
+	// vehicles that carry no ID.
+	if resolution.Reason == gtfs.AttributionSeparatelyConfigured {
+		return vehicleAttribution{reason: resolution.Reason}
 	}
 	if vehicle.ID == nil || vehicle.ID.ID == "" {
 		return vehicleAttribution{candidates: resolution.Candidates, reason: gtfs.AttributionMissingVehicleID}
@@ -328,7 +337,12 @@ func trackVehicleTelemetry(server models.ObaServer, agencies []models.ObaServer,
 		attribution := attributeVehicle(server, agencyByID, routeAgencyIndex, vehicle)
 		if attribution.separate() {
 			// Its own entry on this URL collects it, so it is neither
-			// unattributed nor tracked here.
+			// unattributed nor tracked here. A vehicle that just moved there
+			// must still leave the agency it had: a differential feed has no
+			// absence cleanup. The separate entry's own key is preserved.
+			if vehicle.ID != nil && vehicle.ID.ID != "" {
+				vehicleLastSeen.RemoveVehicleFromOtherAgencies(server, feedID, vehicle.ID.ID, "")
+			}
 			continue
 		}
 		if !attribution.resolved() {

@@ -13,6 +13,7 @@ import (
 
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/geo"
+	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
 	"watchdog.onebusaway.org/internal/utils"
@@ -569,6 +570,58 @@ func TestRecordVehiclePositions_ServerAndAgencyEntriesShareEpisodes(t *testing.T
 		t.Fatalf("episode = %+v, want one close with one resolution", episode)
 	}
 	noWriteFailures(t, logs)
+}
+
+// separateTripResolver attributes trip-solo to a separately configured agency
+// and every other trip to agency a.
+type separateTripResolver struct{}
+
+func (separateTripResolver) ResolveVehicleAttribution(_, _, tripID string) gtfs.AttributionResult {
+	if tripID == "trip-solo" {
+		return gtfs.AttributionResult{AgencyID: "solo", Reason: gtfs.AttributionSeparatelyConfigured}
+	}
+	return gtfs.AttributionResult{AgencyID: "a"}
+}
+
+func (separateTripResolver) AgencyNames(string) map[string]string { return nil }
+
+// A server-scoped entry leaves the vehicles of a separately configured agency
+// to that agency's entry. Their anomalies must not fail the transaction that
+// also records the other vehicles, and the server-scoped entry must not close
+// the episodes the agency's entry opened.
+func TestRecordVehiclePositions_ServerScopeSkipsSeparatelyConfiguredAgency(t *testing.T) {
+	logger, logs := bufferLogger()
+	h, pool, _ := newCountedHistory(t)
+	h.logger = logger
+	serverScoped := vehicleServer
+	serverScoped.AgencyID, serverScoped.AgencyName = "", ""
+	solo := vehicleServer
+	solo.AgencyID, solo.AgencyName = "solo", "Solo Agency"
+	attributor := metrics.NewVehicleAttributor(serverScoped, []models.ObaServer{vehicleServer}, separateTripResolver{})
+	recordServerScoped := func(at time.Time, vehicles ...remoteGtfs.Vehicle) {
+		h.RecordVehiclePositions(ctx, serverScoped, vehicleSnapshot(at, vehicles...), attributor, testBoxes(serverScoped), nil)
+	}
+
+	soloBus := zeroCoordinates(onTrip(testVehicle("bus-solo", vehicleT0), "trip-solo"))
+	recordServerScoped(vehicleT0, zeroCoordinates(testVehicle("bus-1", vehicleT0)), soloBus)
+	noWriteFailures(t, logs)
+	if episode := onlyVehicleEpisode(t, pool); episode.vehicleID != "bus-1" {
+		t.Fatalf("the server-scoped entry recorded %q, want only bus-1", episode.vehicleID)
+	}
+
+	recordVehicles(h, ctx, solo, filteredSnapshot(vehicleT0, []string{"bus-1"}, soloBus))
+	t1 := vehicleT0.Add(30 * time.Second)
+	recordServerScoped(t1, zeroCoordinates(testVehicle("bus-1", t1)), zeroCoordinates(onTrip(testVehicle("bus-solo", t1), "trip-solo")))
+	noWriteFailures(t, logs)
+	episodes := storedVehicleEpisodes(t, pool)
+	if len(episodes) != 2 {
+		t.Fatalf("got %d episodes, want bus-1's and the one solo's entry recorded: %+v", len(episodes), episodes)
+	}
+	for _, episode := range episodes {
+		if episode.closeReason != nil {
+			t.Errorf("the episode of %s was closed as %s", episode.vehicleID, *episode.closeReason)
+		}
+	}
 }
 
 // The rule versions are recorded at the first recording after startup, even

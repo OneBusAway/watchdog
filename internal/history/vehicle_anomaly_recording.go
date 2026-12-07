@@ -498,7 +498,8 @@ func (h *HistoryService) ensureRuleVersions(ctx context.Context, server models.O
 // vehicleObservations turns a realtime snapshot into the rules' input. A
 // vehicle the snapshot only knows from a trip update, with no position
 // entity, is not a position report and is left out, as is a vehicle with no
-// ID.
+// ID, and one whose agency has its own configured entry on the server: that
+// entry records it.
 func vehicleObservations(server models.ObaServer, snapshot *models.RealtimeData, judges vehicleJudges) ([]vehicleFeed, []vehicleObservation) {
 	feeds := make([]vehicleFeed, 0, len(snapshot.Feeds))
 	sourceByFeedID := make(map[string]string, len(snapshot.Feeds))
@@ -523,7 +524,11 @@ func vehicleObservations(server models.ObaServer, snapshot *models.RealtimeData,
 		if !ok || vehicleID == "" || !vehicle.IsEntityInMessage {
 			continue
 		}
-		observations = append(observations, observeVehicle(server, source, realtimeVehicle, judges))
+		observation := observeVehicle(server, source, realtimeVehicle, judges)
+		if observation.facts.attributionReason == gtfs.AttributionSeparatelyConfigured {
+			continue
+		}
+		observations = append(observations, observation)
 	}
 	return feeds, observations
 }
