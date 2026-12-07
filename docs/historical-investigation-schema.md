@@ -367,6 +367,8 @@ Require each supplied SHA-256 value to contain 64 hexadecimal characters. Hashes
 
 **`reported_trip`** has one row per trip ID that OBA listed as unmatched (`realtimeTripIDsUnmatched`), per agency. Watchdog does not track trip progress; this identity exists only for unmatched-trip episodes (issue #157). Its columns mirror `reported_stop`: `reported_trip_id BIGINT GENERATED ALWAYS AS IDENTITY` primary key (internal row number), `agency_id BIGINT NOT NULL` foreign key, and `oba_trip_id TEXT NOT NULL` (the trip ID exactly as it appeared in metrics.json), with unique `(agency_id, oba_trip_id)` and `(reported_trip_id, agency_id)` for the same reasons.
 
+Watchdog stores the trip ID as OBA reported it and does not normalize it: it strips no agency prefix and does not decide which agency owns the trip. OBA attributes the unmatched trips of a realtime feed to every agency that feed covers, so the same trip ID can appear under several agencies and opens one episode for each of them.
+
 **`trip_metadata_version`** stores only the static facts needed to investigate a reported unmatched trip, not a full trip schedule:
 
 - `trip_metadata_version_id BIGINT GENERATED ALWAYS AS IDENTITY` primary key;
@@ -376,7 +378,9 @@ Require each supplied SHA-256 value to contain 64 hexadecimal characters. Hashes
 - unique `(gtfs_static_version_id, reported_trip_id)` and `(trip_metadata_version_id, reported_trip_id, agency_id)`;
 - composite foreign key `(reported_trip_id, agency_id)` to `reported_trip`.
 
-When `static_trip_found` is false, `route_id`, `service_id`, and `block_id` must be null. When true, retain the fields available from that GTFS version.
+When `static_trip_found` is false, `route_id`, `service_id`, and `block_id` must be null. When true, retain the fields available from that GTFS version. An empty value in the compiled schedule (for example a trip without `block_id`) is stored as null.
+
+Watchdog looks the trip ID up, exactly as reported, in the compiled schedule of the agency OBA reported it under (`ScheduleStore.LookupTrip`). Like stops, a trip that is not there gets a "not found" row. When no compiled schedule with a trip index is available, no row is written, since "not found" would then be a false claim. These facts are only meaningful when the operator gives Watchdog the same static GTFS the backend uses: the same feed, or, when the backend merges several feeds, a merged feed with the same IDs the backend's merge produces. Keeping them the same is the operator's responsibility; when they differ, a trip the backend knows can be recorded as not found.
 
 This describes Watchdog's available static GTFS version; it does not prove that the Java or Maglev backend used the same files internally. The OBA metrics response currently provides no static GTFS content hash to establish that equality.
 
@@ -484,10 +488,10 @@ Create an agency row for each monitored agency evaluated against a successful OB
 - `reported_stop_id BIGINT NOT NULL` and `agency_id BIGINT NOT NULL`;
 - `first_response_agency_id BIGINT NOT NULL` and nullable `closing_response_agency_id BIGINT`;
 - `last_reported_at TIMESTAMPTZ NOT NULL`, initialized from the first response. While the episode is open, Watchdog tracks the latest complete response that still reports the ID in memory and saves it at most every 10 minutes, when the episode closes, when its server is removed from the configuration, and on clean shutdown (D31 in [investigation-api.md](investigation-api.md#6-implementation-decisions)). For a closed episode it is exact; for an open one it can be up to 10 minutes behind after a crash;
-- nullable `close_reason TEXT`, null while open, checked against an allowed list (`CHECK (close_reason IN ('not_reported', 'agency_unlisted', 'agency_removed'))`). `not_reported` means a complete response stopped listing the ID. The other two values exist for unmatched-stop episodes whose agency disappeared (migration 00004): `agency_unlisted` when OBA stops listing the agency in `agencyIDs`, and `agency_removed` when Watchdog stops polling the agency because it left the configuration. Both close the episode against the agency's last complete observation; see the closing-response paragraph below. Unmatched-trip episodes still close only as `not_reported`. Extend the allowed list when a new reason is approved.
+- nullable `close_reason TEXT`, null while open, checked against an allowed list (`CHECK (close_reason IN ('not_reported', 'agency_unlisted', 'agency_removed'))`). `not_reported` means a complete response stopped listing the ID. The other two values close an episode whose agency disappeared (migration 00004 for stop episodes, 00008 for trip episodes): `agency_unlisted` when OBA stops listing the agency in `agencyIDs`, and `agency_removed` when Watchdog stops polling the agency because it left the configuration. Both close the episode against the agency's last complete observation; see the closing-response paragraph below. Extend the allowed list when a new reason is approved.
 - unique `(unmatched_stop_episode_id, reported_stop_id, agency_id)` for the metadata association table.
 
-**`unmatched_trip_episode`** has the equivalent fields using `reported_trip_id` instead of `reported_stop_id` and has unique `(unmatched_trip_episode_id, reported_trip_id, agency_id)`.
+**`unmatched_trip_episode`** has the equivalent fields using `reported_trip_id` instead of `reported_stop_id`, the same close reasons, and unique `(unmatched_trip_episode_id, reported_trip_id, agency_id)`. Watchdog records unmatched trips with the same rules as unmatched stops, from the same metrics response and in the same transaction.
 
 For each episode table, add composite foreign keys from `(reported_stop_id, agency_id)` or `(reported_trip_id, agency_id)` to the corresponding reported-entity table. Add composite foreign keys from `(first_response_agency_id, agency_id)` and `(closing_response_agency_id, agency_id)` to `onebusaway_metrics_response_agency(response_agency_id, agency_id)`. These prevent an episode for one agency from being opened or closed by another agency's response.
 
@@ -736,7 +740,7 @@ Investigators and OBACloud read this data through an authenticated, read-only RE
 - filters, cursor pagination, query limits, authentication, caching, and status codes;
 - related resources embedded with `include`, grouped episode counts, and the recurrence fields read from the views above.
 
-The API distinguishes **closed because no longer reported** from **confirmed matched**. A closed unmatched episode returns its `close_reason` (`not_reported`, or for stop episodes whose agency disappeared, `agency_unlisted` or `agency_removed`), never `resolved: true` or `matched: true`. The API presents stored facts and source semantics without claiming a cause or a state that the backend did not report.
+The API distinguishes **closed because no longer reported** from **confirmed matched**. A closed unmatched episode returns its `close_reason` (`not_reported`, or for an episode whose agency disappeared, `agency_unlisted` or `agency_removed`), never `resolved: true` or `matched: true`. The API presents stored facts and source semantics without claiming a cause or a state that the backend did not report.
 
 ## Explicit limits and later extensions
 
