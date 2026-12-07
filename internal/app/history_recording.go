@@ -54,6 +54,17 @@ func (app *Application) recordOBAMetricsHistory(ctx context.Context, server mode
 	app.obaMetricsHistory.RecordOBAMetrics(ctx, server, agencies, response, observedAt)
 }
 
+// retryStaticVersionHistory records the entry's static version whose history
+// write failed, before anything this tick cites it (#590). It is a no-op when
+// investigation storage is disabled or nothing is waiting, and it runs before
+// the API ping because the publication does not depend on OBA.
+func (app *Application) retryStaticVersionHistory(ctx context.Context, server models.ObaServer) {
+	if app.HistoryService == nil || app.InvestigationDB == nil {
+		return
+	}
+	app.HistoryService.RetryStaticVersion(ctx, server)
+}
+
 // vehiclePositionRecorder records the vehicle anomalies of one realtime
 // snapshot in investigation history. *history.HistoryService implements it;
 // tests substitute a fake.

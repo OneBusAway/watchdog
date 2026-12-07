@@ -191,6 +191,85 @@ func (h *HistoryService) PruneStaticVersions(servers []models.ObaServer) {
 		configured[server.ServerKey()] = true
 	}
 	h.static.prune(configured)
+	h.pendingStatic.prune(configured)
+}
+
+// pendingStatic holds, per server key, the newest publication whose write
+// failed, with the snapshots it installed. Only the newest is kept: a newer
+// publication supersedes an older one, recorded or not. It lives in memory
+// only, so a restart loses it until the next publication.
+type pendingStatic struct {
+	mu       sync.Mutex
+	byServer map[string]pendingPublication
+}
+
+type pendingPublication struct {
+	publication gtfs.StaticVersionPublication
+	snapshots   map[string]*models.StaticData
+}
+
+func newPendingStatic() *pendingStatic {
+	return &pendingStatic{byServer: make(map[string]pendingPublication)}
+}
+
+func (p *pendingStatic) get(serverKey string) (pendingPublication, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pending, ok := p.byServer[serverKey]
+	return pending, ok
+}
+
+// keep stores a failed publication unless a newer one is already waiting.
+func (p *pendingStatic) keep(publication gtfs.StaticVersionPublication, snapshots map[string]*models.StaticData) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := publication.Server.ServerKey()
+	if current, ok := p.byServer[key]; ok && current.publication.PublishedAt.After(publication.PublishedAt) {
+		return
+	}
+	p.byServer[key] = pendingPublication{publication: publication, snapshots: snapshots}
+}
+
+// clear drops the publication waiting for serverKey when a publication at
+// least as new has committed.
+func (p *pendingStatic) clear(serverKey string, committedAt time.Time) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if current, ok := p.byServer[serverKey]; ok && !current.publication.PublishedAt.After(committedAt) {
+		delete(p.byServer, serverKey)
+	}
+}
+
+// drop removes publication if it is the one waiting for its server.
+func (p *pendingStatic) drop(publication gtfs.StaticVersionPublication) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := publication.Server.ServerKey()
+	if current, ok := p.byServer[key]; ok && current.publication.PublishedAt.Equal(publication.PublishedAt) {
+		delete(p.byServer, key)
+	}
+}
+
+func (p *pendingStatic) prune(configured map[string]bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for key := range p.byServer {
+		if !configured[key] {
+			delete(p.byServer, key)
+		}
+	}
 }
 
 // updateStaticCache mutates h.static for server, serialized with StaticStore
@@ -228,20 +307,41 @@ func (h *HistoryService) recordStaticVersion(ctx context.Context, publication gt
 	if h == nil || h.pool == nil {
 		return
 	}
+	// Read before the write: this is the snapshot the publication installed.
+	h.recordPublication(ctx, publication, h.publishedSnapshots(publication))
+}
+
+// RetryStaticVersion records the server's newest publication whose write
+// failed, if there is one (#590). The collector calls it at the start of each
+// tick for each configured entry. Until it commits, history points at no
+// static version for the server, as after the failure.
+func (h *HistoryService) RetryStaticVersion(ctx context.Context, server models.ObaServer) {
+	if h == nil || h.pool == nil || h.pendingStatic == nil {
+		return
+	}
+	pending, ok := h.pendingStatic.get(server.ServerKey())
+	if !ok {
+		return
+	}
+	h.recordPublication(ctx, pending.publication, pending.snapshots)
+}
+
+// recordPublication records a publication with the snapshots it installed.
+// A failed write is kept for RetryStaticVersion; a committed one clears any
+// older publication still waiting.
+func (h *HistoryService) recordPublication(ctx context.Context, publication gtfs.StaticVersionPublication, snapshots map[string]*models.StaticData) {
 	// write bounds the transaction, but the queries run on the context fn
 	// captures, so bound that too.
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 
-	// Read before the write: this is the snapshot the publication installed.
-	snapshots := h.publishedSnapshots(publication)
 	var recorded staticVersionRecord
-	committed := h.write(ctx, staticVersionStep, publicationTags(publication.Server), func(q *dbgen.Queries) error {
+	result := h.writeOutcome(ctx, staticVersionStep, publicationTags(publication.Server), func(q *dbgen.Queries) error {
 		var err error
 		recorded, err = recordStaticVersion(ctx, q, publication, h.resolver, h.version)
 		return err
 	})
-	if !committed {
+	if result != writeCommitted {
 		// The snapshot in use is no longer the recorded current version.
 		// Pointing new history at the old one would be wrong, so point at
 		// none until a publication records successfully.
@@ -249,8 +349,16 @@ func (h *HistoryService) recordStaticVersion(ctx context.Context, publication gt
 			static.forget(key, publication.PublishedAt)
 			return false
 		})
+		if result == writeRetryable {
+			h.pendingStatic.keep(publication, snapshots)
+		} else {
+			// The database refused it, so retrying would fail the same way
+			// every tick; wait for the next publication, as before #590.
+			h.pendingStatic.drop(publication)
+		}
 		return
 	}
+	h.pendingStatic.clear(publication.Server.ServerKey(), publication.PublishedAt)
 	version := staticVersion{id: recorded.versionID, snapshots: snapshots}
 	if h.updateStaticCache(publication.Server, func(static *currentStatic, key string) bool {
 		return static.set(key, publication.PublishedAt, version, recorded.boxes)

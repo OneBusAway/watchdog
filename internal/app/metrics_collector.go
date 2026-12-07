@@ -230,6 +230,7 @@ launch:
 // parents background static refresh campaigns started from it, so they are
 // not canceled when collectOnce returns.
 func (app *Application) collectForScope(ctx, campaignCtx context.Context, server models.ObaServer, scope config.Scope) {
+	app.retryStaticVersionHistory(ctx, server)
 	switch s := scope.(type) {
 	case config.AgencyScope:
 		app.CollectMetricsForServer(ctx, server)
