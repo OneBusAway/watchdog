@@ -44,6 +44,41 @@ func (q *Queries) CloseUnmatchedStopEpisode(ctx context.Context, arg CloseUnmatc
 	return result.RowsAffected(), nil
 }
 
+const closeUnmatchedStopEpisodes = `-- name: CloseUnmatchedStopEpisodes :execrows
+UPDATE unmatched_stop_episode e
+SET closing_response_agency_id = v.closing_response_agency_id,
+    close_reason = v.close_reason,
+    last_reported_at = v.last_reported_at
+FROM (
+    SELECT unnest($1::bigint[]) AS episode_id,
+           unnest($2::bigint[]) AS closing_response_agency_id,
+           unnest($3::text[]) AS close_reason,
+           unnest($4::timestamptz[]) AS last_reported_at
+) v
+WHERE e.unmatched_stop_episode_id = v.episode_id
+  AND e.closing_response_agency_id IS NULL
+`
+
+type CloseUnmatchedStopEpisodesParams struct {
+	EpisodeIds               []int64
+	ClosingResponseAgencyIds []int64
+	CloseReasons             []string
+	LastReportedAts          []time.Time
+}
+
+func (q *Queries) CloseUnmatchedStopEpisodes(ctx context.Context, arg CloseUnmatchedStopEpisodesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, closeUnmatchedStopEpisodes,
+		arg.EpisodeIds,
+		arg.ClosingResponseAgencyIds,
+		arg.CloseReasons,
+		arg.LastReportedAts,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const ensureClusterScheme = `-- name: EnsureClusterScheme :exec
 INSERT INTO cluster_scheme (scheme_version, s2_level, station_grouping, description)
 VALUES ($1, $2, $3, $4)
@@ -339,6 +374,54 @@ func (q *Queries) InsertUnmatchedStopEpisode(ctx context.Context, arg InsertUnma
 	var unmatched_stop_episode_id int64
 	err := row.Scan(&unmatched_stop_episode_id)
 	return unmatched_stop_episode_id, err
+}
+
+const insertUnmatchedStopEpisodes = `-- name: InsertUnmatchedStopEpisodes :many
+INSERT INTO unmatched_stop_episode (
+    reported_stop_id, agency_id, first_response_agency_id, last_reported_at
+)
+SELECT unnest($1::bigint[]),
+       unnest($2::bigint[]),
+       unnest($3::bigint[]),
+       unnest($4::timestamptz[])
+RETURNING unmatched_stop_episode_id, reported_stop_id
+`
+
+type InsertUnmatchedStopEpisodesParams struct {
+	ReportedStopIds        []int64
+	AgencyIds              []int64
+	FirstResponseAgencyIds []int64
+	LastReportedAts        []time.Time
+}
+
+type InsertUnmatchedStopEpisodesRow struct {
+	UnmatchedStopEpisodeID int64
+	ReportedStopID         int64
+}
+
+func (q *Queries) InsertUnmatchedStopEpisodes(ctx context.Context, arg InsertUnmatchedStopEpisodesParams) ([]InsertUnmatchedStopEpisodesRow, error) {
+	rows, err := q.db.Query(ctx, insertUnmatchedStopEpisodes,
+		arg.ReportedStopIds,
+		arg.AgencyIds,
+		arg.FirstResponseAgencyIds,
+		arg.LastReportedAts,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []InsertUnmatchedStopEpisodesRow
+	for rows.Next() {
+		var i InsertUnmatchedStopEpisodesRow
+		if err := rows.Scan(&i.UnmatchedStopEpisodeID, &i.ReportedStopID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const linkUnmatchedStopEpisodeMetadata = `-- name: LinkUnmatchedStopEpisodeMetadata :exec

@@ -40,6 +40,41 @@ func (q *Queries) CloseUnmatchedTripEpisode(ctx context.Context, arg CloseUnmatc
 	return result.RowsAffected(), nil
 }
 
+const closeUnmatchedTripEpisodes = `-- name: CloseUnmatchedTripEpisodes :execrows
+UPDATE unmatched_trip_episode e
+SET closing_response_agency_id = v.closing_response_agency_id,
+    close_reason = v.close_reason,
+    last_reported_at = v.last_reported_at
+FROM (
+    SELECT unnest($1::bigint[]) AS episode_id,
+           unnest($2::bigint[]) AS closing_response_agency_id,
+           unnest($3::text[]) AS close_reason,
+           unnest($4::timestamptz[]) AS last_reported_at
+) v
+WHERE e.unmatched_trip_episode_id = v.episode_id
+  AND e.closing_response_agency_id IS NULL
+`
+
+type CloseUnmatchedTripEpisodesParams struct {
+	EpisodeIds               []int64
+	ClosingResponseAgencyIds []int64
+	CloseReasons             []string
+	LastReportedAts          []time.Time
+}
+
+func (q *Queries) CloseUnmatchedTripEpisodes(ctx context.Context, arg CloseUnmatchedTripEpisodesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, closeUnmatchedTripEpisodes,
+		arg.EpisodeIds,
+		arg.ClosingResponseAgencyIds,
+		arg.CloseReasons,
+		arg.LastReportedAts,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getNewestLinkedTripMetadata = `-- name: GetNewestLinkedTripMetadata :one
 SELECT v.trip_metadata_version_id, v.gtfs_static_version_id, v.agency_id, v.reported_trip_id, v.static_trip_found, v.route_id, v.service_id, v.block_id
 FROM unmatched_trip_episode_metadata m
@@ -101,6 +136,50 @@ func (q *Queries) GetNewestTripMetadataForTrip(ctx context.Context, reportedTrip
 	return i, err
 }
 
+const getNewestTripMetadataForTrips = `-- name: GetNewestTripMetadataForTrips :many
+SELECT DISTINCT ON (v.reported_trip_id)
+    v.trip_metadata_version_id,
+    v.gtfs_static_version_id,
+    v.agency_id,
+    v.reported_trip_id,
+    v.static_trip_found,
+    v.route_id,
+    v.service_id,
+    v.block_id
+FROM trip_metadata_version v
+WHERE v.reported_trip_id = ANY($1::bigint[])
+ORDER BY v.reported_trip_id, v.trip_metadata_version_id DESC
+`
+
+func (q *Queries) GetNewestTripMetadataForTrips(ctx context.Context, reportedTripIds []int64) ([]TripMetadataVersion, error) {
+	rows, err := q.db.Query(ctx, getNewestTripMetadataForTrips, reportedTripIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []TripMetadataVersion
+	for rows.Next() {
+		var i TripMetadataVersion
+		if err := rows.Scan(
+			&i.TripMetadataVersionID,
+			&i.GtfsStaticVersionID,
+			&i.AgencyID,
+			&i.ReportedTripID,
+			&i.StaticTripFound,
+			&i.RouteID,
+			&i.ServiceID,
+			&i.BlockID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const insertTripMetadataVersion = `-- name: InsertTripMetadataVersion :one
 WITH inserted AS (
     INSERT INTO trip_metadata_version (
@@ -147,6 +226,80 @@ func (q *Queries) InsertTripMetadataVersion(ctx context.Context, arg InsertTripM
 	return trip_metadata_version_id, err
 }
 
+const insertTripMetadataVersions = `-- name: InsertTripMetadataVersions :many
+WITH input AS (
+    SELECT DISTINCT unnest($1::bigint[]) AS gtfs_static_version_id,
+                    unnest($2::bigint[]) AS agency_id,
+                    unnest($3::bigint[]) AS reported_trip_id,
+                    unnest($4::boolean[]) AS static_trip_found,
+                    unnest($5::text[]) AS route_id,
+                    unnest($6::text[]) AS service_id,
+                    unnest($7::text[]) AS block_id
+),
+inserted AS (
+    INSERT INTO trip_metadata_version (
+        gtfs_static_version_id, agency_id, reported_trip_id, static_trip_found,
+        route_id, service_id, block_id
+    )
+    SELECT gtfs_static_version_id, agency_id, reported_trip_id, static_trip_found,
+           NULLIF(route_id, ''), NULLIF(service_id, ''), NULLIF(block_id, '')
+    FROM input
+    ON CONFLICT (gtfs_static_version_id, reported_trip_id) DO NOTHING
+    RETURNING trip_metadata_version_id, reported_trip_id
+)
+SELECT i.trip_metadata_version_id, i.reported_trip_id FROM inserted i
+UNION ALL
+SELECT v.trip_metadata_version_id, v.reported_trip_id
+FROM trip_metadata_version v
+JOIN input inp ON v.gtfs_static_version_id = inp.gtfs_static_version_id AND v.reported_trip_id = inp.reported_trip_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM inserted i WHERE i.reported_trip_id = inp.reported_trip_id
+)
+`
+
+type InsertTripMetadataVersionsParams struct {
+	GtfsStaticVersionIds []int64
+	AgencyIds            []int64
+	ReportedTripIds      []int64
+	StaticTripFounds     []bool
+	RouteIds             []string
+	ServiceIds           []string
+	BlockIds             []string
+}
+
+type InsertTripMetadataVersionsRow struct {
+	TripMetadataVersionID int64
+	ReportedTripID        int64
+}
+
+func (q *Queries) InsertTripMetadataVersions(ctx context.Context, arg InsertTripMetadataVersionsParams) ([]InsertTripMetadataVersionsRow, error) {
+	rows, err := q.db.Query(ctx, insertTripMetadataVersions,
+		arg.GtfsStaticVersionIds,
+		arg.AgencyIds,
+		arg.ReportedTripIds,
+		arg.StaticTripFounds,
+		arg.RouteIds,
+		arg.ServiceIds,
+		arg.BlockIds,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []InsertTripMetadataVersionsRow
+	for rows.Next() {
+		var i InsertTripMetadataVersionsRow
+		if err := rows.Scan(&i.TripMetadataVersionID, &i.ReportedTripID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const insertUnmatchedTripEpisode = `-- name: InsertUnmatchedTripEpisode :one
 INSERT INTO unmatched_trip_episode (
     reported_trip_id, agency_id, first_response_agency_id, last_reported_at
@@ -174,6 +327,54 @@ func (q *Queries) InsertUnmatchedTripEpisode(ctx context.Context, arg InsertUnma
 	return unmatched_trip_episode_id, err
 }
 
+const insertUnmatchedTripEpisodes = `-- name: InsertUnmatchedTripEpisodes :many
+INSERT INTO unmatched_trip_episode (
+    reported_trip_id, agency_id, first_response_agency_id, last_reported_at
+)
+SELECT unnest($1::bigint[]),
+       unnest($2::bigint[]),
+       unnest($3::bigint[]),
+       unnest($4::timestamptz[])
+RETURNING unmatched_trip_episode_id, reported_trip_id
+`
+
+type InsertUnmatchedTripEpisodesParams struct {
+	ReportedTripIds        []int64
+	AgencyIds              []int64
+	FirstResponseAgencyIds []int64
+	LastReportedAts        []time.Time
+}
+
+type InsertUnmatchedTripEpisodesRow struct {
+	UnmatchedTripEpisodeID int64
+	ReportedTripID         int64
+}
+
+func (q *Queries) InsertUnmatchedTripEpisodes(ctx context.Context, arg InsertUnmatchedTripEpisodesParams) ([]InsertUnmatchedTripEpisodesRow, error) {
+	rows, err := q.db.Query(ctx, insertUnmatchedTripEpisodes,
+		arg.ReportedTripIds,
+		arg.AgencyIds,
+		arg.FirstResponseAgencyIds,
+		arg.LastReportedAts,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []InsertUnmatchedTripEpisodesRow
+	for rows.Next() {
+		var i InsertUnmatchedTripEpisodesRow
+		if err := rows.Scan(&i.UnmatchedTripEpisodeID, &i.ReportedTripID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const linkUnmatchedTripEpisodeMetadata = `-- name: LinkUnmatchedTripEpisodeMetadata :exec
 INSERT INTO unmatched_trip_episode_metadata (
     unmatched_trip_episode_id, trip_metadata_version_id, reported_trip_id, agency_id
@@ -195,6 +396,34 @@ func (q *Queries) LinkUnmatchedTripEpisodeMetadata(ctx context.Context, arg Link
 		arg.TripMetadataVersionID,
 		arg.ReportedTripID,
 		arg.AgencyID,
+	)
+	return err
+}
+
+const linkUnmatchedTripEpisodeMetadatas = `-- name: LinkUnmatchedTripEpisodeMetadatas :exec
+INSERT INTO unmatched_trip_episode_metadata (
+    unmatched_trip_episode_id, trip_metadata_version_id, reported_trip_id, agency_id
+)
+SELECT unnest($1::bigint[]),
+       unnest($2::bigint[]),
+       unnest($3::bigint[]),
+       unnest($4::bigint[])
+ON CONFLICT DO NOTHING
+`
+
+type LinkUnmatchedTripEpisodeMetadatasParams struct {
+	UnmatchedTripEpisodeIds []int64
+	TripMetadataVersionIds  []int64
+	ReportedTripIds         []int64
+	AgencyIds               []int64
+}
+
+func (q *Queries) LinkUnmatchedTripEpisodeMetadatas(ctx context.Context, arg LinkUnmatchedTripEpisodeMetadatasParams) error {
+	_, err := q.db.Exec(ctx, linkUnmatchedTripEpisodeMetadatas,
+		arg.UnmatchedTripEpisodeIds,
+		arg.TripMetadataVersionIds,
+		arg.ReportedTripIds,
+		arg.AgencyIds,
 	)
 	return err
 }

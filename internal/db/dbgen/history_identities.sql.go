@@ -104,6 +104,58 @@ func (q *Queries) EnsureReportedStop(ctx context.Context, arg EnsureReportedStop
 	return reported_stop_id, err
 }
 
+const ensureReportedStops = `-- name: EnsureReportedStops :many
+WITH input AS (
+    SELECT DISTINCT unnest($1::bigint[]) AS agency_id,
+                    unnest($2::text[]) AS oba_stop_id
+),
+inserted AS (
+    INSERT INTO reported_stop (agency_id, oba_stop_id)
+    SELECT agency_id, oba_stop_id FROM input
+    ON CONFLICT (agency_id, oba_stop_id) DO NOTHING
+    RETURNING reported_stop_id, agency_id, oba_stop_id
+)
+SELECT i.reported_stop_id, i.agency_id, i.oba_stop_id FROM inserted i
+UNION ALL
+SELECT r.reported_stop_id, r.agency_id, r.oba_stop_id
+FROM reported_stop r
+JOIN input inp ON r.agency_id = inp.agency_id AND r.oba_stop_id = inp.oba_stop_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM inserted i WHERE i.agency_id = inp.agency_id AND i.oba_stop_id = inp.oba_stop_id
+)
+`
+
+type EnsureReportedStopsParams struct {
+	AgencyIds  []int64
+	ObaStopIds []string
+}
+
+type EnsureReportedStopsRow struct {
+	ReportedStopID int64
+	AgencyID       int64
+	ObaStopID      string
+}
+
+func (q *Queries) EnsureReportedStops(ctx context.Context, arg EnsureReportedStopsParams) ([]EnsureReportedStopsRow, error) {
+	rows, err := q.db.Query(ctx, ensureReportedStops, arg.AgencyIds, arg.ObaStopIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EnsureReportedStopsRow
+	for rows.Next() {
+		var i EnsureReportedStopsRow
+		if err := rows.Scan(&i.ReportedStopID, &i.AgencyID, &i.ObaStopID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const ensureReportedTrip = `-- name: EnsureReportedTrip :one
 WITH inserted AS (
     INSERT INTO reported_trip (agency_id, oba_trip_id)
@@ -128,6 +180,58 @@ func (q *Queries) EnsureReportedTrip(ctx context.Context, arg EnsureReportedTrip
 	var reported_trip_id int64
 	err := row.Scan(&reported_trip_id)
 	return reported_trip_id, err
+}
+
+const ensureReportedTrips = `-- name: EnsureReportedTrips :many
+WITH input AS (
+    SELECT DISTINCT unnest($1::bigint[]) AS agency_id,
+                    unnest($2::text[]) AS oba_trip_id
+),
+inserted AS (
+    INSERT INTO reported_trip (agency_id, oba_trip_id)
+    SELECT agency_id, oba_trip_id FROM input
+    ON CONFLICT (agency_id, oba_trip_id) DO NOTHING
+    RETURNING reported_trip_id, agency_id, oba_trip_id
+)
+SELECT i.reported_trip_id, i.agency_id, i.oba_trip_id FROM inserted i
+UNION ALL
+SELECT r.reported_trip_id, r.agency_id, r.oba_trip_id
+FROM reported_trip r
+JOIN input inp ON r.agency_id = inp.agency_id AND r.oba_trip_id = inp.oba_trip_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM inserted i WHERE i.agency_id = inp.agency_id AND i.oba_trip_id = inp.oba_trip_id
+)
+`
+
+type EnsureReportedTripsParams struct {
+	AgencyIds  []int64
+	ObaTripIds []string
+}
+
+type EnsureReportedTripsRow struct {
+	ReportedTripID int64
+	AgencyID       int64
+	ObaTripID      string
+}
+
+func (q *Queries) EnsureReportedTrips(ctx context.Context, arg EnsureReportedTripsParams) ([]EnsureReportedTripsRow, error) {
+	rows, err := q.db.Query(ctx, ensureReportedTrips, arg.AgencyIds, arg.ObaTripIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EnsureReportedTripsRow
+	for rows.Next() {
+		var i EnsureReportedTripsRow
+		if err := rows.Scan(&i.ReportedTripID, &i.AgencyID, &i.ObaTripID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const ensureStaticGTFSSource = `-- name: EnsureStaticGTFSSource :one

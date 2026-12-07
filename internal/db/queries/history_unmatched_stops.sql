@@ -168,3 +168,27 @@ VALUES (
     sqlc.narg('root_station_id'), sqlc.narg('root_station_name')
 )
 ON CONFLICT (stop_metadata_version_id, scheme_version) DO NOTHING;
+
+-- name: InsertUnmatchedStopEpisodes :many
+INSERT INTO unmatched_stop_episode (
+    reported_stop_id, agency_id, first_response_agency_id, last_reported_at
+)
+SELECT unnest(@reported_stop_ids::bigint[]),
+       unnest(@agency_ids::bigint[]),
+       unnest(@first_response_agency_ids::bigint[]),
+       unnest(@last_reported_ats::timestamptz[])
+RETURNING unmatched_stop_episode_id, reported_stop_id;
+
+-- name: CloseUnmatchedStopEpisodes :execrows
+UPDATE unmatched_stop_episode e
+SET closing_response_agency_id = v.closing_response_agency_id,
+    close_reason = v.close_reason,
+    last_reported_at = v.last_reported_at
+FROM (
+    SELECT unnest(@episode_ids::bigint[]) AS episode_id,
+           unnest(@closing_response_agency_ids::bigint[]) AS closing_response_agency_id,
+           unnest(@close_reasons::text[]) AS close_reason,
+           unnest(@last_reported_ats::timestamptz[]) AS last_reported_at
+) v
+WHERE e.unmatched_stop_episode_id = v.episode_id
+  AND e.closing_response_agency_id IS NULL;
