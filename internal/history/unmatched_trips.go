@@ -142,27 +142,22 @@ func linkOpenedTripMetadata(ctx context.Context, q *dbgen.Queries, versionID int
 	return linkTripEpisodeMetadata(ctx, q, episode, metadataID)
 }
 
-// recordTripMetadataForVersion is trigger 2 for one open unmatched-trip
-// episode.
-func recordTripMetadataForVersion(ctx context.Context, q *dbgen.Queries, version staticVersion, episode *openEpisode, key unmatchedKey, trips *staticTripIndex) error {
-	lookup, ok := trips.lookup(version, key.agencyID, key.id)
-	if !ok {
-		return nil
-	}
-	facts := tripFactsFor(lookup)
+// recordTripMetadataFacts is trigger 2 for one open unmatched-trip episode
+// whose static facts were resolved outside the write transaction.
+func recordTripMetadataFacts(ctx context.Context, q *dbgen.Queries, versionID int64, episode *openEpisode, tripID string, facts tripFacts) error {
 	newest, err := q.GetNewestLinkedTripMetadata(ctx, episode.episodeID)
 	if err == nil && tripFactsFromRow(newest.TripMetadataVersion).equal(facts) {
 		return nil
 	}
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("newest linked metadata for trip %q: %w", key.id, err)
+		return fmt.Errorf("newest linked metadata for trip %q: %w", tripID, err)
 	}
-	metadataID, err := insertTripMetadata(ctx, q, version.id, episode, facts)
+	metadataID, err := insertTripMetadata(ctx, q, versionID, episode, facts)
 	if err != nil {
-		return fmt.Errorf("metadata for trip %q: %w", key.id, err)
+		return fmt.Errorf("metadata for trip %q: %w", tripID, err)
 	}
 	if err := linkTripEpisodeMetadata(ctx, q, episode, metadataID); err != nil {
-		return fmt.Errorf("link metadata for trip %q: %w", key.id, err)
+		return fmt.Errorf("link metadata for trip %q: %w", tripID, err)
 	}
 	return nil
 }

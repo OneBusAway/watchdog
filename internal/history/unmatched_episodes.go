@@ -2,13 +2,10 @@ package history
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"sort"
 	"sync"
 	"time"
-
-	"github.com/jackc/pgx/v5"
 
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/metrics"
@@ -18,12 +15,13 @@ import (
 
 // Steps name these writes in logs, Sentry and the write failure counter.
 const (
-	obaMetricsStep           = "oba_metrics"
-	unmatchedLoadStep        = "unmatched_episode_load"
-	unmatchedFlushStep       = "unmatched_episode_flush"
-	unmatchedMetadataStep    = "unmatched_metadata"
-	lastReportedSaveInterval = 10 * time.Minute
-	unmatchedCloseBatchSize  = 50
+	obaMetricsStep             = "oba_metrics"
+	unmatchedLoadStep          = "unmatched_episode_load"
+	unmatchedFlushStep         = "unmatched_episode_flush"
+	unmatchedMetadataStep      = "unmatched_metadata"
+	lastReportedSaveInterval   = 10 * time.Minute
+	unmatchedCloseBatchSize    = 50
+	unmatchedMetadataBatchSize = 50
 )
 
 // unmatchedKind is the kind of identifier OBA reported as unmatched. Stops
@@ -573,6 +571,7 @@ func (h *HistoryService) recordEpisodeChanges(ctx context.Context, q *dbgen.Quer
 	stops := newStaticStopIndex(h.staticStore, server)
 	trips := h.newStaticTripIndex(server)
 	opened := make(map[unmatchedKey]*openEpisode, len(plan.opens))
+	schemeEnsured := false
 	for _, key := range plan.opens {
 		episode, err := openUnmatchedEpisode(ctx, q, key, agencyIDs[key.agencyID], responseAgencyIDs[key.agencyID], observedAt)
 		if err != nil {
@@ -581,7 +580,7 @@ func (h *HistoryService) recordEpisodeChanges(ctx context.Context, q *dbgen.Quer
 		// While a newer snapshot is visible but its version is not recorded
 		// yet, link nothing; trigger 2 adds the link.
 		if hasVersion {
-			if err := linkOpenedMetadata(ctx, q, version, episode, key, stops, trips); err != nil {
+			if err := linkOpenedMetadata(ctx, q, version, episode, key, stops, trips, &schemeEnsured); err != nil {
 				return nil, fmt.Errorf("server %q: metadata for unmatched %s %q: %w", server.ServerName, key.kind, key.id, err)
 			}
 		}
@@ -666,7 +665,7 @@ func closeEpisode(ctx context.Context, q *dbgen.Queries, episode *openEpisode, c
 }
 
 // linkOpenedMetadata is trigger 1 for either kind.
-func linkOpenedMetadata(ctx context.Context, q *dbgen.Queries, version staticVersion, episode *openEpisode, key unmatchedKey, stops *staticStopIndex, trips *staticTripIndex) error {
+func linkOpenedMetadata(ctx context.Context, q *dbgen.Queries, version staticVersion, episode *openEpisode, key unmatchedKey, stops *staticStopIndex, trips *staticTripIndex, schemeEnsured *bool) error {
 	switch key.kind {
 	case unmatchedTrip:
 		lookup, ok := trips.lookup(version, key.agencyID, key.id)
@@ -679,7 +678,7 @@ func linkOpenedMetadata(ctx context.Context, q *dbgen.Queries, version staticVer
 			return nil
 		}
 		stop, found := stops.lookup(key.agencyID, key.id)
-		return linkOpenedEpisodeMetadata(ctx, q, version.id, episode, stop, found)
+		return linkOpenedEpisodeMetadata(ctx, q, version.id, episode, stop, found, schemeEnsured)
 	}
 }
 
@@ -1061,6 +1060,18 @@ func equalPtr[T comparable](a, b *T) bool {
 	return *a == *b
 }
 
+type coveredEpisode struct {
+	key     unmatchedKey
+	episode *openEpisode
+}
+
+type pendingMetadata struct {
+	key       unmatchedKey
+	episode   *openEpisode
+	stop      preparedStop
+	tripFacts tripFacts
+}
+
 // recordMetadataForVersion is trigger 2: for each open episode the new
 // version covers, stop or trip, write a metadata row when the static facts
 // differ from the episode's newest linked row (or it has none).
@@ -1068,12 +1079,17 @@ func (h *HistoryService) recordMetadataForVersion(ctx context.Context, server mo
 	if h == nil || h.pool == nil {
 		return
 	}
+	h.recordMetadataWithDB(ctx, h.pool, server, versionID)
+}
+
+func (h *HistoryService) recordMetadataWithDB(ctx context.Context, db txBeginner, server models.ObaServer, versionID int64) {
+	if h == nil || db == nil || ctx.Err() != nil {
+		return
+	}
 	baseURL := utils.SanitizeServerURL(server.ObaBaseURL)
 	if baseURL == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
-	defer cancel()
 
 	entry := h.unmatched.forServer(baseURL, server)
 	entry.mu.Lock()
@@ -1082,15 +1098,11 @@ func (h *HistoryService) recordMetadataForVersion(ctx context.Context, server mo
 		return
 	}
 
-	type covered struct {
-		key     unmatchedKey
-		episode *openEpisode
-	}
-	var episodes []covered
+	var episodes []coveredEpisode
 	for key, episode := range entry.open {
 		// An agency-scoped version covers only its own agency.
 		if server.IsServerScoped() || key.agencyID == server.AgencyID {
-			episodes = append(episodes, covered{key: key, episode: episode})
+			episodes = append(episodes, coveredEpisode{key: key, episode: episode})
 		}
 	}
 	if len(episodes) == 0 {
@@ -1103,16 +1115,73 @@ func (h *HistoryService) recordMetadataForVersion(ctx context.Context, server mo
 		// A newer publication replaced this one and runs its own trigger.
 		return
 	}
+	// Resolve GTFS stop/trip facts outside database transactions so large
+	// static indexes are never built while holding a write transaction open.
+	pending := h.prepareMetadataForVersion(server, version, episodes)
+	if len(pending) == 0 {
+		return
+	}
+
+	for start := 0; start < len(pending); start += unmatchedMetadataBatchSize {
+		if ctx.Err() != nil {
+			return
+		}
+		current, ok := h.static.currentVersion(server.ServerKey())
+		if !ok || current.id != versionID {
+			// A newer publication replaced this one and runs its own trigger.
+			return
+		}
+		end := min(start+unmatchedMetadataBatchSize, len(pending))
+		if !h.writeMetadataBatch(ctx, db, server, versionID, pending[start:end]) {
+			return
+		}
+	}
+}
+
+func (h *HistoryService) prepareMetadataForVersion(server models.ObaServer, version staticVersion, episodes []coveredEpisode) []pendingMetadata {
 	stops := newStaticStopIndex(h.staticStore, server)
 	trips := h.newStaticTripIndex(server)
-	h.write(ctx, unmatchedMetadataStep, publicationTags(server), func(q *dbgen.Queries) error {
-		for _, c := range episodes {
+	pending := make([]pendingMetadata, 0, len(episodes))
+	for _, c := range episodes {
+		switch c.key.kind {
+		case unmatchedTrip:
+			lookup, ok := trips.lookup(version, c.key.agencyID, c.key.id)
+			if !ok {
+				continue
+			}
+			pending = append(pending, pendingMetadata{
+				key:       c.key,
+				episode:   c.episode,
+				tripFacts: tripFactsFor(lookup),
+			})
+		default:
+			prepared, ok := stops.prepare(version, c.key.agencyID, c.key.id)
+			if !ok {
+				continue
+			}
+			pending = append(pending, pendingMetadata{
+				key:     c.key,
+				episode: c.episode,
+				stop:    prepared,
+			})
+		}
+	}
+	return pending
+}
+
+func (h *HistoryService) writeMetadataBatch(ctx context.Context, db txBeginner, server models.ObaServer, versionID int64, batch []pendingMetadata) bool {
+	batchCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+
+	return write(batchCtx, db, h.logger, unmatchedMetadataStep, publicationTags(server), func(q *dbgen.Queries) error {
+		schemeEnsured := false
+		for _, item := range batch {
 			var err error
-			switch c.key.kind {
+			switch item.key.kind {
 			case unmatchedTrip:
-				err = recordTripMetadataForVersion(ctx, q, version, c.episode, c.key, trips)
+				err = recordTripMetadataFacts(batchCtx, q, versionID, item.episode, item.key.id, item.tripFacts)
 			default:
-				err = recordStopMetadataForVersion(ctx, q, version, c.episode, c.key, stops)
+				err = recordStopMetadataFacts(batchCtx, q, versionID, item.episode, item.key.id, item.stop, &schemeEnsured)
 			}
 			if err != nil {
 				return fmt.Errorf("server %q: %w", server.ServerName, err)
@@ -1120,29 +1189,4 @@ func (h *HistoryService) recordMetadataForVersion(ctx context.Context, server mo
 		}
 		return nil
 	})
-}
-
-// recordStopMetadataForVersion is trigger 2 for one open unmatched-stop
-// episode.
-func recordStopMetadataForVersion(ctx context.Context, q *dbgen.Queries, version staticVersion, episode *openEpisode, key unmatchedKey, stops *staticStopIndex) error {
-	if !stops.matches(version, key.agencyID) {
-		return nil
-	}
-	stop, found := stops.lookup(key.agencyID, key.id)
-	facts := stopFactsFor(stop, found)
-	newest, err := q.GetNewestLinkedStopMetadata(ctx, episode.episodeID)
-	if err == nil && stopFactsFromRow(newest.StopMetadataVersion).equal(facts) {
-		return nil
-	}
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return fmt.Errorf("newest linked metadata for stop %q: %w", key.id, err)
-	}
-	metadataID, err := insertStopMetadata(ctx, q, version.id, episode, facts, stop)
-	if err != nil {
-		return fmt.Errorf("metadata for stop %q: %w", key.id, err)
-	}
-	if err := linkEpisodeMetadata(ctx, q, episode, metadataID); err != nil {
-		return fmt.Errorf("link metadata for stop %q: %w", key.id, err)
-	}
-	return nil
 }
