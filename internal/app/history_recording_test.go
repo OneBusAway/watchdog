@@ -535,7 +535,7 @@ func TestCollectVehicleMetrics_RecordsTheSnapshotOnce(t *testing.T) {
 	snapshot := &models.RealtimeData{ObservationAt: time.Now().UTC()}
 	app.MetricsService.RealtimeStore.Set(server.ServerKey(), snapshot)
 
-	app.collectVehicleMetrics(context.Background(), server, nil)
+	app.collectVehicleMetrics(context.Background(), server, nil, app.MetricsService.RouteAgencyIndex)
 
 	if len(recorder.snapshots) != 1 || recorder.snapshots[0] != snapshot || recorder.servers[0].ServerKey() != server.ServerKey() {
 		t.Fatalf("recorded %d snapshots, want the stored snapshot once", len(recorder.snapshots))
@@ -548,7 +548,7 @@ func TestCollectVehicleMetrics_NoSnapshotNoRecording(t *testing.T) {
 	app.vehicleHistory = recorder
 
 	unfetched := models.ObaServer{ServerName: "unfetched", ObaBaseURL: "https://unfetched.example", AgencyID: "x"}
-	app.collectVehicleMetrics(context.Background(), unfetched, nil)
+	app.collectVehicleMetrics(context.Background(), unfetched, nil, app.MetricsService.RouteAgencyIndex)
 
 	if len(recorder.snapshots) != 0 {
 		t.Fatalf("recorded %d snapshots without realtime data", len(recorder.snapshots))

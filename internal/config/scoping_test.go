@@ -227,4 +227,7 @@ func TestResolveScopeServerModeExcludesConfiguredAgencyEntries(t *testing.T) {
 	if !got["agency-a"] || !got["agency-b"] || len(got) != 2 {
 		t.Fatalf("server scope agencies = %+v, want agency-a and agency-b only", scope.StaticAgencies)
 	}
+	if len(scope.SeparateAgencies) != 1 || scope.SeparateAgencies["solo"] != agencyScoped.ServerName {
+		t.Fatalf("separate agencies = %v, want solo under %q only", scope.SeparateAgencies, agencyScoped.ServerName)
+	}
 }
