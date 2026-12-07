@@ -1082,7 +1082,16 @@ func (h *HistoryService) recordMetadataForVersion(ctx context.Context, server mo
 	h.recordMetadataWithDB(ctx, h.pool, server, versionID)
 }
 
+// metadataSyncTimeout caps the total time trigger 2 can spend writing batches
+// while holding entry.mu so a slow-but-succeeding database cannot stall
+// unmatched-episode recording indefinitely.
+const metadataSyncTimeout = 30 * time.Second
+
 func (h *HistoryService) recordMetadataWithDB(ctx context.Context, db txBeginner, server models.ObaServer, versionID int64) {
+	h.recordMetadataWithTimeout(ctx, db, server, versionID, metadataSyncTimeout)
+}
+
+func (h *HistoryService) recordMetadataWithTimeout(ctx context.Context, db txBeginner, server models.ObaServer, versionID int64, overallTimeout time.Duration) {
 	if h == nil || db == nil || ctx.Err() != nil {
 		return
 	}
@@ -1122,8 +1131,10 @@ func (h *HistoryService) recordMetadataWithDB(ctx context.Context, db txBeginner
 		return
 	}
 
+	batchCtx, cancel := context.WithTimeout(ctx, overallTimeout)
+	defer cancel()
 	for start := 0; start < len(pending); start += unmatchedMetadataBatchSize {
-		if ctx.Err() != nil {
+		if batchCtx.Err() != nil {
 			return
 		}
 		current, ok := h.static.currentVersion(server.ServerKey())
@@ -1132,7 +1143,7 @@ func (h *HistoryService) recordMetadataWithDB(ctx context.Context, db txBeginner
 			return
 		}
 		end := min(start+unmatchedMetadataBatchSize, len(pending))
-		if !h.writeMetadataBatch(ctx, db, server, versionID, pending[start:end]) {
+		if !h.writeMetadataBatch(batchCtx, db, server, versionID, pending[start:end]) {
 			return
 		}
 	}

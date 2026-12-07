@@ -229,16 +229,17 @@ func (h *HistoryService) recordStaticVersion(ctx context.Context, publication gt
 		return
 	}
 	// write bounds the transaction, but the queries run on the context fn
-	// captures, so bound that too.
-	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	// captures, so bound that too. Keep ctx itself uncanceled by writeTimeout
+	// so onStaticVersion still receives shutdown cancellation.
+	writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 
 	// Read before the write: this is the snapshot the publication installed.
 	snapshots := h.publishedSnapshots(publication)
 	var recorded staticVersionRecord
-	committed := h.write(ctx, staticVersionStep, publicationTags(publication.Server), func(q *dbgen.Queries) error {
+	committed := h.write(writeCtx, staticVersionStep, publicationTags(publication.Server), func(q *dbgen.Queries) error {
 		var err error
-		recorded, err = recordStaticVersion(ctx, q, publication, h.resolver, h.version)
+		recorded, err = recordStaticVersion(writeCtx, q, publication, h.resolver, h.version)
 		return err
 	})
 	if !committed {
@@ -257,8 +258,9 @@ func (h *HistoryService) recordStaticVersion(ctx context.Context, publication gt
 	}) {
 		// Also for a reused version: an episode opened before it was current
 		// has no metadata yet. Unchanged facts write nothing. The trigger
-		// bounds itself, so it does not share the timeout above.
-		h.onStaticVersion(context.WithoutCancel(ctx), publication.Server, recorded.versionID)
+		// bounds its own batches, so it uses the caller's ctx (cancellable on
+		// shutdown) rather than writeCtx.
+		h.onStaticVersion(ctx, publication.Server, recorded.versionID)
 	}
 }
 
