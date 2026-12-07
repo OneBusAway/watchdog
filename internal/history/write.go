@@ -2,12 +2,17 @@ package history
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
+	"net"
+	"strings"
 	"time"
 
 	"github.com/getsentry/sentry-go"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/metrics"
@@ -67,24 +72,119 @@ type txBeginner interface {
 
 // write runs fn in one read-write transaction and reports whether it
 // committed. It never returns an error to collection: a failure is logged,
-// reported to Sentry and counted, and the observation is lost. Nothing is
-// buffered or retried.
+// reported to Sentry and counted. The callers that retry (#590) use
+// writeOutcome instead, to tell a failure worth retrying from one that is
+// not.
 func (h *HistoryService) write(ctx context.Context, step string, tags writeTags, fn func(*dbgen.Queries) error) bool {
+	return h.writeOutcome(ctx, step, tags, fn) == writeCommitted
+}
+
+// writeResult is how a write ended.
+type writeResult uint8
+
+const (
+	writeCommitted writeResult = iota
+	// writeRetryable is a failure that may pass later: the database was
+	// unreachable, or reported a transient condition.
+	writeRetryable
+	// writeTimedOut is a retryable failure in which the write ran out of
+	// time. It may pass later, but a write too large to commit in time
+	// fails the same way every time, so callers that retry it bound how
+	// often (maxPollTimeouts).
+	writeTimedOut
+	// writeRejected is a failure that would happen again: the database
+	// refused the data itself, a constraint violation for example.
+	writeRejected
+)
+
+// retryable reports whether a failed write may succeed if tried again.
+func (r writeResult) retryable() bool {
+	return r == writeRetryable || r == writeTimedOut
+}
+
+func (h *HistoryService) writeOutcome(ctx context.Context, step string, tags writeTags, fn func(*dbgen.Queries) error) writeResult {
 	if h == nil || h.pool == nil {
-		return false
+		return writeRejected
 	}
-	return write(ctx, h.pool, h.logger, step, tags, fn)
+	return writeWithOutcome(ctx, h.pool, h.logger, step, tags, fn)
 }
 
 func write(ctx context.Context, db txBeginner, logger *slog.Logger, step string, tags writeTags, fn func(*dbgen.Queries) error) bool {
+	return writeWithOutcome(ctx, db, logger, step, tags, fn) == writeCommitted
+}
+
+func writeWithOutcome(ctx context.Context, db txBeginner, logger *slog.Logger, step string, tags writeTags, fn func(*dbgen.Queries) error) writeResult {
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 
 	if err := runInTx(ctx, db, fn); err != nil {
 		reportWriteFailure(logger, step, tags, err)
+		switch {
+		case !retryableWriteError(err):
+			return writeRejected
+		case timeoutWriteError(err):
+			return writeTimedOut
+		default:
+			return writeRetryable
+		}
+	}
+	return writeCommitted
+}
+
+// retryableWriteError reports whether a failed write may succeed if tried
+// again later (decision D32 in docs/investigation-api.md).
+//
+// Retryable: Watchdog couldn't complete the write with the database. The
+// connection couldn't be opened or was lost (a network error, a closed
+// connection, an unexpected end of the stream), the timeout ran out or the
+// context was canceled, or PostgreSQL reported a transient condition in
+// SQLSTATE class 08, 40, 53, 57 or 58, except 08P01 (protocol violation),
+// which is deterministic.
+//
+// Rejected: everything else. That is every other PostgreSQL error, such as
+// a constraint violation, and every error from Watchdog's own code. The
+// database refused the data itself, so a retry would fail the same way and,
+// for a queue, hold back every write behind it for good. Treating an unknown
+// error as rejected is the safe default: the caller then falls back to the
+// behaviour Watchdog had before retries (#590).
+func retryableWriteError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		switch {
+		case pgErr.Code == "08P01": // protocol violation: fails the same way again
+			return false
+		case strings.HasPrefix(pgErr.Code, "08"), // connection exception
+			strings.HasPrefix(pgErr.Code, "40"), // transaction rollback (serialization, deadlock)
+			strings.HasPrefix(pgErr.Code, "53"), // insufficient resources
+			strings.HasPrefix(pgErr.Code, "57"), // operator intervention (shutdown, cancel)
+			strings.HasPrefix(pgErr.Code, "58"): // system error
+			return true
+		}
 		return false
 	}
-	return true
+	var connectErr *pgconn.ConnectError
+	var netErr net.Error
+	return errors.As(err, &connectErr) ||
+		errors.As(err, &netErr) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) ||
+		pgconn.Timeout(err) ||
+		pgconn.SafeToRetry(err)
+}
+
+// timeoutWriteError reports whether a retryable failure is the write running
+// out of time, as opposed to the database being unreachable. A connection
+// attempt that times out counts as unreachable.
+func timeoutWriteError(err error) bool {
+	var connectErr *pgconn.ConnectError
+	if errors.As(err, &connectErr) {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || pgconn.Timeout(err)
 }
 
 func runInTx(ctx context.Context, db txBeginner, fn func(*dbgen.Queries) error) error {

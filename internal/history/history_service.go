@@ -33,6 +33,12 @@ type HistoryService struct {
 	version  string
 	resolver *ServerNameResolver
 	static   *currentStatic
+	// pendingStatic holds publications whose write failed, retried each
+	// tick by RetryStaticVersion.
+	pendingStatic *pendingStatic
+	// failPollWrite, when set in tests, fails the write of the poll observed
+	// at the given time with the error it returns.
+	failPollWrite func(observedAt time.Time) error
 	// unmatched holds each server's open unmatched-stop and unmatched-trip
 	// episodes, so a poll that opens or closes nothing does not touch the
 	// database.
@@ -70,15 +76,16 @@ type HistoryService struct {
 // depends on how Watchdog parsed its input.
 func NewHistoryService(pool *pgxpool.Pool, logger *slog.Logger, version string, servers []models.ObaServer) *HistoryService {
 	return &HistoryService{
-		pool:      pool,
-		logger:    logger,
-		version:   version,
-		resolver:  NewServerNameResolver(servers),
-		static:    newCurrentStatic(),
-		unmatched: newOpenEpisodes(),
-		vehicles:  newOpenVehicleEpisodes(),
-		rules:     &vehicleRuleVersions{},
-		startedAt: time.Now().UTC(),
+		pool:          pool,
+		logger:        logger,
+		version:       version,
+		resolver:      NewServerNameResolver(servers),
+		static:        newCurrentStatic(),
+		pendingStatic: newPendingStatic(),
+		unmatched:     newOpenEpisodes(),
+		vehicles:      newOpenVehicleEpisodes(),
+		rules:         &vehicleRuleVersions{},
+		startedAt:     time.Now().UTC(),
 	}
 }
 
