@@ -499,14 +499,12 @@ func (gs *GtfsService) runStaticRefreshCampaign(ctx context.Context, server mode
 				return
 			}
 			if downloadErr == nil {
-				artifact, cacheErr := cache.Put(feedURL, data)
+				_, cacheErr := cache.Put(feedURL, data)
 				if cacheErr != nil {
 					downloadErr = &StaticFeedError{Stage: StaticFailureDownload, Reason: StaticReasonResponseTooLarge, Err: cacheErr}
 				} else {
 					pending = false
 					lastFailure = nil
-					history, _ := gs.refreshCoordinator.history(server, feedURL)
-					gs.reportStaticFeedRefresh(server, feedURL, StaticFeedRefreshObservation{AttemptedAt: attemptedAt, Success: true, Conservative: history.conservative, ContentHash: artifact.hash})
 				}
 			}
 			if downloadErr != nil {

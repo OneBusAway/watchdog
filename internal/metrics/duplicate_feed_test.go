@@ -179,3 +179,89 @@ func TestRealtimeDuplicatesKeepOtherVehiclesMonitored(t *testing.T) {
 		})
 	}
 }
+
+func TestCampaignPublishFailurePreservesLastSuccessfulFetch(t *testing.T) {
+	var body bytes.Buffer
+	zw := zip.NewWriter(&body)
+	files := map[string]string{
+		"agency.txt":     "agency_id,agency_name,agency_url,agency_timezone\nWRONG,Wrong Agency,https://wrong.example,UTC\n",
+		"routes.txt":     "route_id,agency_id,route_short_name,route_type\nR,WRONG,R,3\n",
+		"calendar.txt":   "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nWK,1,1,1,1,1,1,1,20260101,20261231\n",
+		"trips.txt":      "route_id,service_id,trip_id\nR,WK,T\n",
+		"stops.txt":      "stop_id,stop_name,stop_lat,stop_lon\nS1,One,1,2\nS2,Two,2,2\n",
+		"stop_times.txt": "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT,08:00:00,08:00:00,S1,1\nT,09:00:00,09:00:00,S2,2\n",
+	}
+	for name, content := range files {
+		f, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(f, content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(body.Bytes())
+	}))
+	defer ts.Close()
+
+	server := models.ObaServer{
+		ServerName:      "campaign-publish-failure",
+		AgencyID:        "40",
+		AgencyName:      "Expected Agency",
+		ObaBaseURL:      ts.URL,
+		GtfsStaticFeeds: []string{ts.URL},
+	}
+	store := gtfs.NewStaticStore()
+	store.SetConfiguredServers([]models.ObaServer{server})
+	service := gtfs.NewGtfsService(store, gtfs.NewRealtimeStore(), geo.NewBoundingBoxStore(), gtfs.NewRouteAgencyIndex(), slog.New(slog.NewTextHandler(io.Discard, nil)), ts.Client())
+	t.Cleanup(func() { service.ReconcileStaticRefreshCampaigns(nil) })
+
+	priorSuccessAt := time.Now().UTC().Add(-5 * time.Minute)
+	health := NewStaticFeedHealthStore()
+	health.Observe(server, ts.URL, gtfs.StaticFeedRefreshObservation{AttemptedAt: priorSuccessAt, Success: true})
+
+	var sawPrematureSuccess atomic.Bool
+	failedCh := make(chan gtfs.StaticFeedRefreshObservation, 1)
+	service.SetStaticFeedRefreshObserver(func(s models.ObaServer, feedURL string, obs gtfs.StaticFeedRefreshObservation) {
+		health.Observe(s, feedURL, obs)
+		if obs.Success {
+			sawPrematureSuccess.Store(true)
+		}
+		if obs.Stage == gtfs.StaticFailureAgencyDiscovery {
+			select {
+			case failedCh <- obs:
+			default:
+			}
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	service.StartStaticRefreshCampaigns(ctx, []models.ObaServer{server}, gtfs.StaticRefreshStartup, 1)
+
+	select {
+	case obs := <-failedCh:
+		cancel()
+		if obs.Reason != gtfs.StaticReasonUnknownAgency {
+			t.Fatalf("failure reason = %q, want %q", obs.Reason, gtfs.StaticReasonUnknownAgency)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("campaign never reported agency_discovery failure")
+	}
+
+	if sawPrematureSuccess.Load() {
+		t.Fatal("campaign reported Success=true before publish validation")
+	}
+	labels := map[string]string{"feed_url": ts.URL, "server_name": server.ServerName, "server_url": ts.URL}
+	if got, err := getMetricValue(GtfsStaticFeedFetchSuccess, labels); err != nil || got != 0 {
+		t.Fatalf("GtfsStaticFeedFetchSuccess = %v, %v; want 0", got, err)
+	}
+	if got, err := getMetricValue(GtfsStaticFeedLastSuccessfulFetch, labels); err != nil || got != float64(priorSuccessAt.Unix()) {
+		t.Fatalf("GtfsStaticFeedLastSuccessfulFetch = %v, %v; want %d", got, err, priorSuccessAt.Unix())
+	}
+}

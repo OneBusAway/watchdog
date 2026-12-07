@@ -79,3 +79,49 @@ func TestStaticRefreshCampaignStopsRetryingRemovedServer(t *testing.T) {
 		t.Fatalf("requests = %d, want one attempt before removal", got)
 	}
 }
+
+func TestStaticRefreshCampaignDoesNotReportSuccessOnPublishFailure(t *testing.T) {
+	var body atomic.Value
+	body.Store(makeScheduleZip(t, basicScheduleFiles("Invalid/Zone", "08:00:00", "09:00:00")))
+	ts := feedServer(t, &body)
+
+	server := scheduleServer("A", ts.URL+"/gtfs.zip")
+	store := NewStaticStore()
+	store.SetConfiguredServers([]models.ObaServer{server})
+	service := NewGtfsService(store, NewRealtimeStore(), geo.NewBoundingBoxStore(), NewRouteAgencyIndex(),
+		slog.New(slog.NewTextHandler(io.Discard, nil)), ts.Client())
+
+	var observations []StaticFeedRefreshObservation
+	service.SetStaticFeedRefreshObserver(func(_ models.ObaServer, _ string, observation StaticFeedRefreshObservation) {
+		observations = append(observations, observation)
+	})
+
+	policy := staticRefreshRetryPolicy{initialDelay: 5 * time.Millisecond, maxDelay: 10 * time.Millisecond, budget: 30 * time.Millisecond}
+	service.runStaticRefreshCampaign(context.Background(), server, StaticRefreshStartup, 1, policy)
+
+	if len(observations) == 0 {
+		t.Fatal("expected failure observations when schedule validation fails during publish")
+	}
+	for i, obs := range observations {
+		if obs.Success {
+			t.Fatalf("observation[%d] reported Success=true before publish succeeded: %+v", i, obs)
+		}
+		if obs.Stage != StaticFailureSchedule || obs.Reason != StaticReasonInvalidSchedule {
+			t.Fatalf("observation[%d] = %+v, want schedule/invalid_schedule", i, obs)
+		}
+	}
+
+	// Subsequent healthy publish and unchanged confirmation must each report Success once.
+	body.Store(makeScheduleZip(t, basicScheduleFiles("UTC", "08:00:00", "09:00:00")))
+	observations = nil
+	service.runStaticRefreshCampaign(context.Background(), server, StaticRefreshStartup, 1, fastStaticRefreshPolicy)
+	if len(observations) != 1 || !observations[0].Success {
+		t.Fatalf("healthy publish observations = %+v, want single Success=true", observations)
+	}
+
+	observations = nil
+	service.runStaticRefreshCampaign(context.Background(), server, StaticRefreshFallback, 1, fastStaticRefreshPolicy)
+	if len(observations) != 1 || !observations[0].Success {
+		t.Fatalf("unchanged publish observations = %+v, want single Success=true", observations)
+	}
+}
