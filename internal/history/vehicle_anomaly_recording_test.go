@@ -624,6 +624,56 @@ func TestRecordVehiclePositions_ServerScopeSkipsSeparatelyConfiguredAgency(t *te
 	}
 }
 
+// The server-scoped entry may have an open episode for a vehicle whose agency
+// then gets its own entry, on another feed source. That entry cannot close the
+// episode, so the server-scoped entry still does when the vehicle recovers. It
+// adds nothing else for the vehicle in the meantime.
+func TestRecordVehiclePositions_ServerScopeClosesEpisodeOfSeparatelyConfiguredAgency(t *testing.T) {
+	logger, logs := bufferLogger()
+	h, pool, _ := newCountedHistory(t)
+	h.logger = logger
+	serverScoped := vehicleServer
+	serverScoped.AgencyID, serverScoped.AgencyName = "", ""
+	attributor := metrics.NewVehicleAttributor(serverScoped, []models.ObaServer{vehicleServer}, separateTripResolver{})
+	record := func(at time.Time, v remoteGtfs.Vehicle) {
+		h.RecordVehiclePositions(ctx, serverScoped, vehicleSnapshot(at, v), attributor, testBoxes(serverScoped), nil)
+	}
+
+	record(vehicleT0, zeroCoordinates(testVehicle("bus-1", vehicleT0)))
+	if onlyVehicleEpisode(t, pool).closeReason != nil {
+		t.Fatal("setup: the episode is not open")
+	}
+
+	// bus-1 now belongs to solo. It is still broken, on another trip, and its
+	// stale timestamp would open a second episode.
+	t1 := vehicleT0.Add(30 * time.Second)
+	broken := zeroCoordinates(onTrip(testVehicle("bus-1", t1), "trip-solo"))
+	stale := t1.Add(-time.Hour)
+	broken.Timestamp = &stale
+	record(t1, broken)
+	if episode := onlyVehicleEpisode(t, pool); episode.closeReason != nil || episode.links[evidenceMeaningfulChange] != 0 {
+		t.Fatalf("episode = %+v, want it open with no new evidence", episode)
+	}
+
+	t2 := t1.Add(30 * time.Second)
+	record(t2, onTrip(testVehicle("bus-1", t2), "trip-solo"))
+	episode := onlyVehicleEpisode(t, pool)
+	if episode.closeReason == nil || *episode.closeReason != string(closeCoordinatesValidAgain) || episode.links[evidenceResolution] != 1 {
+		t.Fatalf("episode = %+v, want it closed as coordinates_valid_again with its resolution", episode)
+	}
+	var agency string
+	var reason *string
+	if err := pool.QueryRow(ctx, `SELECT a.external_agency_id, e.attribution_reason
+		FROM vehicle_position_evidence e JOIN agency a USING (agency_id)
+		ORDER BY e.vehicle_position_evidence_id DESC LIMIT 1`).Scan(&agency, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if agency != "solo" || reason != nil {
+		t.Errorf("resolution evidence has agency %q and reason %v, want solo and none", agency, reason)
+	}
+	noWriteFailures(t, logs)
+}
+
 // The rule versions are recorded at the first recording after startup, even
 // when that run only closes episodes.
 func TestRuleVersion_RecordedWhenARunOnlyCloses(t *testing.T) {

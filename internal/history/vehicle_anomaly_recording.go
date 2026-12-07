@@ -498,8 +498,7 @@ func (h *HistoryService) ensureRuleVersions(ctx context.Context, server models.O
 // vehicleObservations turns a realtime snapshot into the rules' input. A
 // vehicle the snapshot only knows from a trip update, with no position
 // entity, is not a position report and is left out, as is a vehicle with no
-// ID, and one whose agency has its own configured entry on the server: that
-// entry records it.
+// ID.
 func vehicleObservations(server models.ObaServer, snapshot *models.RealtimeData, judges vehicleJudges) ([]vehicleFeed, []vehicleObservation) {
 	feeds := make([]vehicleFeed, 0, len(snapshot.Feeds))
 	sourceByFeedID := make(map[string]string, len(snapshot.Feeds))
@@ -524,24 +523,27 @@ func vehicleObservations(server models.ObaServer, snapshot *models.RealtimeData,
 		if !ok || vehicleID == "" || !vehicle.IsEntityInMessage {
 			continue
 		}
-		observation := observeVehicle(server, source, realtimeVehicle, judges)
-		if observation.facts.attributionReason == gtfs.AttributionSeparatelyConfigured {
-			continue
-		}
-		observations = append(observations, observation)
+		observations = append(observations, observeVehicle(server, source, realtimeVehicle, judges))
 	}
 	return feeds, observations
 }
 
 // observeVehicle judges one vehicle the way trackInvalidVehiclesAndStoppedOutOfBounds
 // does: coordinates first, then the agency box when the vehicle is
-// attributed and its agency has one, otherwise the server box.
+// attributed and its agency has one, otherwise the server box. A vehicle of a
+// separately configured agency is attributed to that agency, but only to close
+// its open episodes.
 func observeVehicle(server models.ObaServer, source string, realtimeVehicle models.RealtimeVehicle, judges vehicleJudges) vehicleObservation {
 	vehicle := realtimeVehicle.Vehicle
 	lat, lon, positionReason := geo.VehiclePosition(vehicle)
 	agency, attributionReason := judges.attributor.Attribute(vehicle)
+	closeOnly := attributionReason == gtfs.AttributionSeparatelyConfigured
+	if closeOnly {
+		attributionReason = ""
+	}
 
 	obs := vehicleObservation{
+		closeOnly:      closeOnly,
 		source:         source,
 		vehicleID:      vehicle.GetID().ID,
 		sourceTime:     vehicle.Timestamp,
@@ -565,7 +567,9 @@ func observeVehicle(server models.ObaServer, source string, realtimeVehicle mode
 		}
 	}
 
-	if judges.lastSeen != nil {
+	// This entry's telemetry pass computed no speed for a close-only vehicle;
+	// the last-seen entry is the other entry's, possibly from another feed.
+	if judges.lastSeen != nil && !closeOnly {
 		if seen, ok := judges.lastSeen.Get(judges.attributor.LastSeenKey(agency), realtimeVehicle.FeedID, obs.vehicleID); ok {
 			obs.facts.computedSpeedMps = seen.ComputedSpeedMps
 			obs.facts.speedDiscrepancyRatio = seen.SpeedDiscrepancyRatio

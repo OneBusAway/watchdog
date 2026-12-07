@@ -100,9 +100,9 @@ func NewVehicleAttributor(server models.ObaServer, agencies []models.ObaServer, 
 // Attribute returns the agency entry a vehicle belongs to, or the reason it
 // was not attributed. The reason is empty exactly when it was attributed.
 //
-// gtfs.AttributionSeparatelyConfigured is not a failure: the vehicle's agency
-// has its own configured entry, which collects it. Callers must skip such a
-// vehicle, as the vehicle passes do.
+// gtfs.AttributionSeparatelyConfigured is not a failure: the vehicle belongs to
+// the returned agency, which has its own configured entry that collects it. The
+// vehicle passes skip such a vehicle. The returned agency has no name.
 func (a VehicleAttributor) Attribute(vehicle remoteGtfs.Vehicle) (models.ObaServer, gtfs.AttributionFailureReason) {
 	attribution := attributeVehicle(a.server, a.agencyByID, a.resolver, vehicle)
 	return attribution.agency, attribution.reason
@@ -124,7 +124,9 @@ func attributeVehicle(server models.ObaServer, agencyByID map[string]models.ObaS
 	// Before the vehicle ID check: a separate entry also collects its agency's
 	// vehicles that carry no ID.
 	if resolution.Reason == gtfs.AttributionSeparatelyConfigured {
-		return vehicleAttribution{reason: resolution.Reason}
+		agency := server
+		agency.AgencyID, agency.AgencyName = resolution.AgencyID, ""
+		return vehicleAttribution{agency: agency, reason: resolution.Reason}
 	}
 	if vehicle.ID == nil || vehicle.ID.ID == "" {
 		return vehicleAttribution{candidates: resolution.Candidates, reason: gtfs.AttributionMissingVehicleID}
