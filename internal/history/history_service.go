@@ -33,13 +33,20 @@ type HistoryService struct {
 	version  string
 	resolver *ServerNameResolver
 	static   *currentStatic
-	// stops holds each server's open unmatched-stop episodes, so a poll
-	// that opens or closes nothing does not touch the database.
-	stops *openStopEpisodes
-	// staticStore is Watchdog's static GTFS, read for stop metadata and trip
-	// schedules. It is nil until SetStaticStore is called; stops then
-	// resolve as not found and trips are not classified.
+	// unmatched holds each server's open unmatched-stop and unmatched-trip
+	// episodes, so a poll that opens or closes nothing does not touch the
+	// database.
+	unmatched *openEpisodes
+	// staticStore is Watchdog's static GTFS, read for stop and trip
+	// metadata and trip schedules. It is nil until SetStaticStore is called;
+	// stops then resolve as not found, unmatched trips get no metadata and
+	// trips are not classified.
 	staticStore *gtfs.StaticStore
+	// lookupTrip looks a trip up in the compiled schedule for unmatched-trip
+	// metadata. Nil uses the static store's ScheduleStore.LookupTrip. Tests
+	// substitute a fake, since compiled schedules are built only from a
+	// downloaded feed.
+	lookupTrip func(serverKey, tripID string) gtfs.TripLookup
 	// vehicles holds each server's open vehicle anomaly episodes, so a
 	// snapshot that changes nothing does not touch the database.
 	vehicles *openVehicleEpisodes
@@ -68,7 +75,7 @@ func NewHistoryService(pool *pgxpool.Pool, logger *slog.Logger, version string, 
 		version:   version,
 		resolver:  NewServerNameResolver(servers),
 		static:    newCurrentStatic(),
-		stops:     newOpenStopEpisodes(),
+		unmatched: newOpenEpisodes(),
 		vehicles:  newOpenVehicleEpisodes(),
 		rules:     &vehicleRuleVersions{},
 		startedAt: time.Now().UTC(),

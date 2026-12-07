@@ -651,7 +651,7 @@ Response shape:
 
 These carry over from the ADR and the schema document:
 - Every episode has `status`: `open` or `closed`.
-- Unmatched episodes expose `close_reason`: `"not_reported"` when a complete response stopped listing the ID, `"agency_unlisted"` or `"agency_removed"` (stop episodes only) when the agency disappeared. No representation has `resolved`, `fixed`, or `matched` fields.
+- Unmatched episodes expose `close_reason`: `"not_reported"` when a complete response stopped listing the ID, `"agency_unlisted"` or `"agency_removed"` when the agency disappeared. No representation has `resolved`, `fixed`, or `matched` fields.
 - Static context is labelled `"source": "watchdog_static_gtfs"`. It is what Watchdog's static GTFS said, not proof of what OBA used.
 - `opened_at` and `closed_at` are Watchdog observation times, not the moment a condition actually began or ended.
 - Vehicle close reasons describe the observed closing condition, such as `not_present_in_full_dataset`, `feed_removed`, or a recovery value, never a cause.

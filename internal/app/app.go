@@ -74,7 +74,7 @@ type Application struct {
 	// is unavailable. The first valid refresh handles it under collectMu.
 	historyStartupPending bool
 	// reconcileVehicleEpisodesHook overrides HistoryService.ReconcileOpenVehicleEpisodes
-	// in tests to isolate vehicle-reconciliation failures from unmatched-stop ones.
+	// in tests to isolate vehicle-reconciliation failures from unmatched-episode ones.
 	reconcileVehicleEpisodesHook func(context.Context, []models.ObaServer) bool
 	// collectStart is the round-robin start offset into the collection
 	// targets. Each cycle admits targets starting from this offset and then

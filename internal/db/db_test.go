@@ -217,14 +217,16 @@ func TestMigrationsRollBackAndReapply(t *testing.T) {
 	expectNames(t, "API indexes after re-applying", listAPIIndexes(t, pool), expectedAPIIndexes)
 }
 
-// Migration 00004's down step restores the old close-reason constraint, so it
-// first maps the disappearance reasons back to 'not_reported'; without the
-// mapping the rollback would fail on any episode closed with one.
+// Migrations 00004 and 00008 restore the old close-reason constraints on
+// their down steps, so they first map the disappearance reasons back to
+// 'not_reported'; without the mapping the rollback would fail on any episode
+// closed with one.
 func TestMigrateDownMapsDisappearanceCloseReasons(t *testing.T) {
 	u := newUnmatchedFixture(t)
 	ctx := context.Background()
 	closed := u.response(u.agency, true)
 	expectOK(t, u.exec(insertStopEpisode, u.stop, u.agency, closed, closed, "agency_removed"))
+	expectOK(t, u.exec(insertTripEpisode, u.trip, u.agency, closed, closed, "agency_unlisted"))
 
 	provider, err := db.NewProvider(u.pool)
 	if err != nil {
@@ -235,12 +237,14 @@ func TestMigrateDownMapsDisappearanceCloseReasons(t *testing.T) {
 	if _, err := provider.DownTo(ctx, 3); err != nil {
 		t.Fatalf("migrate down over a disappearance-closed episode: %v", err)
 	}
-	var reason string
-	if err := u.pool.QueryRow(ctx, "SELECT close_reason FROM unmatched_stop_episode").Scan(&reason); err != nil {
-		t.Fatal(err)
-	}
-	if reason != "not_reported" {
-		t.Errorf("close_reason after downgrade = %q, want not_reported", reason)
+	for _, table := range []string{"unmatched_stop_episode", "unmatched_trip_episode"} {
+		var reason string
+		if err := u.pool.QueryRow(ctx, "SELECT close_reason FROM "+table).Scan(&reason); err != nil {
+			t.Fatal(err)
+		}
+		if reason != "not_reported" {
+			t.Errorf("%s close_reason after downgrade = %q, want not_reported", table, reason)
+		}
 	}
 	if _, err := provider.Up(ctx); err != nil {
 		t.Fatalf("migrate up again: %v", err)
@@ -333,11 +337,11 @@ func TestReportedStopIsScopedToAgency(t *testing.T) {
 	expectCode(t, f.exec(insert, agencyA), codeUniqueViolation)
 }
 
-// unmatchedFixture is one agency with a reported stop, plus helpers to add OBA
-// responses for it.
+// unmatchedFixture is one agency with a reported stop and a reported trip,
+// plus helpers to add OBA responses for it.
 type unmatchedFixture struct {
 	fixture
-	agency, otherAgency, stop int64
+	agency, otherAgency, stop, trip int64
 }
 
 func newUnmatchedFixture(t *testing.T) unmatchedFixture {
@@ -346,7 +350,8 @@ func newUnmatchedFixture(t *testing.T) unmatchedFixture {
 	agency := f.id("INSERT INTO agency (server_id, external_agency_id) VALUES ($1, 'A') RETURNING agency_id", server)
 	other := f.id("INSERT INTO agency (server_id, external_agency_id) VALUES ($1, 'B') RETURNING agency_id", server)
 	stop := f.id("INSERT INTO reported_stop (agency_id, oba_stop_id) VALUES ($1, '123') RETURNING reported_stop_id", agency)
-	return unmatchedFixture{f, agency, other, stop}
+	trip := f.id("INSERT INTO reported_trip (agency_id, oba_trip_id) VALUES ($1, 't1') RETURNING reported_trip_id", agency)
+	return unmatchedFixture{f, agency, other, stop, trip}
 }
 
 func (u unmatchedFixture) response(agency int64, complete bool) int64 {
@@ -358,6 +363,10 @@ func (u unmatchedFixture) response(agency int64, complete bool) int64 {
 
 const insertStopEpisode = `INSERT INTO unmatched_stop_episode
 	(reported_stop_id, agency_id, first_response_agency_id, closing_response_agency_id, last_reported_at, close_reason)
+	VALUES ($1, $2, $3, $4, now(), $5)`
+
+const insertTripEpisode = `INSERT INTO unmatched_trip_episode
+	(reported_trip_id, agency_id, first_response_agency_id, closing_response_agency_id, last_reported_at, close_reason)
 	VALUES ($1, $2, $3, $4, now(), $5)`
 
 func TestUnmatchedEpisodeOpensOnlyFromCompleteResponse(t *testing.T) {

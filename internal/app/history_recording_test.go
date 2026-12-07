@@ -602,7 +602,7 @@ func TestFlushRemovedServerHistory_BacklogAcrossMultipleBatches(t *testing.T) {
 		AgencyName: "Agency B",
 	}
 
-	// Create 52 stops (exceeding unmatchedStopCloseBatchSize = 50 so it spans multiple batches).
+	// Create 52 stops (exceeding unmatchedCloseBatchSize = 50 so it spans multiple batches).
 	const totalStops = 52
 	stopIDs := make([]string, totalStops)
 	for i := 0; i < totalStops; i++ {
@@ -709,8 +709,8 @@ func TestReconcileUnmatchedStopsAtStartup_BacklogAcrossMultipleBatches(t *testin
 	app := New(appCfg, logger, &http.Client{}, "test", nil, tracedPool, nil, nil)
 	app.HistoryService = history.NewHistoryService(tracedPool, logger, "test", nil)
 
-	if !app.reconcileUnmatchedStopsAtStartup(context.Background(), []models.ObaServer{kept}) {
-		t.Fatal("reconcileUnmatchedStopsAtStartup reported failure")
+	if !app.reconcileUnmatchedEpisodesAtStartup(context.Background(), []models.ObaServer{kept}) {
+		t.Fatal("reconcileUnmatchedEpisodesAtStartup reported failure")
 	}
 
 	deadlines := tracer.list()
@@ -744,8 +744,8 @@ func TestReconcileUnmatchedStopsAtStartup_FailsOnCancelledContext(t *testing.T) 
 		AgencyName: "Agency Fail",
 	}
 
-	if app.reconcileUnmatchedStopsAtStartup(canceledCtx, []models.ObaServer{server}) {
-		t.Fatal("reconcileUnmatchedStopsAtStartup succeeded on cancelled context, want false")
+	if app.reconcileUnmatchedEpisodesAtStartup(canceledCtx, []models.ObaServer{server}) {
+		t.Fatal("reconcileUnmatchedEpisodesAtStartup succeeded on cancelled context, want false")
 	}
 }
 

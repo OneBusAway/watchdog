@@ -55,13 +55,10 @@ var allowedGroupBys = []string{
 	"opened_day",
 }
 
+// unmatchedCloseReasons are the close reasons of unmatched-stop and
+// unmatched-trip episodes: 'not_reported' and the agency-disappearance
+// reasons of migrations 00004 and 00008.
 var unmatchedCloseReasons = []string{
-	"not_reported",
-}
-
-// unmatchedStopCloseReasons adds the agency-disappearance reasons of
-// migration 00004, which only stop episodes close with so far.
-var unmatchedStopCloseReasons = []string{
 	"not_reported",
 	"agency_unlisted",
 	"agency_removed",
@@ -225,7 +222,7 @@ func buildEpisodeCountsItems(
 ) []episodeCountItem {
 	stopItem := episodeCountItem{
 		EpisodeType: episodeTypeUnmatchedStop,
-		Closed:      initialCloseReasons(unmatchedStopCloseReasons),
+		Closed:      initialCloseReasons(unmatchedCloseReasons),
 	}
 	for _, r := range stopRows {
 		stopItem.Opened = r.Opened
@@ -876,8 +873,6 @@ func (s *InvestigationService) getEpisodeCounts(w http.ResponseWriter, r *http.R
 				switch {
 				case isVehicleType(epType):
 					closeReasons = vehicleCloseReasons
-				case epType == episodeTypeUnmatchedStop:
-					closeReasons = unmatchedStopCloseReasons
 				default:
 					closeReasons = unmatchedCloseReasons
 				}

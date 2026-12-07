@@ -88,25 +88,25 @@ func (app *Application) refreshHistory(ctx context.Context, servers []models.Oba
 	defer app.collectMu.Unlock()
 	// A pass that a database failure cut short stays pending, so the next
 	// refresh retries it instead of leaving departed servers open (#475).
-	if app.historyStartupPending && app.reconcileUnmatchedStopsAtStartup(ctx, servers) {
+	if app.historyStartupPending && app.reconcileUnmatchedEpisodesAtStartup(ctx, servers) {
 		app.historyStartupPending = false
 	}
 	// If flushing/reconciling removed servers fails (including vehicle-anomaly
 	// close), mark startup reconciliation pending so the next refresh retries.
-	// That also reruns reconcileUnmatchedStopsAtStartup on the next refresh,
-	// which is an idempotent no-op when unmatched stops are already reconciled.
+	// That also reruns reconcileUnmatchedEpisodesAtStartup on the next refresh,
+	// which is an idempotent no-op when unmatched episodes are already reconciled.
 	if !app.flushRemovedServerHistory(ctx, servers) {
 		app.historyStartupPending = true
 	}
 }
 
-// flushRemovedServerHistory closes the open unmatched-stop episodes that no
-// configured entry records any more as agency_removed, and drops them from
-// history's memory: a whole server when its base URL is gone, the same way
-// the startup pass closes a server removed while Watchdog was down (#475),
-// and the removed agencies of a base URL that only agency-mode entries still
-// configure. A server-scoped entry records every agency OBA reports, so its
-// base URL keeps all of them.
+// flushRemovedServerHistory closes the open unmatched-stop and unmatched-trip
+// episodes that no configured entry records any more as agency_removed, and
+// drops them from history's memory: a whole server when its base URL is gone,
+// the same way the startup pass closes a server removed while Watchdog was
+// down (#475), and the removed agencies of a base URL that only agency-mode
+// entries still configure. A server-scoped entry records every agency OBA
+// reports, so its base URL keeps all of them.
 //
 // It also closes the open vehicle-anomaly episodes that no configured entry
 // keeps any more, so a server that left the configuration, or a feed that did,
@@ -169,7 +169,7 @@ func (app *Application) ReconcileHistoryAtStartup(ctx context.Context, servers [
 		app.historyStartupPending = true
 		return
 	}
-	if !app.reconcileUnmatchedStopsAtStartup(ctx, servers) {
+	if !app.reconcileUnmatchedEpisodesAtStartup(ctx, servers) {
 		app.historyStartupPending = true
 	}
 	if !app.reconcileVehicleEpisodes(ctx, servers) {
@@ -177,9 +177,9 @@ func (app *Application) ReconcileHistoryAtStartup(ctx context.Context, servers [
 	}
 }
 
-// reconcileUnmatchedStopsAtStartup reports whether every load and close
+// reconcileUnmatchedEpisodesAtStartup reports whether every load and close
 // succeeded.
-func (app *Application) reconcileUnmatchedStopsAtStartup(ctx context.Context, servers []models.ObaServer) bool {
+func (app *Application) reconcileUnmatchedEpisodesAtStartup(ctx context.Context, servers []models.ObaServer) bool {
 	configuredAgencies := make(map[string]map[string]bool)
 	serverByURL := make(map[string]models.ObaServer)
 	serverScopedURLs := make(map[string]bool)
@@ -217,10 +217,10 @@ func (app *Application) reconcileUnmatchedStopsAtStartup(ctx context.Context, se
 }
 
 // FlushHistory waits for an in-flight collection cycle to finish, then saves
-// the last-reported times of every open unmatched-stop episode. main calls it
-// on clean shutdown, after the collection context is canceled. With
-// investigation storage disabled there is nothing to save, so it returns
-// without waiting for the cycle.
+// the last-reported times of every open unmatched-stop and unmatched-trip
+// episode. main calls it on clean shutdown, after the collection context is
+// canceled. With investigation storage disabled there is nothing to save, so
+// it returns without waiting for the cycle.
 func (app *Application) FlushHistory() {
 	if app.HistoryService == nil || app.InvestigationDB == nil {
 		return

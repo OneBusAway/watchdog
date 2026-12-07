@@ -32,10 +32,8 @@ type OBAMetrics struct {
 			RealtimeRecordsTotal        map[string]int `json:"realtimeRecordsTotal"`
 			RealtimeTripCountsMatched   map[string]int `json:"realtimeTripCountsMatched"`
 			RealtimeTripCountsUnmatched map[string]int `json:"realtimeTripCountsUnmatched"`
-			// TODO(architecture): These authoritative unmatched-trip IDs exist only in the
-			// current upstream snapshot and disappear when that snapshot changes. Retain
-			// them only after the historical-investigation architecture is decided; do not
-			// place trip IDs in Prometheus labels without an approved cardinality design.
+			// RealtimeTripIDsUnmatched is recorded as unmatched-trip episodes in
+			// investigation history (internal/history), not as Prometheus labels.
 			RealtimeTripIDsUnmatched    map[string][]string `json:"realtimeTripIDsUnmatched"`
 			ScheduledTripsCount         map[string]int      `json:"scheduledTripsCount"`
 			StopIDsMatchedCount         map[string]int      `json:"stopIDsMatchedCount"`

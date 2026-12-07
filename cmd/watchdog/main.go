@@ -280,7 +280,7 @@ func main() {
 			logger.Error("HTTP server shutdown failed", "error", err)
 		}
 		// Collection stops with ctx; save the last-reported times of open
-		// unmatched-stop episodes before the database pool closes.
+		// unmatched episodes before the database pool closes.
 		app.FlushHistory()
 	case err := <-serverErr:
 		if err == nil || errors.Is(err, http.ErrServerClosed) {

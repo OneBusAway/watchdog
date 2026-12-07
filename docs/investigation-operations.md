@@ -42,6 +42,12 @@ If PostgreSQL is unavailable at startup, Watchdog logs `Investigation database u
 
 Check the database status and the `DATABASE_URL` setting. Once PostgreSQL is reachable, restart Watchdog to re-enable recording and database-backed API reads. Run the [verification checks](#verify-a-deploy) after the restart.
 
+## Use the backend's static GTFS
+
+Unmatched-stop and unmatched-trip history stores each ID exactly as OBA's `metrics.json` reported it, and looks it up as-is in the static GTFS Watchdog downloads to record its static facts (`static_stop_found`, `static_trip_found`, and the fields that go with them). Watchdog does not strip agency prefixes or otherwise rewrite IDs.
+
+Those facts are only meaningful when Watchdog uses the same static GTFS as the OBA backend. Configure each server with the feed the backend uses. When the backend merges several feeds, give Watchdog a merged feed whose IDs match the ones the backend's merge produces. If the IDs differ, a stop or trip the backend knows can be recorded as not found in static GTFS.
+
 ## History retention
 
 The investigation history policy keeps closed episodes and their evidence for 90 days after closure. Open episodes for configured servers are kept until they close, or are deleted 90 days after their last observation. When a server or a vehicle-position feed leaves the configuration, Watchdog closes the open vehicle-anomaly episodes with the `feed_removed` close reason, against a response recorded for the removal, so no open episode outlives the feed that produced it; retention then deletes closed episodes 90 days after closure. Automatic cleanup is tracked in [#203](https://github.com/OneBusAway/watchdog/issues/203).
