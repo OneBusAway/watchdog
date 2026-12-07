@@ -118,11 +118,20 @@ func writeWithOutcome(ctx context.Context, db txBeginner, logger *slog.Logger, s
 }
 
 // retryableWriteError reports whether a failed write may succeed if tried
-// again later. Errors from reaching the database (a refused or dropped
-// connection, a timeout, a canceled context) and the server's transient
-// error classes are retryable. Any other error the server returns means it
-// refused the data, so retrying would fail the same way and, for a queue,
-// hold back every write behind it.
+// again later (decision D32 in docs/investigation-api.md).
+//
+// Retryable: Watchdog couldn't complete the write with the database. The
+// connection couldn't be opened or was lost (a network error, a closed
+// connection, an unexpected end of the stream), the timeout ran out or the
+// context was canceled, or PostgreSQL reported a transient condition in
+// SQLSTATE class 08, 40, 53, 57 or 58.
+//
+// Rejected: everything else. That is every other PostgreSQL error, such as
+// a constraint violation, and every error from Watchdog's own code. The
+// database refused the data itself, so a retry would fail the same way and,
+// for a queue, hold back every write behind it for good. Treating an unknown
+// error as rejected is the safe default: the caller then falls back to the
+// behaviour Watchdog had before retries (#590).
 func retryableWriteError(err error) bool {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return true
