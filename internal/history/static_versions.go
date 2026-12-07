@@ -191,6 +191,106 @@ func (h *HistoryService) PruneStaticVersions(servers []models.ObaServer) {
 		configured[server.ServerKey()] = true
 	}
 	h.static.prune(configured)
+	h.pendingStatic.prune(configured)
+}
+
+// pendingStatic holds, per server key, the newest publication whose write
+// failed, with the snapshots it installed. Only the newest is kept: a newer
+// publication supersedes an older one, recorded or not. It lives in memory
+// only, so a restart loses it until the next publication.
+type pendingStatic struct {
+	mu       sync.Mutex
+	byServer map[string]pendingPublication
+	// committed is the newest publication time recorded per server key, so
+	// a retry of an older publication that fails after a newer one
+	// committed is not kept again.
+	committed map[string]time.Time
+}
+
+type pendingPublication struct {
+	publication gtfs.StaticVersionPublication
+	snapshots   map[string]*models.StaticData
+}
+
+func newPendingStatic() *pendingStatic {
+	return &pendingStatic{
+		byServer:  make(map[string]pendingPublication),
+		committed: make(map[string]time.Time),
+	}
+}
+
+func (p *pendingStatic) get(serverKey string) (pendingPublication, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	pending, ok := p.byServer[serverKey]
+	return pending, ok
+}
+
+// keep stores a failed publication unless one at least as new has already
+// committed or a newer one is already waiting.
+func (p *pendingStatic) keep(publication gtfs.StaticVersionPublication, snapshots map[string]*models.StaticData) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := publication.Server.ServerKey()
+	if committed, ok := p.committed[key]; ok && !committed.Before(publication.PublishedAt) {
+		return
+	}
+	if current, ok := p.byServer[key]; ok && current.publication.PublishedAt.After(publication.PublishedAt) {
+		return
+	}
+	p.byServer[key] = pendingPublication{publication: publication, snapshots: snapshots}
+}
+
+// clear records that the publication of committedAt committed and drops the
+// publication waiting for serverKey if it is no newer.
+func (p *pendingStatic) clear(serverKey string, committedAt time.Time) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if committedAt.After(p.committed[serverKey]) {
+		p.committed[serverKey] = committedAt
+	}
+	if current, ok := p.byServer[serverKey]; ok && !current.publication.PublishedAt.After(committedAt) {
+		delete(p.byServer, serverKey)
+	}
+}
+
+// drop removes the publication waiting for publication's server when it is no
+// newer than publication, which the database rejected: a newer publication
+// supersedes an older one, recorded or not.
+func (p *pendingStatic) drop(publication gtfs.StaticVersionPublication) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := publication.Server.ServerKey()
+	if current, ok := p.byServer[key]; ok && !current.publication.PublishedAt.After(publication.PublishedAt) {
+		delete(p.byServer, key)
+	}
+}
+
+func (p *pendingStatic) prune(configured map[string]bool) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for key := range p.byServer {
+		if !configured[key] {
+			delete(p.byServer, key)
+		}
+	}
+	for key := range p.committed {
+		if !configured[key] {
+			delete(p.committed, key)
+		}
+	}
 }
 
 // updateStaticCache mutates h.static for server, serialized with StaticStore
@@ -228,21 +328,42 @@ func (h *HistoryService) recordStaticVersion(ctx context.Context, publication gt
 	if h == nil || h.pool == nil {
 		return
 	}
+	// Read before the write: this is the snapshot the publication installed.
+	h.recordPublication(ctx, publication, h.publishedSnapshots(publication))
+}
+
+// RetryStaticVersion records the server's newest publication whose write
+// failed, if there is one (#590). The collector calls it at the start of each
+// tick for each configured entry. Until it commits, history points at no
+// static version for the server, as after the failure.
+func (h *HistoryService) RetryStaticVersion(ctx context.Context, server models.ObaServer) {
+	if h == nil || h.pool == nil || h.pendingStatic == nil {
+		return
+	}
+	pending, ok := h.pendingStatic.get(server.ServerKey())
+	if !ok {
+		return
+	}
+	h.recordPublication(ctx, pending.publication, pending.snapshots)
+}
+
+// recordPublication records a publication with the snapshots it installed.
+// A failed write is kept for RetryStaticVersion; a committed one clears any
+// older publication still waiting.
+func (h *HistoryService) recordPublication(ctx context.Context, publication gtfs.StaticVersionPublication, snapshots map[string]*models.StaticData) {
 	// write bounds the transaction, but the queries run on the context fn
 	// captures, so bound that too. Keep ctx itself uncanceled by writeTimeout
-	// so onStaticVersion still receives shutdown cancellation.
+	// so onStaticVersion (trigger 2) does not inherit the 5s publication timeout.
 	writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 
-	// Read before the write: this is the snapshot the publication installed.
-	snapshots := h.publishedSnapshots(publication)
 	var recorded staticVersionRecord
-	committed := h.write(writeCtx, staticVersionStep, publicationTags(publication.Server), func(q *dbgen.Queries) error {
+	result := h.writeOutcome(writeCtx, staticVersionStep, publicationTags(publication.Server), func(q *dbgen.Queries) error {
 		var err error
 		recorded, err = recordStaticVersion(writeCtx, q, publication, h.resolver, h.version)
 		return err
 	})
-	if !committed {
+	if result != writeCommitted {
 		// The snapshot in use is no longer the recorded current version.
 		// Pointing new history at the old one would be wrong, so point at
 		// none until a publication records successfully.
@@ -250,16 +371,24 @@ func (h *HistoryService) recordStaticVersion(ctx context.Context, publication gt
 			static.forget(key, publication.PublishedAt)
 			return false
 		})
+		if result.retryable() {
+			h.pendingStatic.keep(publication, snapshots)
+		} else {
+			// The database refused it, so retrying would fail the same way
+			// every tick; wait for the next publication, as before #590.
+			h.pendingStatic.drop(publication)
+		}
 		return
 	}
+	h.pendingStatic.clear(publication.Server.ServerKey(), publication.PublishedAt)
 	version := staticVersion{id: recorded.versionID, snapshots: snapshots}
 	if h.updateStaticCache(publication.Server, func(static *currentStatic, key string) bool {
 		return static.set(key, publication.PublishedAt, version, recorded.boxes)
 	}) {
 		// Also for a reused version: an episode opened before it was current
 		// has no metadata yet. Unchanged facts write nothing. The trigger
-		// bounds its own batches, so it uses the caller's ctx (cancellable on
-		// shutdown) rather than writeCtx.
+		// bounds its own batches with metadataSyncTimeout (and honors ctx when
+		// a cancellable context is supplied, e.g. from RetryStaticVersion).
 		h.onStaticVersion(ctx, publication.Server, recorded.versionID)
 	}
 }

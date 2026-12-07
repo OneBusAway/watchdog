@@ -153,6 +153,21 @@ func onlyEpisode(t *testing.T, pool *pgxpool.Pool) storedEpisode {
 	return episodes[0]
 }
 
+// episodeFor returns the only stored episode of a stop.
+func episodeFor(t *testing.T, pool *pgxpool.Pool, stopID string) storedEpisode {
+	t.Helper()
+	var found []storedEpisode
+	for _, episode := range storedEpisodes(t, pool) {
+		if episode.stopID == stopID {
+			found = append(found, episode)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("got %d episodes of stop %q, want 1: %+v", len(found), stopID, found)
+	}
+	return found[0]
+}
+
 // withStaticVersion records a static version for stopServer, makes it current
 // and publishes stops as agency "a"'s snapshot.
 func withStaticVersion(t *testing.T, h *HistoryService, pool *pgxpool.Pool, store *gtfs.StaticStore, publishedAt time.Time, stops ...remoteGtfs.Stop) int64 {
@@ -323,7 +338,10 @@ func TestRecordOBAMetrics_LoadsOpenEpisodesOnce(t *testing.T) {
 	}
 }
 
-func TestRecordOBAMetrics_FailedWriteRecordedNextPoll(t *testing.T) {
+// TestRecordOBAMetrics_FailedWriteReplayedWithOwnTime: a poll whose write
+// fails is replayed by the next poll, so the open and the close keep the time
+// and response of the poll that saw them (#590).
+func TestRecordOBAMetrics_FailedWriteReplayedWithOwnTime(t *testing.T) {
 	h, pool, _ := newCountedHistory(t)
 	agencies := stopAgencies("a")
 	reported := stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}})
@@ -332,24 +350,32 @@ func TestRecordOBAMetrics_FailedWriteRecordedNextPoll(t *testing.T) {
 	cancel()
 
 	h.RecordOBAMetrics(ctx, stopServer, agencies, quiet, stopT0)
-	h.RecordOBAMetrics(canceled, stopServer, agencies, reported, stopT0.Add(1*time.Minute))
+	openedAt := stopT0.Add(1 * time.Minute)
+	h.RecordOBAMetrics(canceled, stopServer, agencies, reported, openedAt)
 	if n := count(t, pool, "unmatched_stop_episode"); n != 0 {
 		t.Fatalf("failed write left %d episodes", n)
 	}
-	openedAt := stopT0.Add(2 * time.Minute)
-	h.RecordOBAMetrics(ctx, stopServer, agencies, reported, openedAt)
+	lastSeen := stopT0.Add(2 * time.Minute)
+	h.RecordOBAMetrics(ctx, stopServer, agencies, reported, lastSeen)
 	if got := onlyEpisode(t, pool).openedAt; !got.Equal(openedAt) {
-		t.Fatalf("opened at %v, want the next poll's time %v", got, openedAt)
+		t.Fatalf("opened at %v, want the failed poll's time %v", got, openedAt)
 	}
 
-	h.RecordOBAMetrics(canceled, stopServer, agencies, quiet, stopT0.Add(3*time.Minute))
+	closedAt := stopT0.Add(3 * time.Minute)
+	h.RecordOBAMetrics(canceled, stopServer, agencies, quiet, closedAt)
 	if onlyEpisode(t, pool).closeReason != nil {
 		t.Fatal("failed write closed the episode")
 	}
-	closedAt := stopT0.Add(4 * time.Minute)
-	h.RecordOBAMetrics(ctx, stopServer, agencies, quiet, closedAt)
-	if got := onlyEpisode(t, pool).closedAt; got == nil || !got.Equal(closedAt) {
-		t.Fatalf("closed at %v, want the next poll's time %v", got, closedAt)
+	h.RecordOBAMetrics(ctx, stopServer, agencies, quiet, stopT0.Add(4*time.Minute))
+	episode := onlyEpisode(t, pool)
+	if episode.closedAt == nil || !episode.closedAt.Equal(closedAt) {
+		t.Fatalf("closed at %v, want the failed poll's time %v", episode.closedAt, closedAt)
+	}
+	if !episode.lastReportedAt.Equal(lastSeen) {
+		t.Errorf("last_reported_at = %v, want %v", episode.lastReportedAt, lastSeen)
+	}
+	if n := count(t, pool, "onebusaway_metrics_response"); n != 2 {
+		t.Errorf("got %d responses, want the opening and the closing poll's", n)
 	}
 }
 
@@ -785,10 +811,13 @@ func TestRecordOBAMetrics_ReloadKeepsNewerLastReported(t *testing.T) {
 		t.Fatalf("stored last_reported_at = %v before the reload, want %v", got, stopT0)
 	}
 
-	// The next poll reloads, then closes the episode.
+	// The next poll reloads, replays the failed one, then closes both.
 	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"a"}, map[string][]string{}), stopT0.Add(3*time.Minute))
 
-	episode := onlyEpisode(t, pool)
+	if got := episodeFor(t, pool, "2").openedAt; !got.Equal(lastSeen) {
+		t.Errorf("stop 2 opened at %v, want the failed poll's time %v", got, lastSeen)
+	}
+	episode := episodeFor(t, pool, "1")
 	if episode.closeReason == nil {
 		t.Fatal("episode is open, want closed")
 	}
@@ -857,7 +886,10 @@ func TestLastReported_FlushAfterFailedWrite(t *testing.T) {
 
 	h.Flush(ctx)
 
-	if got := onlyEpisode(t, pool).lastReportedAt; !got.Equal(lastSeen) {
+	if got := episodeFor(t, pool, "2").openedAt; !got.Equal(lastSeen) {
+		t.Errorf("stop 2 opened at %v, want the failed poll's time %v", got, lastSeen)
+	}
+	if got := episodeFor(t, pool, "1").lastReportedAt; !got.Equal(lastSeen) {
 		t.Errorf("stored last_reported_at = %v, want %v", got, lastSeen)
 	}
 }
@@ -870,7 +902,10 @@ func TestLastReported_CloseServerAfterFailedWrite(t *testing.T) {
 		t.Fatal("CloseServer reported a failure")
 	}
 
-	episode := onlyEpisode(t, pool)
+	if got := episodeFor(t, pool, "2").openedAt; !got.Equal(lastSeen) {
+		t.Errorf("stop 2 opened at %v, want the failed poll's time %v", got, lastSeen)
+	}
+	episode := episodeFor(t, pool, "1")
 	if !episode.lastReportedAt.Equal(lastSeen) {
 		t.Errorf("stored last_reported_at = %v, want %v", episode.lastReportedAt, lastSeen)
 	}

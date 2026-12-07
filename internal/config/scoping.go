@@ -39,9 +39,15 @@ func (AgencyScope) isScope() {}
 // candidate for the per-agency pipeline; the metrics-collector cross-references
 // them against /api/where/metrics.json at scrape time and runs the pipeline
 // only for agencies OBA reports as live.
+//
+// SeparateAgencies holds the agencies on the same oba_base_url that have their
+// own configured entry, as agency_id → that entry's server_name. They are left
+// out of StaticAgencies. Both come from one view of the configuration, so a
+// config refresh in the middle of a tick cannot make them disagree.
 type ServerScope struct {
-	ServerMeta     ServerMeta
-	StaticAgencies []AgencyIdentity
+	ServerMeta       ServerMeta
+	StaticAgencies   []AgencyIdentity
+	SeparateAgencies map[string]string
 }
 
 func (ServerScope) isScope() {}
@@ -103,11 +109,26 @@ func ResolveScope(server models.ObaServer, staticStore *gtfs.StaticStore, routeA
 		return ServerScope{ServerMeta: meta}
 	}
 
-	agencies := discoverAgenciesForServer(server.ObaBaseURL, staticStore, routeAgencyIndex)
+	separate := separateAgencies(server.ObaBaseURL, staticStore)
+	agencies := discoverAgenciesForServer(server.ObaBaseURL, separate, staticStore, routeAgencyIndex)
 	return ServerScope{
-		ServerMeta:     meta,
-		StaticAgencies: agencies,
+		ServerMeta:       meta,
+		StaticAgencies:   agencies,
+		SeparateAgencies: separate,
 	}
+}
+
+// separateAgencies returns the agencies on obaBaseURL that have their own
+// configured entry, as agency_id → server_name.
+func separateAgencies(obaBaseURL string, staticStore *gtfs.StaticStore) map[string]string {
+	prefix := models.ServerKeyPrefix(obaBaseURL)
+	separate := make(map[string]string)
+	for _, entry := range staticStore.ConfiguredServers() {
+		if key := entry.ServerKey(); !entry.IsServerScoped() && strings.HasPrefix(key, prefix) {
+			separate[strings.TrimPrefix(key, prefix)] = entry.ServerName
+		}
+	}
+	return separate
 }
 
 // discoverAgenciesForServer inspects the static store for entries belonging to
@@ -132,7 +153,9 @@ func ResolveScope(server models.ObaServer, staticStore *gtfs.StaticStore, routeA
 // Vehicle attribution is not part of scope discovery: server-mode resolves
 // route_id/trip_id through gtfs.RouteAgencyIndex, while agency-mode filtering
 // happens before the realtime snapshot is published.
-func discoverAgenciesForServer(obaBaseURL string, staticStore *gtfs.StaticStore, routeAgencyIndex *gtfs.RouteAgencyIndex) []AgencyIdentity {
+//
+// Agencies in separate have their own configured entry and are left out.
+func discoverAgenciesForServer(obaBaseURL string, separate map[string]string, staticStore *gtfs.StaticStore, routeAgencyIndex *gtfs.RouteAgencyIndex) []AgencyIdentity {
 	prefix := models.ServerKeyPrefix(obaBaseURL)
 	// agenciesByID indexes the agencies discovered under this server's
 	// oba_base_url prefix by their agency_id. We use *AgencyIdentity values
@@ -151,13 +174,11 @@ func discoverAgenciesForServer(obaBaseURL string, staticStore *gtfs.StaticStore,
 	})
 
 	for _, serverKey := range matchingKeys {
-		// Check separately configured agency entries outside staticStore.Range
-		// because sync.RWMutex is not re-entrant when writers are waiting.
-		if staticStore.IsConfiguredAgencyEntry(serverKey) {
-			continue
-		}
 		agencyID := strings.TrimPrefix(serverKey, prefix)
 		if agencyID == "" {
+			continue
+		}
+		if _, ok := separate[agencyID]; ok {
 			continue
 		}
 		identity, ok := agenciesByID[agencyID]

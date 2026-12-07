@@ -104,6 +104,12 @@ type serverEpisodes struct {
 	// savedAt is when every open episode's last_reported_at was last
 	// written, measured with observedAt.
 	savedAt time.Time
+	// saveRetry is set when a write that saved last_reported_at failed, so
+	// the next recorded poll saves again instead of waiting for the next
+	// interval.
+	saveRetry bool
+	// pending are the polls not recorded yet, oldest first (pending_polls.go).
+	pending []pendingPoll
 }
 
 // openEpisodes holds the open unmatched episodes of every server, keyed by
@@ -380,10 +386,77 @@ func (h *HistoryService) RecordOBAMetrics(ctx context.Context, server models.Oba
 	defer entry.mu.Unlock()
 	entry.server = server
 
-	if !entry.loaded && !h.loadOpenEpisodes(ctx, server, baseURL, entry, observedAt) {
+	poll := newPendingPoll(server, agencies, response, observedAt)
+	if len(entry.pending) == 0 && entry.loaded {
+		if result := h.recordPoll(ctx, entry, poll); result.retryable() {
+			// Replayed from the next poll on, after a reload (#590).
+			if result == writeTimedOut {
+				poll.timeouts++
+			}
+			h.enqueuePoll(entry, poll)
+		}
 		return
 	}
+	h.enqueuePoll(entry, poll)
+	h.drainPendingLocked(ctx, baseURL, entry)
+}
 
+// drainPendingLocked reloads entry's open episodes when needed, then records
+// its pending polls in order, each with its own time and response. It stops
+// at the first poll whose write may pass later, which stays first in the
+// queue for the next call, and reports whether the queue is now empty. A poll
+// the database rejected is dropped instead: it would fail the same way every
+// time and hold back the polls behind it, so the reload before the next poll
+// records its changes with that poll's time, as before #590. entry.mu must be
+// held.
+func (h *HistoryService) drainPendingLocked(ctx context.Context, baseURL string, entry *serverEpisodes) bool {
+	if len(entry.pending) == 0 {
+		return true
+	}
+	// The whole replay shares one write timeout, so a database that is
+	// still down cannot hold up collection or a config update for longer
+	// than a single write would. Queries run on the context recordPoll's
+	// writes capture, so bound that one.
+	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	first := true
+	for len(entry.pending) > 0 {
+		poll := entry.pending[0]
+		// A recorded poll can leave entry unloaded too, when its save found
+		// fewer open rows than memory holds.
+		if !entry.loaded && !h.loadOpenEpisodes(ctx, poll.server, baseURL, entry, poll.observedAt) {
+			return false
+		}
+		switch h.recordPoll(ctx, entry, poll) {
+		case writeRetryable:
+			return false
+		case writeTimedOut:
+			// Count it only against the poll that had this replay's whole
+			// budget; one further down may have run out of time because of
+			// the polls before it. The replay stops either way, since its
+			// time is spent.
+			if first {
+				entry.pending[0].timeouts++
+				if entry.pending[0].timeouts >= maxPollTimeouts {
+					h.dropHeadPoll(entry, "Dropped a pending investigation history poll whose write keeps timing out")
+				}
+			}
+			return false
+		}
+		first = false
+		entry.pending[0] = pendingPoll{}
+		entry.pending = entry.pending[1:]
+	}
+	entry.pending = nil
+	return true
+}
+
+// recordPoll records one poll against entry's open episodes, which must be
+// loaded. After a failed write entry is marked not loaded, because the commit
+// may have reached the database even though the client saw an error.
+// entry.mu must be held.
+func (h *HistoryService) recordPoll(ctx context.Context, entry *serverEpisodes, poll pendingPoll) writeResult {
+	server, agencies, response, observedAt := poll.server, poll.agencies, poll.response, poll.observedAt
 	if server.IsServerScoped() {
 		agencies = withUnlistedOpenAgencies(agencies, response, entry.open)
 	}
@@ -408,19 +481,24 @@ func (h *HistoryService) RecordOBAMetrics(ctx context.Context, server models.Oba
 			others = append(others, episode)
 		}
 	}
-	saveDue := len(entry.open) > 0 && observedAt.Sub(entry.savedAt) >= lastReportedSaveInterval
+	saveDue := len(entry.open) > 0 && (entry.saveRetry || observedAt.Sub(entry.savedAt) >= lastReportedSaveInterval)
 
 	if len(plan.opens) == 0 && len(plan.closes) == 0 && len(plan.unlistedCloses) == 0 && !saveDue {
-		return
+		return writeCommitted
 	}
 
 	var (
 		opened    map[unmatchedKey]*openEpisode
 		savedRows int64
 	)
-	committed := h.write(ctx, obaMetricsStep, publicationTags(server), func(q *dbgen.Queries) error {
+	result := h.writeOutcome(ctx, obaMetricsStep, publicationTags(server), func(q *dbgen.Queries) error {
 		opened = nil
 		savedRows = 0
+		if h.failPollWrite != nil {
+			if err := h.failPollWrite(observedAt); err != nil {
+				return err
+			}
+		}
 		if len(plan.opens) > 0 || len(plan.closes) > 0 || len(plan.unlistedCloses) > 0 {
 			var err error
 			opened, err = h.recordEpisodeChanges(ctx, q, server, plan, entry.open, response, observedAt)
@@ -435,14 +513,16 @@ func (h *HistoryService) RecordOBAMetrics(ctx context.Context, server models.Oba
 		}
 		return nil
 	})
-	if !committed {
+	if result != writeCommitted {
 		// The commit may have reached the database even though the client
-		// saw an error, so memory can no longer be trusted: reload open
-		// episodes on the next poll, which then records any difference with
-		// its own time.
+		// saw an error, so memory can no longer be trusted: the replay
+		// reloads open episodes first, and a poll that did commit then
+		// finds nothing left to change.
 		entry.loaded = false
-		return
+		entry.saveRetry = entry.saveRetry || saveDue
+		return result
 	}
+	entry.saveRetry = false
 	for key, episode := range opened {
 		entry.open[key] = episode
 	}
@@ -463,6 +543,7 @@ func (h *HistoryService) RecordOBAMetrics(ctx context.Context, server models.Oba
 	if saveDue && savedRows < int64(len(others)) {
 		entry.loaded = false
 	}
+	return writeCommitted
 }
 
 // loadOpenEpisodes replaces entry's open episodes with the server's open
@@ -758,6 +839,11 @@ func (h *HistoryService) CloseServer(ctx context.Context, baseURL string) bool {
 func (h *HistoryService) closeServerEntry(ctx context.Context, baseURL string, entry *serverEpisodes) bool {
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	// Record what the server's last polls changed before closing the rest,
+	// so those changes keep their own times.
+	if !h.drainPendingLocked(ctx, baseURL, entry) {
+		return false
+	}
 	// An entry left unloaded by a failed write may hold episodes the
 	// database already closed; reload before closing.
 	if !entry.loaded && !h.loadOpenEpisodes(ctx, entry.server, baseURL, entry, time.Now().UTC()) {
@@ -787,6 +873,9 @@ func (h *HistoryService) FlushAgencies(ctx context.Context, baseURL string, keep
 	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	if !h.drainPendingLocked(ctx, sanitizedURL, entry) {
+		return
+	}
 	if !entry.loaded && !h.loadOpenEpisodes(ctx, entry.server, sanitizedURL, entry, time.Now().UTC()) {
 		return
 	}
@@ -1021,6 +1110,9 @@ func (h *HistoryService) Flush(ctx context.Context) {
 func (h *HistoryService) flushEntry(ctx context.Context, entry *serverEpisodes) {
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
+	// Pending polls are lost on exit, so try them once more first. When
+	// that fails, the save below still keeps what memory holds.
+	h.drainPendingLocked(ctx, utils.SanitizeServerURL(entry.server.ObaBaseURL), entry)
 	if len(entry.open) == 0 {
 		return
 	}
@@ -1135,6 +1227,13 @@ func (h *HistoryService) recordMetadataWithTimeout(ctx context.Context, db txBeg
 	defer cancel()
 	for start := 0; start < len(pending); start += unmatchedMetadataBatchSize {
 		if batchCtx.Err() != nil {
+			if h.logger != nil {
+				h.logger.Warn("Trigger 2 metadata sync stopped before completing all batches",
+					"server_name", server.ServerName,
+					"remaining", len(pending)-start,
+					"error", batchCtx.Err(),
+				)
+			}
 			return
 		}
 		current, ok := h.static.currentVersion(server.ServerKey())

@@ -466,7 +466,7 @@ func TestDropEpisodes_KeepsOtherKind(t *testing.T) {
 	}
 }
 
-func TestRecordOBAMetrics_TripFailedWriteRecordedNextPoll(t *testing.T) {
+func TestRecordOBAMetrics_TripFailedWriteReplayedWithOwnTime(t *testing.T) {
 	h, pool, _ := newCountedHistory(t)
 	reported := tripsResponse([]string{"a"}, map[string][]string{"a": {"t1"}})
 	canceled, cancel := context.WithCancel(ctx)
@@ -476,9 +476,8 @@ func TestRecordOBAMetrics_TripFailedWriteRecordedNextPoll(t *testing.T) {
 	if n := count(t, pool, "unmatched_trip_episode"); n != 0 {
 		t.Fatalf("failed write left %d trip episodes", n)
 	}
-	openedAt := stopT0.Add(time.Minute)
-	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), reported, openedAt)
-	if got := onlyTripEpisode(t, pool).openedAt; !got.Equal(openedAt) {
-		t.Fatalf("opened at %v, want the next poll's time %v", got, openedAt)
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), reported, stopT0.Add(time.Minute))
+	if got := onlyTripEpisode(t, pool).openedAt; !got.Equal(stopT0) {
+		t.Fatalf("opened at %v, want the failed poll's time %v", got, stopT0)
 	}
 }

@@ -97,6 +97,12 @@ type vehicleObservation struct {
 	insideBox     *bool
 	tripID        string
 	tripStartDate string
+	// closeOnly marks a vehicle whose agency has its own configured entry on
+	// the server. That entry records the vehicle, so this one opens nothing
+	// and adds no evidence for it. It still closes an episode that is open on
+	// this source, which the other entry may not be able to close: its feed
+	// can be a different source, and episodes are keyed by source.
+	closeOnly bool
 	// facts holds what the vehicle's evidence row records. The rules do not
 	// read it.
 	facts vehicleFacts
@@ -290,6 +296,9 @@ func closesOnAbsence(feed vehicleFeed, sighting vehicleSighting, vehicleID strin
 
 // planPresentVehicle adds what one rule's outcome means for one vehicle.
 func planPresentVehicle(plan *vehicleEpisodePlan, key vehicleEpisodeKey, episode *openVehicleEpisode, obs vehicleObservation, outcome ruleOutcome) {
+	if obs.closeOnly && outcome.closeReason == "" {
+		return
+	}
 	switch {
 	case episode == nil && outcome.anomalous:
 		plan.opens = append(plan.opens, vehicleEpisodeOpen{key: key, observation: obs})

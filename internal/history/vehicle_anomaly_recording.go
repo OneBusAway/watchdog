@@ -530,13 +530,20 @@ func vehicleObservations(server models.ObaServer, snapshot *models.RealtimeData,
 
 // observeVehicle judges one vehicle the way trackInvalidVehiclesAndStoppedOutOfBounds
 // does: coordinates first, then the agency box when the vehicle is
-// attributed and its agency has one, otherwise the server box.
+// attributed and its agency has one, otherwise the server box. A vehicle of a
+// separately configured agency is attributed to that agency, but only to close
+// its open episodes.
 func observeVehicle(server models.ObaServer, source string, realtimeVehicle models.RealtimeVehicle, judges vehicleJudges) vehicleObservation {
 	vehicle := realtimeVehicle.Vehicle
 	lat, lon, positionReason := geo.VehiclePosition(vehicle)
 	agency, attributionReason := judges.attributor.Attribute(vehicle)
+	closeOnly := attributionReason == gtfs.AttributionSeparatelyConfigured
+	if closeOnly {
+		attributionReason = ""
+	}
 
 	obs := vehicleObservation{
+		closeOnly:      closeOnly,
 		source:         source,
 		vehicleID:      vehicle.GetID().ID,
 		sourceTime:     vehicle.Timestamp,
@@ -560,7 +567,9 @@ func observeVehicle(server models.ObaServer, source string, realtimeVehicle mode
 		}
 	}
 
-	if judges.lastSeen != nil {
+	// This entry's telemetry pass computed no speed for a close-only vehicle;
+	// the last-seen entry is the other entry's, possibly from another feed.
+	if judges.lastSeen != nil && !closeOnly {
 		if seen, ok := judges.lastSeen.Get(judges.attributor.LastSeenKey(agency), realtimeVehicle.FeedID, obs.vehicleID); ok {
 			obs.facts.computedSpeedMps = seen.ComputedSpeedMps
 			obs.facts.speedDiscrepancyRatio = seen.SpeedDiscrepancyRatio
