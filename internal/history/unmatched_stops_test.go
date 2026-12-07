@@ -1405,8 +1405,8 @@ func TestRecordStaticVersion_BatchesLargeOpenEpisodeBacklog(t *testing.T) {
 
 	h.recordMetadataForVersion(ctx, stopServer, v1)
 
-	if got := counter.count("BEGIN"); got != 2 {
-		t.Errorf("BEGIN count = %d, want 2 batches for %d episodes", got, stopCount+tripCount)
+	if got := counter.count("begin"); got != 2 {
+		t.Errorf("begin count = %d, want 2 batches for %d episodes", got, stopCount+tripCount)
 	}
 	if got := counter.count("INSERT INTO cluster_scheme"); got != 2 {
 		t.Errorf("cluster_scheme inserts = %d, want 1 per batch tx", got)
@@ -1426,7 +1426,7 @@ func TestRecordStaticVersion_BatchesLargeOpenEpisodeBacklog(t *testing.T) {
 	store.Set(models.ServerKey(stopServer.ObaBaseURL, "a"), &models.StaticData{})
 	counter.reset()
 	h.recordMetadataForVersion(ctx, stopServer, v1)
-	if got := counter.count("BEGIN"); got != 0 {
-		t.Errorf("BEGIN count after snapshot mismatch = %d, want 0", got)
+	if got := counter.count("begin"); got != 0 {
+		t.Errorf("begin count after snapshot mismatch = %d, want 0", got)
 	}
 }
