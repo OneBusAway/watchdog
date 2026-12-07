@@ -35,6 +35,7 @@ type retentionWindow struct {
 	batchSize         int32
 	logger            *slog.Logger
 	onDeleteStops     func([]int64)
+	onDeleteTrips     func([]int64)
 	onDeleteVehicles  func([]int64)
 }
 
@@ -104,7 +105,7 @@ func deleteExpiredEpisodes(ctx context.Context, db txBeginner, window retentionW
 	if err := inBatches(ctx, db, window, counts, deleteExpiredStopEpisodes, window.onDeleteStops); err != nil {
 		return err
 	}
-	return inBatches(ctx, db, window, counts, deleteExpiredTripEpisodes, nil)
+	return inBatches(ctx, db, window, counts, deleteExpiredTripEpisodes, window.onDeleteTrips)
 }
 
 // inBatches runs batch, one transaction each, until a batch deletes fewer
@@ -413,8 +414,9 @@ func (h *HistoryService) retainWith(ctx context.Context, servers []models.ObaSer
 	window := newRetentionWindow(time.Now().UTC(), servers, retentionBatchSize)
 	window.refreshConfigured = refreshConfigured
 	window.logger = h.logger
-	if h.stops != nil {
-		window.onDeleteStops = h.stops.dropEpisodes
+	if h.unmatched != nil {
+		window.onDeleteStops = h.unmatched.dropStopEpisodes
+		window.onDeleteTrips = h.unmatched.dropTripEpisodes
 	}
 	if h.vehicles != nil {
 		window.onDeleteVehicles = h.vehicles.dropEpisodes

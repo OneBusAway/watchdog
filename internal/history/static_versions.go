@@ -216,11 +216,10 @@ func (h *HistoryService) updateStaticCache(server models.ObaServer, fn func(*cur
 
 // onStaticVersion is called after a publication is recorded and committed and
 // its version made current, whether the version is new or reused. It writes
-// stop metadata for the server's open unmatched-stop episodes whose static
-// facts changed (trigger 2). Unmatched trip recording
-// (#157) hooks in here too.
+// stop and trip metadata for the server's open unmatched episodes whose
+// static facts changed (trigger 2).
 func (h *HistoryService) onStaticVersion(ctx context.Context, server models.ObaServer, versionID int64) {
-	h.recordStopMetadataForVersion(ctx, server, versionID)
+	h.recordMetadataForVersion(ctx, server, versionID)
 }
 
 // recordStaticVersion records one publication in a single transaction and,

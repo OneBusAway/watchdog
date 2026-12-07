@@ -99,12 +99,12 @@ func newCountedHistory(t *testing.T) (*HistoryService, *pgxpool.Pool, *queryCoun
 	return NewHistoryService(pool, discardLogger(), "test-build", nil), pool, counter
 }
 
-func memoryEpisode(t *testing.T, h *HistoryService, agencyID, stopID string) *openStopEpisode {
+func memoryEpisode(t *testing.T, h *HistoryService, agencyID, stopID string) *openEpisode {
 	t.Helper()
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
-	return entry.open[unmatchedStopKey{agencyID: agencyID, stopID: stopID}]
+	return entry.open[stopKey(agencyID, stopID)]
 }
 
 type storedEpisode struct {
@@ -183,14 +183,14 @@ func testStop(id, name string, parent *remoteGtfs.Stop) remoteGtfs.Stop {
 }
 
 func TestPlanStopEpisodes(t *testing.T) {
-	open := map[unmatchedStopKey]*openStopEpisode{
-		{agencyID: "a", stopID: "1"}: {},
-		{agencyID: "a", stopID: "2"}: {},
-		{agencyID: "b", stopID: "9"}: {},
+	open := map[unmatchedKey]*openEpisode{
+		stopKey("a", "1"): {},
+		stopKey("a", "2"): {},
+		stopKey("b", "9"): {},
 	}
 	response := stopsResponse([]string{"a"}, map[string][]string{"a": {"1", "3", "3", ""}, "b": {"8"}})
 
-	plan := planStopEpisodes(open, stopAgencies("a", "b", "a"), response)
+	plan := planUnmatchedEpisodes(open, stopAgencies("a", "b", "a"), response)
 
 	if len(plan.agencies) != 2 {
 		t.Errorf("agencies = %d, want 2 without duplicates", len(plan.agencies))
@@ -198,18 +198,18 @@ func TestPlanStopEpisodes(t *testing.T) {
 	if !plan.complete["a"] || plan.complete["b"] {
 		t.Errorf("complete = %v, want only a", plan.complete)
 	}
-	if want := []unmatchedStopKey{{"a", "3"}}; !equalKeys(plan.opens, want) {
+	if want := []unmatchedKey{stopKey("a", "3")}; !equalKeys(plan.opens, want) {
 		t.Errorf("opens = %v, want %v", plan.opens, want)
 	}
-	if want := []unmatchedStopKey{{"a", "2"}}; !equalKeys(plan.closes, want) {
+	if want := []unmatchedKey{stopKey("a", "2")}; !equalKeys(plan.closes, want) {
 		t.Errorf("closes = %v, want %v", plan.closes, want)
 	}
-	if want := []unmatchedStopKey{{"a", "1"}}; !equalKeys(plan.still, want) {
+	if want := []unmatchedKey{stopKey("a", "1")}; !equalKeys(plan.still, want) {
 		t.Errorf("still = %v, want %v", plan.still, want)
 	}
 }
 
-func equalKeys(a, b []unmatchedStopKey) bool {
+func equalKeys(a, b []unmatchedKey) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -446,7 +446,7 @@ func TestCloseServer_RetriesAfterFailedWrite(t *testing.T) {
 		t.Fatalf("tracked servers after a failed close = %v, want the removed server", urls)
 	}
 	// The close may have committed anyway, so memory must reload first.
-	entry, _ := h.stops.lookup(utils.SanitizeServerURL(stopServer.ObaBaseURL))
+	entry, _ := h.unmatched.lookup(utils.SanitizeServerURL(stopServer.ObaBaseURL))
 	entry.mu.Lock()
 	loaded := entry.loaded
 	entry.mu.Unlock()
@@ -698,9 +698,9 @@ func TestRecordOBAMetrics_ReloadsAfterCommitReportedAsFailed(t *testing.T) {
 	h.RecordOBAMetrics(ctx, stopServer, agencies, reported, stopT0)
 
 	// The commit succeeded but memory never learned of it.
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
-	delete(entry.open, unmatchedStopKey{agencyID: "a", stopID: "1"})
+	delete(entry.open, stopKey("a", "1"))
 	entry.mu.Unlock()
 
 	// Plans an open the database already has: the write fails.
@@ -735,13 +735,13 @@ func TestRecordOBAMetrics_ReloadsAfterCloseReportedAsFailed(t *testing.T) {
 	h, pool, _ := newCountedHistory(t)
 	agencies := stopAgencies("a")
 	reported := stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}})
-	key := unmatchedStopKey{agencyID: "a", stopID: "1"}
+	key := stopKey("a", "1")
 	h.RecordOBAMetrics(ctx, stopServer, agencies, reported, stopT0)
 	closed := memoryEpisode(t, h, "a", "1")
 
 	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"a"}, map[string][]string{}), stopT0.Add(time.Minute))
 
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
 	entry.open[key] = closed
 	entry.loaded = false
@@ -812,11 +812,11 @@ func TestRecordOBAMetrics_ReloadIgnoresOtherEpisodeTime(t *testing.T) {
 	reopened := memoryEpisode(t, h, "a", "1")
 
 	// Memory holds a stale copy of a different episode with a later time.
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
-	entry.open[unmatchedStopKey{agencyID: "a", stopID: "1"}] = &openStopEpisode{
+	entry.open[stopKey("a", "1")] = &openEpisode{
 		episodeID:      reopened.episodeID - 1,
-		reportedStopID: reopened.reportedStopID,
+		reportedID:     reopened.reportedID,
 		agencyID:       reopened.agencyID,
 		lastReportedAt: stopT0.Add(time.Hour),
 	}
@@ -889,11 +889,11 @@ func TestLastReported_FlushAfterFailedWriteLeavesClosedEpisode(t *testing.T) {
 
 	// A close that committed but was reported as failed: memory still holds
 	// the episode, with a later time than the database.
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
-	entry.open[unmatchedStopKey{agencyID: "a", stopID: "1"}] = &openStopEpisode{
+	entry.open[stopKey("a", "1")] = &openEpisode{
 		episodeID:      stale.episodeID,
-		reportedStopID: stale.reportedStopID,
+		reportedID:     stale.reportedID,
 		agencyID:       stale.agencyID,
 		lastReportedAt: stopT0.Add(time.Hour),
 	}
@@ -1081,8 +1081,8 @@ func TestFlushAgencies_Batching(t *testing.T) {
 	h, pool, counter := newCountedHistory(t)
 	agencies := stopAgencies("a")
 
-	// Create unmatchedStopCloseBatchSize + 2 episodes (e.g. 52 stops) to cross a batch boundary.
-	totalStops := unmatchedStopCloseBatchSize + 2
+	// Create unmatchedCloseBatchSize + 2 episodes (e.g. 52 stops) to cross a batch boundary.
+	totalStops := unmatchedCloseBatchSize + 2
 	stopIDs := make([]string, totalStops)
 	for i := 0; i < totalStops; i++ {
 		stopIDs[i] = fmt.Sprintf("stop-%03d", i)
@@ -1130,7 +1130,7 @@ func TestFlushAgencies_ReloadsWhenNotLoaded(t *testing.T) {
 	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}}), stopT0)
 
 	// Simulate an entry marked unloaded from a prior failure.
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
 	entry.loaded = false
 	entry.mu.Unlock()
@@ -1163,7 +1163,7 @@ func TestFlushAgencies_BatchingSharesClosingResponse(t *testing.T) {
 	h, pool, counter := newCountedHistory(t)
 	agencies := stopAgencies("a")
 
-	totalStops := unmatchedStopCloseBatchSize + 2 // 52 stops across 2 batches
+	totalStops := unmatchedCloseBatchSize + 2 // 52 stops across 2 batches
 	stopIDs := make([]string, totalStops)
 	for i := 0; i < totalStops; i++ {
 		stopIDs[i] = fmt.Sprintf("stop-%03d", i)
@@ -1178,8 +1178,8 @@ func TestFlushAgencies_BatchingSharesClosingResponse(t *testing.T) {
 
 	// Advance last_reported_at on stop-051 (which falls into the second batch).
 	newestTime := stopT0.Add(10 * time.Minute)
-	lastStopKey := unmatchedStopKey{agencyID: "a", stopID: "stop-051"}
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	lastStopKey := stopKey("a", "stop-051")
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
 	ep, ok := entry.open[lastStopKey]
 	if !ok {
@@ -1243,7 +1243,7 @@ func TestReconcileConfiguredAgencies_BatchingSharesClosingResponse(t *testing.T)
 	h, pool, counter := newCountedHistory(t)
 	agencies := stopAgencies("a")
 
-	totalStops := unmatchedStopCloseBatchSize + 2 // 52 stops
+	totalStops := unmatchedCloseBatchSize + 2 // 52 stops
 	stopIDs := make([]string, totalStops)
 	for i := 0; i < totalStops; i++ {
 		stopIDs[i] = fmt.Sprintf("stop-%03d", i)
@@ -1332,7 +1332,7 @@ func TestRecordOBAMetrics_ReloadsCacheWhenSaveLastReportedMissesRows(t *testing.
 	t1 := t0.Add(lastReportedSaveInterval + time.Minute)
 	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"1"}, map[string][]string{"1": {"s1"}}), t1)
 
-	entry := h.stops.forServer(stopServer.ObaBaseURL, stopServer)
+	entry := h.unmatched.forServer(stopServer.ObaBaseURL, stopServer)
 	entry.mu.Lock()
 	loaded := entry.loaded
 	entry.mu.Unlock()
@@ -1364,7 +1364,7 @@ func TestRecordOBAMetrics_SaveWithoutTimeMovementKeepsCacheLoaded(t *testing.T) 
 	h.Flush(ctx)
 	h.Flush(ctx)
 
-	entry := h.stops.forServer(stopServer.ObaBaseURL, stopServer)
+	entry := h.unmatched.forServer(stopServer.ObaBaseURL, stopServer)
 	entry.mu.Lock()
 	loaded := entry.loaded
 	entry.mu.Unlock()

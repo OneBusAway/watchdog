@@ -655,10 +655,10 @@ func TestRetention_InvalidatesInMemoryOpenEpisodes(t *testing.T) {
 	expiredVehicle := f.vehicleEpisode(endpoint, "bus-91", daysAgo(91), nil)
 	keptVehicle := f.vehicleEpisode(endpoint, "bus-89", daysAgo(89), nil)
 
-	stops := newOpenStopEpisodes()
+	stops := newOpenEpisodes()
 	stopEntry := stops.forServer(configuredBaseURL, models.ObaServer{ObaBaseURL: configuredBaseURL})
-	stopEntry.open[unmatchedStopKey{agencyID: "1", stopID: "stop-91"}] = &openStopEpisode{episodeID: expiredStop}
-	stopEntry.open[unmatchedStopKey{agencyID: "1", stopID: "stop-89"}] = &openStopEpisode{episodeID: keptStop}
+	stopEntry.open[stopKey("1", "stop-91")] = &openEpisode{episodeID: expiredStop}
+	stopEntry.open[stopKey("1", "stop-89")] = &openEpisode{episodeID: keptStop}
 
 	vehicles := newOpenVehicleEpisodes()
 	vehicleEntry := vehicles.forServer(configuredBaseURL, models.ObaServer{ObaBaseURL: configuredBaseURL})
@@ -666,17 +666,17 @@ func TestRetention_InvalidatesInMemoryOpenEpisodes(t *testing.T) {
 	vehicleEntry.open[vehicleEpisodeKey{vehicleID: "bus-89", anomaly: anomalyStaleSourceTimestamp}] = &openVehicleEpisode{episodeID: keptVehicle}
 
 	window := newRetentionWindow(retentionNow, configuredServers, retentionBatchSize)
-	window.onDeleteStops = stops.dropEpisodes
+	window.onDeleteStops = stops.dropStopEpisodes
 	window.onDeleteVehicles = vehicles.dropEpisodes
 
 	if _, err := runRetention(context.Background(), f.pool, window); err != nil {
 		t.Fatalf("runRetention: %v", err)
 	}
 
-	if _, found := stopEntry.open[unmatchedStopKey{agencyID: "1", stopID: "stop-91"}]; found {
+	if _, found := stopEntry.open[stopKey("1", "stop-91")]; found {
 		t.Errorf("expired stop episode %d still in cache; want dropped", expiredStop)
 	}
-	if _, found := stopEntry.open[unmatchedStopKey{agencyID: "1", stopID: "stop-89"}]; !found {
+	if _, found := stopEntry.open[stopKey("1", "stop-89")]; !found {
 		t.Errorf("kept stop episode %d missing from cache; want kept", keptStop)
 	}
 	if _, found := vehicleEntry.open[vehicleEpisodeKey{vehicleID: "bus-91", anomaly: anomalyStaleSourceTimestamp}]; found {
@@ -689,15 +689,15 @@ func TestRetention_InvalidatesInMemoryOpenEpisodes(t *testing.T) {
 
 func TestDropEpisodes_NilAndEmptyEdgeCases(t *testing.T) {
 	// Exercise nil receivers and empty slices to cover defensive guards.
-	var nilStops *openStopEpisodes
-	nilStops.dropEpisodes([]int64{1})
-	nilStops.dropEpisodes(nil)
+	var nilStops *openEpisodes
+	nilStops.dropStopEpisodes([]int64{1})
+	nilStops.dropStopEpisodes(nil)
 
-	stops := newOpenStopEpisodes()
-	stops.dropEpisodes(nil)
-	stops.dropEpisodes([]int64{})
+	stops := newOpenEpisodes()
+	stops.dropStopEpisodes(nil)
+	stops.dropStopEpisodes([]int64{})
 	// Drop against empty servers map:
-	stops.dropEpisodes([]int64{999})
+	stops.dropStopEpisodes([]int64{999})
 
 	var nilVehicles *openVehicleEpisodes
 	nilVehicles.dropEpisodes([]int64{1})

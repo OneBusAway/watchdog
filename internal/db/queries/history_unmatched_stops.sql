@@ -1,5 +1,6 @@
 -- Writes used by internal/history to record OBA metrics responses,
 -- unmatched-stop episodes, their stop metadata and cluster assignments.
+-- The unmatched-trip counterparts are in history_unmatched_trips.sql.
 -- They run only inside a write that opens or closes an episode, saves
 -- last_reported_at, or records a new static version (D31).
 
@@ -38,13 +39,18 @@ JOIN reported_stop s ON s.reported_stop_id = e.reported_stop_id
 WHERE srv.normalized_base_url = @normalized_base_url
   AND e.closing_response_agency_id IS NULL;
 
--- name: ListRemovedServersWithOpenUnmatchedStops :many
+-- name: ListRemovedServersWithOpenUnmatchedEpisodes :many
+-- Servers that left the configuration with an open unmatched-stop or
+-- unmatched-trip episode.
 SELECT DISTINCT srv.normalized_base_url, srv.display_name
-FROM unmatched_stop_episode e
+FROM (
+    SELECT agency_id FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL
+    UNION
+    SELECT agency_id FROM unmatched_trip_episode WHERE closing_response_agency_id IS NULL
+) e
 JOIN agency a ON a.agency_id = e.agency_id
 JOIN onebusaway_server srv ON srv.server_id = a.server_id
-WHERE e.closing_response_agency_id IS NULL
-  AND srv.normalized_base_url <> ALL(@configured_urls::text[])
+WHERE srv.normalized_base_url <> ALL(@configured_urls::text[])
 ORDER BY srv.normalized_base_url;
 
 -- name: InsertUnmatchedStopEpisode :one
