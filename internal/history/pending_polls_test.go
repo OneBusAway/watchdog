@@ -83,6 +83,69 @@ func TestEnqueuePoll_ComparesPerEntry(t *testing.T) {
 	}
 }
 
+// TestEnqueuePoll_ServerPollBetweenBreaksRepeat: a server-scoped poll in
+// between touches every agency's episodes, so the agency-mode poll after it
+// is not a repeat, and the same holds the other way round.
+func TestEnqueuePoll_ServerPollBetweenBreaksRepeat(t *testing.T) {
+	h := &HistoryService{logger: discardLogger()}
+	entry := &serverEpisodes{}
+	agency := stopAgency("b")
+	agencyPoll := func(at time.Duration) pendingPoll {
+		return newPendingPoll(agency, []models.ObaServer{agency}, stopsResponse([]string{"b"}, map[string][]string{"b": {"1"}}), stopT0.Add(at))
+	}
+	serverPoll := func(at time.Duration) pendingPoll {
+		return newPendingPoll(stopServer, stopAgencies("a"), stopsResponse([]string{"a"}, map[string][]string{}), stopT0.Add(at))
+	}
+	for i := 0; i < 3; i++ {
+		h.enqueuePoll(entry, serverPoll(time.Duration(2*i)*time.Minute))
+		h.enqueuePoll(entry, agencyPoll(time.Duration(2*i+1)*time.Minute))
+	}
+	for i, poll := range entry.pending {
+		if poll.repeat {
+			t.Errorf("poll %d at %v marked as a repeat across a poll of the other scope", i, poll.observedAt.Sub(stopT0))
+		}
+	}
+	if len(entry.pending) != 6 {
+		t.Fatalf("queue holds %d polls, want all 6", len(entry.pending))
+	}
+}
+
+// TestRecordOBAMetrics_MixedScopesReplayKeepsEpisodes: a server-scoped entry
+// that doesn't list agency b and an agency-mode entry for b share one base
+// URL. Each server poll closes the episode the agency poll before it opened,
+// so replaying the outage must store two episodes, as recording every poll
+// in order would, not one episode across both.
+func TestRecordOBAMetrics_MixedScopesReplayKeepsEpisodes(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	agency := stopAgency("b")
+	agencyPoll := stopsResponse([]string{"b"}, map[string][]string{"b": {"1"}})
+	serverPoll := stopsResponse([]string{"a"}, map[string][]string{})
+	down, cancel := context.WithCancel(ctx)
+	cancel()
+
+	at := func(minutes int) time.Time { return stopT0.Add(time.Duration(minutes) * time.Minute) }
+	h.RecordOBAMetrics(down, stopServer, stopAgencies("a"), serverPoll, at(0))
+	h.RecordOBAMetrics(down, agency, []models.ObaServer{agency}, agencyPoll, at(1))
+	h.RecordOBAMetrics(down, stopServer, stopAgencies("a"), serverPoll, at(2))
+	h.RecordOBAMetrics(down, agency, []models.ObaServer{agency}, agencyPoll, at(3))
+	h.RecordOBAMetrics(down, stopServer, stopAgencies("a"), serverPoll, at(4))
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), serverPoll, at(5))
+
+	episodes := storedEpisodes(t, pool)
+	if len(episodes) != 2 {
+		t.Fatalf("got %d episodes, want 2, one per agency poll: %+v", len(episodes), episodes)
+	}
+	for i, episode := range episodes {
+		opened := at(2*i + 1)
+		if !episode.openedAt.Equal(opened) {
+			t.Errorf("episode %d opened at %v, want %v", i, episode.openedAt, opened)
+		}
+		if episode.closeReason == nil || *episode.closeReason != "agency_unlisted" {
+			t.Errorf("episode %d close_reason = %v, want agency_unlisted", i, episode.closeReason)
+		}
+	}
+}
+
 // TestEnqueuePoll_DropsOldestWhenFull: past the bound the oldest poll is
 // dropped and counted.
 func TestEnqueuePoll_DropsOldestWhenFull(t *testing.T) {

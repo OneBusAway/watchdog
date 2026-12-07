@@ -24,6 +24,14 @@ import (
 // into last_reported_at. The queue therefore grows with the number of changes
 // during an outage, not with its length.
 //
+// That holds only while nothing else changes the open episodes between the
+// two polls. Every entry of one base URL shares them, and a server-scoped
+// poll closes the episodes of any agency it doesn't list, so a poll from
+// another entry in between can make the second poll write after all. Two
+// polls are therefore compared only when no poll in between touches the
+// same episodes: a server-scoped poll touches every agency of its base URL,
+// an agency-mode poll only its own agency, which no other entry shares.
+//
 // Replay always starts from a reload of the open episodes, so a poll whose
 // commit reached the database even though the client saw an error finds
 // nothing left to change and writes nothing.
@@ -128,8 +136,14 @@ func (h *HistoryService) enqueuePoll(entry *serverEpisodes, poll pendingPoll) {
 	poll.fingerprint = pollFingerprint(poll.agencies, poll.response)
 	last := -1
 	for i := len(entry.pending) - 1; i >= 0; i-- {
-		if entry.pending[i].scope == poll.scope {
+		other := entry.pending[i]
+		if other.scope == poll.scope {
 			last = i
+			break
+		}
+		if other.server.IsServerScoped() || poll.server.IsServerScoped() {
+			// other may change the open episodes poll would plan against,
+			// so poll is not a repeat even if it reports the same IDs.
 			break
 		}
 	}
