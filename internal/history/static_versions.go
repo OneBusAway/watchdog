@@ -201,6 +201,10 @@ func (h *HistoryService) PruneStaticVersions(servers []models.ObaServer) {
 type pendingStatic struct {
 	mu       sync.Mutex
 	byServer map[string]pendingPublication
+	// committed is the newest publication time recorded per server key, so
+	// a retry of an older publication that fails after a newer one
+	// committed is not kept again.
+	committed map[string]time.Time
 }
 
 type pendingPublication struct {
@@ -209,7 +213,10 @@ type pendingPublication struct {
 }
 
 func newPendingStatic() *pendingStatic {
-	return &pendingStatic{byServer: make(map[string]pendingPublication)}
+	return &pendingStatic{
+		byServer:  make(map[string]pendingPublication),
+		committed: make(map[string]time.Time),
+	}
 }
 
 func (p *pendingStatic) get(serverKey string) (pendingPublication, bool) {
@@ -219,7 +226,8 @@ func (p *pendingStatic) get(serverKey string) (pendingPublication, bool) {
 	return pending, ok
 }
 
-// keep stores a failed publication unless a newer one is already waiting.
+// keep stores a failed publication unless one at least as new has already
+// committed or a newer one is already waiting.
 func (p *pendingStatic) keep(publication gtfs.StaticVersionPublication, snapshots map[string]*models.StaticData) {
 	if p == nil {
 		return
@@ -227,26 +235,34 @@ func (p *pendingStatic) keep(publication gtfs.StaticVersionPublication, snapshot
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	key := publication.Server.ServerKey()
+	if committed, ok := p.committed[key]; ok && !committed.Before(publication.PublishedAt) {
+		return
+	}
 	if current, ok := p.byServer[key]; ok && current.publication.PublishedAt.After(publication.PublishedAt) {
 		return
 	}
 	p.byServer[key] = pendingPublication{publication: publication, snapshots: snapshots}
 }
 
-// clear drops the publication waiting for serverKey when a publication at
-// least as new has committed.
+// clear records that the publication of committedAt committed and drops the
+// publication waiting for serverKey if it is no newer.
 func (p *pendingStatic) clear(serverKey string, committedAt time.Time) {
 	if p == nil {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if committedAt.After(p.committed[serverKey]) {
+		p.committed[serverKey] = committedAt
+	}
 	if current, ok := p.byServer[serverKey]; ok && !current.publication.PublishedAt.After(committedAt) {
 		delete(p.byServer, serverKey)
 	}
 }
 
-// drop removes publication if it is the one waiting for its server.
+// drop removes the publication waiting for publication's server when it is no
+// newer than publication, which the database rejected: a newer publication
+// supersedes an older one, recorded or not.
 func (p *pendingStatic) drop(publication gtfs.StaticVersionPublication) {
 	if p == nil {
 		return
@@ -254,7 +270,7 @@ func (p *pendingStatic) drop(publication gtfs.StaticVersionPublication) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	key := publication.Server.ServerKey()
-	if current, ok := p.byServer[key]; ok && current.publication.PublishedAt.Equal(publication.PublishedAt) {
+	if current, ok := p.byServer[key]; ok && !current.publication.PublishedAt.After(publication.PublishedAt) {
 		delete(p.byServer, key)
 	}
 }
@@ -268,6 +284,11 @@ func (p *pendingStatic) prune(configured map[string]bool) {
 	for key := range p.byServer {
 		if !configured[key] {
 			delete(p.byServer, key)
+		}
+	}
+	for key := range p.committed {
+		if !configured[key] {
+			delete(p.committed, key)
 		}
 	}
 }
@@ -349,7 +370,7 @@ func (h *HistoryService) recordPublication(ctx context.Context, publication gtfs
 			static.forget(key, publication.PublishedAt)
 			return false
 		})
-		if result == writeRetryable {
+		if result.retryable() {
 			h.pendingStatic.keep(publication, snapshots)
 		} else {
 			// The database refused it, so retrying would fail the same way

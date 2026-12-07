@@ -390,8 +390,11 @@ func (h *HistoryService) RecordOBAMetrics(ctx context.Context, server models.Oba
 
 	poll := newPendingPoll(server, agencies, response, observedAt)
 	if len(entry.pending) == 0 && entry.loaded {
-		if h.recordPoll(ctx, entry, poll) == writeRetryable {
+		if result := h.recordPoll(ctx, entry, poll); result.retryable() {
 			// Replayed from the next poll on, after a reload (#590).
+			if result == writeTimedOut {
+				poll.timeouts++
+			}
 			h.enqueuePoll(entry, poll)
 		}
 		return
@@ -418,6 +421,7 @@ func (h *HistoryService) drainPendingLocked(ctx context.Context, baseURL string,
 	// writes capture, so bound that one.
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
+	first := true
 	for len(entry.pending) > 0 {
 		poll := entry.pending[0]
 		// A recorded poll can leave entry unloaded too, when its save found
@@ -425,9 +429,23 @@ func (h *HistoryService) drainPendingLocked(ctx context.Context, baseURL string,
 		if !entry.loaded && !h.loadOpenEpisodes(ctx, poll.server, baseURL, entry, poll.observedAt) {
 			return false
 		}
-		if h.recordPoll(ctx, entry, poll) == writeRetryable {
+		switch h.recordPoll(ctx, entry, poll) {
+		case writeRetryable:
+			return false
+		case writeTimedOut:
+			// Count it only against the poll that had this replay's whole
+			// budget; one further down may have run out of time because of
+			// the polls before it. The replay stops either way, since its
+			// time is spent.
+			if first {
+				entry.pending[0].timeouts++
+				if entry.pending[0].timeouts >= maxPollTimeouts {
+					h.dropHeadPoll(entry, "Dropped a pending investigation history poll whose write keeps timing out")
+				}
+			}
 			return false
 		}
+		first = false
 		entry.pending[0] = pendingPoll{}
 		entry.pending = entry.pending[1:]
 	}
@@ -478,6 +496,11 @@ func (h *HistoryService) recordPoll(ctx context.Context, entry *serverEpisodes, 
 	result := h.writeOutcome(ctx, obaMetricsStep, publicationTags(server), func(q *dbgen.Queries) error {
 		opened = nil
 		savedRows = 0
+		if h.failPollWrite != nil {
+			if err := h.failPollWrite(observedAt); err != nil {
+				return err
+			}
+		}
 		if len(plan.opens) > 0 || len(plan.closes) > 0 || len(plan.unlistedCloses) > 0 {
 			var err error
 			opened, err = h.recordEpisodeChanges(ctx, q, server, plan, entry.open, response, observedAt)

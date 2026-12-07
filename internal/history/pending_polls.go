@@ -32,13 +32,22 @@ import (
 // they were kept at all. Whether to spill them to disk during a long outage
 // is an open question.
 
+// maxPollTimeouts bounds how often a pending poll's own write may run out of
+// time before the poll is dropped. Compaction keeps the queue short, so the
+// queue bound alone would never remove a poll too large to commit within
+// writeTimeout, and every poll behind it would wait for good. Once dropped,
+// the reload before the next poll records its changes with that poll's time,
+// as for any failed write before #590. A database that cannot be reached at
+// all is not a timeout and never counts here.
+const maxPollTimeouts = 3
+
 // maxPendingPolls bounds the queue of one server. When it is full the oldest
 // poll is dropped and counted, and the reload-and-compare that starts every
 // replay records what it changed with a later poll's time.
 const maxPendingPolls = 100
 
-// unmatchedPollDroppedStep names a pending poll dropped from a full queue in
-// logs and the write failure counter.
+// unmatchedPollDroppedStep names a pending poll dropped from a full queue, or
+// after maxPollTimeouts timeouts, in logs and the write failure counter.
 const unmatchedPollDroppedStep = "unmatched_poll_dropped"
 
 // pendingPoll is one OBA metrics response waiting to be recorded.
@@ -55,6 +64,8 @@ type pendingPoll struct {
 	// repeat marks a poll that reports the same IDs as the poll of its
 	// entry before it; only the newest such poll is kept.
 	repeat bool
+	// timeouts counts the attempts whose own write ran out of time.
+	timeouts int
 }
 
 func newPendingPoll(server models.ObaServer, agencies []models.ObaServer, response *metrics.OBAMetrics, observedAt time.Time) pendingPoll {
@@ -137,6 +148,12 @@ func (h *HistoryService) enqueuePoll(entry *serverEpisodes, poll pendingPoll) {
 }
 
 func (h *HistoryService) dropOldestPoll(entry *serverEpisodes) {
+	h.dropHeadPoll(entry, "Dropped a pending investigation history poll from a full queue")
+}
+
+// dropHeadPoll removes the poll at the head of entry's queue, logging and
+// counting it under unmatchedPollDroppedStep.
+func (h *HistoryService) dropHeadPoll(entry *serverEpisodes, message string) {
 	dropped := entry.pending[0]
 	entry.pending[0] = pendingPoll{}
 	entry.pending = entry.pending[1:]
@@ -145,10 +162,11 @@ func (h *HistoryService) dropOldestPoll(entry *serverEpisodes) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	logger.Warn("Dropped a pending investigation history poll from a full queue",
+	logger.Warn(message,
 		"step", unmatchedPollDroppedStep,
 		"server_name", tags.serverName,
 		"observed_at", dropped.observedAt,
+		"timeouts", dropped.timeouts,
 		"queue_size", maxPendingPolls)
 	metrics.InvestigationHistoryWriteFailures.WithLabelValues(unmatchedPollDroppedStep, tags.serverName, tags.serverURL).Inc()
 }

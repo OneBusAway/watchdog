@@ -36,6 +36,9 @@ type HistoryService struct {
 	// pendingStatic holds publications whose write failed, retried each
 	// tick by RetryStaticVersion.
 	pendingStatic *pendingStatic
+	// failPollWrite, when set in tests, fails the write of the poll observed
+	// at the given time with the error it returns.
+	failPollWrite func(observedAt time.Time) error
 	// unmatched holds each server's open unmatched-stop and unmatched-trip
 	// episodes, so a poll that opens or closes nothing does not touch the
 	// database.

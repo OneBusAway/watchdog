@@ -36,7 +36,7 @@ Clients define the current-value window as `clamp(3 * interval, 60, 300)` second
 
 | Metric Name | Type | Labels | Unit | Description |
 | --- | --- | --- | --- | --- |
-| `watchdog_investigation_history_write_failures_total` | Counter | `step`, `server_name`, `server_url` | count | Writes to the optional PostgreSQL investigation history that failed (an error or the 5-second timeout). `step` names the recording step. A failed write that is retried later is counted each time it fails, and `step="unmatched_poll_dropped"` counts the OBA metrics responses dropped from a full retry queue, which are never written. |
+| `watchdog_investigation_history_write_failures_total` | Counter | `step`, `server_name`, `server_url` | count | Writes to the optional PostgreSQL investigation history that failed (an error or the 5-second timeout). `step` names the recording step. A failed write that is retried later is counted each time it fails, and `step="unmatched_poll_dropped"` counts the OBA metrics responses dropped from the retry queue, because it was full or because the response's write timed out 3 times. They are never written. |
 
 Recording history never stops collection: a failed write is logged, reported to Sentry and counted here. A write that may succeed later, such as one that failed because PostgreSQL was unreachable, is retried (decision D32 in `docs/investigation-api.md`); any other failed write loses its observation. Without this counter, a gap in the history looks the same as a period with no problems. The series only exist while failures happen; Watchdog without `DATABASE_URL` never emits them.
 

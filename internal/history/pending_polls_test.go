@@ -291,6 +291,155 @@ func TestStaticVersion_RejectedWriteNotRetried(t *testing.T) {
 	}
 }
 
+// TestRecordOBAMetrics_TimedOutPollDroppedAfterLimit: a poll whose write
+// times out on every attempt is dropped after maxPollTimeouts attempts, so
+// the polls behind it drain instead of waiting for good. The reload before
+// the next poll then records the change with that poll's time, as before
+// #590.
+func TestRecordOBAMetrics_TimedOutPollDroppedAfterLimit(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	agencies := stopAgencies("a")
+	reported := stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}})
+	quiet := stopsResponse([]string{"a"}, map[string][]string{})
+	stuck := stopT0.Add(time.Minute)
+	h.failPollWrite = func(observedAt time.Time) error {
+		if observedAt.Equal(stuck) {
+			return fmt.Errorf("insert: %w", context.DeadlineExceeded)
+		}
+		return nil
+	}
+	tags := publicationTags(stopServer)
+	dropped := metrics.InvestigationHistoryWriteFailures.WithLabelValues(unmatchedPollDroppedStep, tags.serverName, tags.serverURL)
+	before := testutil.ToFloat64(dropped)
+
+	h.RecordOBAMetrics(ctx, stopServer, agencies, quiet, stopT0)
+	for i := 1; i <= maxPollTimeouts; i++ {
+		h.RecordOBAMetrics(ctx, stopServer, agencies, reported, stopT0.Add(time.Duration(i)*time.Minute))
+	}
+	h.RecordOBAMetrics(ctx, stopServer, agencies, reported, stopT0.Add(time.Duration(maxPollTimeouts+1)*time.Minute))
+
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry.mu.Lock()
+	pending := len(entry.pending)
+	entry.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("%d polls still pending, want the queue drained", pending)
+	}
+	if got := testutil.ToFloat64(dropped) - before; got != 1 {
+		t.Errorf("counted %v dropped polls, want 1", got)
+	}
+	// The polls between the stuck one and the last were compacted away as
+	// repeats, so the newest one records the open.
+	want := stopT0.Add(time.Duration(maxPollTimeouts+1) * time.Minute)
+	if episode := onlyEpisode(t, pool); !episode.openedAt.Equal(want) {
+		t.Errorf("opened at %v, want %v", episode.openedAt, want)
+	}
+}
+
+// TestRecordOBAMetrics_TimeoutCountedOnlyWithFullBudget: a poll that times
+// out after earlier polls in the same replay used part of its time is not
+// charged for it, and a database that cannot be reached is never counted as
+// a timeout.
+func TestRecordOBAMetrics_TimeoutCountedOnlyWithFullBudget(t *testing.T) {
+	h, _, _ := newCountedHistory(t)
+	agencies := stopAgencies("a")
+	first := stopT0.Add(time.Minute)
+	second := stopT0.Add(2 * time.Minute)
+	unreachable := true
+	h.failPollWrite = func(observedAt time.Time) error {
+		switch {
+		case observedAt.Equal(first) && unreachable:
+			return &net.OpError{Op: "dial", Err: errors.New("connection refused")}
+		case observedAt.Equal(second):
+			return context.DeadlineExceeded
+		}
+		return nil
+	}
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	head := func() pendingPoll {
+		entry.mu.Lock()
+		defer entry.mu.Unlock()
+		if len(entry.pending) == 0 {
+			t.Fatal("queue is empty")
+		}
+		return entry.pending[0]
+	}
+
+	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"a"}, map[string][]string{}), stopT0)
+	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}}), first)
+	for i := 0; i < maxPollTimeouts+1; i++ {
+		h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}}), first)
+	}
+	if poll := head(); !poll.observedAt.Equal(first) || poll.timeouts != 0 {
+		t.Fatalf("head poll at %v with %d timeouts, want the unreachable poll with none", poll.observedAt, poll.timeouts)
+	}
+
+	// The database is back: the first poll commits, then the second, which
+	// is not the head of this replay, times out.
+	unreachable = false
+	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"a"}, map[string][]string{"a": {"2"}}), second)
+	if poll := head(); !poll.observedAt.Equal(second) || poll.timeouts != 0 {
+		t.Fatalf("head poll at %v with %d timeouts, want the second poll with none", poll.observedAt, poll.timeouts)
+	}
+}
+
+func TestTimeoutWriteError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"deadline", fmt.Errorf("insert: %w", context.DeadlineExceeded), true},
+		{"canceled", context.Canceled, false},
+		{"connect error", &pgconn.ConnectError{}, false},
+		{"connection refused", &net.OpError{Op: "dial", Err: errors.New("connection refused")}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := timeoutWriteError(tt.err); got != tt.want {
+				t.Errorf("timeoutWriteError(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestPendingStatic_NewerCommitSupersedesRetry: a retry of an older
+// publication that fails after a newer one committed is not kept again.
+func TestPendingStatic_NewerCommitSupersedesRetry(t *testing.T) {
+	p := newPendingStatic()
+	now := time.Now().UTC()
+	older := testPublication("feed-v1", now)
+	p.keep(older, nil)
+	// The retry of older is in flight while newer commits.
+	p.clear(testServer.ServerKey(), now.Add(time.Minute))
+	p.keep(older, nil)
+	if _, ok := p.get(testServer.ServerKey()); ok {
+		t.Fatal("older publication kept after a newer one committed")
+	}
+	newest := testPublication("feed-v3", now.Add(2*time.Minute))
+	p.keep(newest, nil)
+	if _, ok := p.get(testServer.ServerKey()); !ok {
+		t.Fatal("publication newer than the committed one not kept")
+	}
+}
+
+// TestPendingStatic_RejectedNewerDropsOlder: a rejected publication
+// supersedes an older one still waiting, but not a newer one.
+func TestPendingStatic_RejectedNewerDropsOlder(t *testing.T) {
+	p := newPendingStatic()
+	now := time.Now().UTC()
+	p.keep(testPublication("feed-v1", now), nil)
+	p.drop(testPublication("feed-v2", now.Add(time.Minute)))
+	if _, ok := p.get(testServer.ServerKey()); ok {
+		t.Fatal("older publication still pending after a newer one was rejected")
+	}
+	p.keep(testPublication("feed-v3", now.Add(2*time.Minute)), nil)
+	p.drop(testPublication("feed-v2", now.Add(time.Minute)))
+	if _, ok := p.get(testServer.ServerKey()); !ok {
+		t.Fatal("newer publication dropped when an older one was rejected")
+	}
+}
+
 func TestRetryableWriteError(t *testing.T) {
 	tests := []struct {
 		name string
@@ -303,6 +452,7 @@ func TestRetryableWriteError(t *testing.T) {
 		{"connection exception", &pgconn.PgError{Code: "08006"}, true},
 		{"serialization failure", &pgconn.PgError{Code: "40001"}, true},
 		{"admin shutdown", &pgconn.PgError{Code: "57P01"}, true},
+		{"protocol violation", &pgconn.PgError{Code: "08P01"}, false},
 		{"unique violation", fmt.Errorf("insert: %w", &pgconn.PgError{Code: "23505"}), false},
 		{"check violation", &pgconn.PgError{Code: "23514"}, false},
 		{"our own error", errors.New("empty ID"), false},
