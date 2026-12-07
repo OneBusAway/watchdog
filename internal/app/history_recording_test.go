@@ -20,6 +20,7 @@ import (
 	"watchdog.onebusaway.org/internal/config"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/geo"
+	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/history"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
@@ -384,6 +385,7 @@ func TestReconcileHistoryAtStartup_MixedAndAgencyOnlyBaseURLs(t *testing.T) {
 	// base URL keeps "c", so "d" closes as removed (#438).
 	app := newTestApplication(t)
 	app.HistoryService = history.NewHistoryService(pool, logger, "test", nil)
+	app.InvestigationDB = pool
 	app.ReconcileHistoryAtStartup(ctx, []models.ObaServer{mixed, mixedB, only})
 
 	rows, err := pool.Query(ctx, `
@@ -733,6 +735,7 @@ func TestReconcileUnmatchedStopsAtStartup_FailsOnCancelledContext(t *testing.T) 
 	cfg := config.NewConfig(4000, "testing", nil)
 	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
 	app.HistoryService = history.NewHistoryService(pool, logger, "test", nil)
+	app.InvestigationDB = pool
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -849,5 +852,201 @@ func TestReconcileHistoryAtStartup_RetriesVehicleCloseAfterDatabaseFailure(t *te
 	}
 	if app.historyStartupPending {
 		t.Error("historyStartupPending = true after retry refresh, want false")
+	}
+}
+
+func TestFlushRemovedServerHistory_MixedBaseURLAgencyRemoved(t *testing.T) {
+	for _, bundleCoversB := range []bool{true, false} {
+		name := "covered_takeover"
+		if !bundleCoversB {
+			name = "uncovered_closes"
+		}
+		t.Run(name, func(t *testing.T) {
+			pool := dbtest.NewMigratedPool(t)
+			ctx := context.Background()
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			t0 := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+
+			const baseURL = "https://mixed-flush.example.org"
+			mixed := models.ObaServer{ObaBaseURL: baseURL, ServerName: "Mixed"}
+			mixedB := models.ObaServer{ObaBaseURL: baseURL, ServerName: "Mixed", AgencyID: "b", AgencyName: "Agency b"}
+
+			response := func(agencyIDs []string, unmatched map[string][]string) *metrics.OBAMetrics {
+				r := &metrics.OBAMetrics{CurrentTime: t0.UnixMilli(), Version: 2}
+				r.Data.Entry.AgencyIDs = agencyIDs
+				r.Data.Entry.StopIDsUnmatched = unmatched
+				return r
+			}
+
+			// Both entries initially configured in Watchdog.
+			cfg := config.NewConfig(4000, "testing", []models.ObaServer{mixed, mixedB})
+			app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+
+			// Open stop "1" under server-scoped "a", and stop "2" under agency-scoped "b".
+			app.HistoryService.RecordOBAMetrics(ctx, mixed, []models.ObaServer{{AgencyID: "a", AgencyName: "Agency a"}}, response([]string{"a"}, map[string][]string{"a": {"1"}}), t0)
+			app.HistoryService.RecordOBAMetrics(ctx, mixedB, []models.ObaServer{mixedB}, response([]string{"b"}, map[string][]string{"b": {"2"}}), t0)
+
+			// Seed static data for agency "a".
+			app.GtfsService.StaticStore.Set(models.ServerKey(baseURL, "a"), &models.StaticData{})
+
+			if bundleCoversB {
+				// The server-scoped bundle covers "b": seed "b"'s leftover static key from
+				// when it was configured.
+				app.GtfsService.StaticStore.Set(models.ServerKey(baseURL, "b"), &models.StaticData{})
+				app.GtfsService.RouteAgencyIndex.Replace(mixed.ServerKey(), nil, nil, map[string]string{"a": "Agency a", "b": "Agency b"})
+			} else {
+				// The server-scoped bundle does not cover "b": only agency "a" is present.
+				app.GtfsService.RouteAgencyIndex.Replace(mixed.ServerKey(), nil, nil, map[string]string{"a": "Agency a"})
+			}
+
+			// Remove mixedB (agency "b"), keeping only mixed through the real OnConfigUpdated flow.
+			updated := []models.ObaServer{mixed}
+			cfg.UpdateConfig(updated)
+			app.OnConfigUpdated(ctx, updated)
+
+			rows, err := pool.Query(ctx, `
+				SELECT s.oba_stop_id, e.close_reason
+				FROM unmatched_stop_episode e
+				JOIN reported_stop s ON s.reported_stop_id = e.reported_stop_id`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			reasonByStop := make(map[string]*string)
+			for rows.Next() {
+				var stopID string
+				var reason *string
+				if err := rows.Scan(&stopID, &reason); err != nil {
+					t.Fatal(err)
+				}
+				reasonByStop[stopID] = reason
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+
+			// Stop "1" (agency "a", still covered by server-scoped entry) must remain open.
+			if reason := reasonByStop["1"]; reason != nil {
+				t.Errorf("stop 1 close_reason = %q, want still open", *reason)
+			}
+			if bundleCoversB {
+				// Stop "2" (agency "b", covered by server-scoped bundle) stays open via takeover.
+				if reason := reasonByStop["2"]; reason != nil {
+					t.Errorf("stop 2 close_reason = %q, want still open (takeover)", *reason)
+				}
+			} else {
+				// Stop "2" (agency "b", not covered by server-scoped bundle) closes as agency_removed.
+				if reason := reasonByStop["2"]; reason == nil || *reason != "agency_removed" {
+					t.Errorf("stop 2 close_reason = %v, want agency_removed", reason)
+				}
+			}
+		})
+	}
+}
+
+func TestReconcileHistoryAtStartup_MixedBaseURLAgencyRemoved(t *testing.T) {
+	for _, bundleCoversB := range []bool{true, false} {
+		name := "covered_takeover"
+		if !bundleCoversB {
+			name = "uncovered_closes"
+		}
+		t.Run(name, func(t *testing.T) {
+			pool := dbtest.NewMigratedPool(t)
+			ctx := context.Background()
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			t0 := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+
+			const baseURL = "https://mixed-startup.example.org"
+			mixed := models.ObaServer{ObaBaseURL: baseURL, ServerName: "Mixed"}
+			mixedB := models.ObaServer{ObaBaseURL: baseURL, ServerName: "Mixed", AgencyID: "b", AgencyName: "Agency b"}
+
+			response := func(agencyIDs []string, unmatched map[string][]string) *metrics.OBAMetrics {
+				r := &metrics.OBAMetrics{CurrentTime: t0.UnixMilli(), Version: 2}
+				r.Data.Entry.AgencyIDs = agencyIDs
+				r.Data.Entry.StopIDsUnmatched = unmatched
+				return r
+			}
+
+			hs := history.NewHistoryService(pool, logger, "test", nil)
+			hs.RecordOBAMetrics(ctx, mixed, []models.ObaServer{{AgencyID: "a", AgencyName: "Agency a"}}, response([]string{"a"}, map[string][]string{"a": {"1"}}), t0)
+			hs.RecordOBAMetrics(ctx, mixedB, []models.ObaServer{mixedB}, response([]string{"b"}, map[string][]string{"b": {"2"}}), t0)
+
+			// Startup with only mixed configured (agency "b" was removed while down).
+			// StaticStore is initially empty, reproducing production startup state.
+			cfg := config.NewConfig(4000, "testing", []models.ObaServer{mixed})
+			app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+
+			app.ReconcileHistoryAtStartup(ctx, []models.ObaServer{mixed})
+
+			// Without static data, server-scoped reconciliation is deferred.
+			if !app.historyStartupPending {
+				t.Fatal("historyStartupPending = false after startup with empty StaticStore, want true")
+			}
+
+			queryReasons := func() map[string]*string {
+				rows, err := pool.Query(ctx, `
+					SELECT s.oba_stop_id, e.close_reason
+					FROM unmatched_stop_episode e
+					JOIN reported_stop s ON s.reported_stop_id = e.reported_stop_id`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rows.Close()
+				reasons := make(map[string]*string)
+				for rows.Next() {
+					var stopID string
+					var reason *string
+					if err := rows.Scan(&stopID, &reason); err != nil {
+						t.Fatal(err)
+					}
+					reasons[stopID] = reason
+				}
+				if err := rows.Err(); err != nil {
+					t.Fatal(err)
+				}
+				return reasons
+			}
+
+			// Both episodes must remain open before static data loads.
+			initialReasons := queryReasons()
+			if reason := initialReasons["1"]; reason != nil {
+				t.Fatalf("before static publication: stop 1 close_reason = %q, want open", *reason)
+			}
+			if reason := initialReasons["2"]; reason != nil {
+				t.Fatalf("before static publication: stop 2 close_reason = %q, want open", *reason)
+			}
+
+			// Static bundle arrives for the server-scoped entry.
+			app.GtfsService.StaticStore.Set(models.ServerKey(baseURL, "a"), &models.StaticData{})
+			agencyNames := map[string]string{"a": "Agency a"}
+			if bundleCoversB {
+				app.GtfsService.StaticStore.Set(models.ServerKey(baseURL, "b"), &models.StaticData{})
+				agencyNames["b"] = "Agency b"
+			}
+			app.GtfsService.RouteAgencyIndex.Replace(mixed.ServerKey(), nil, nil, agencyNames)
+
+			// Static version publication hook triggers retry of startup reconciliation.
+			app.GtfsService.VersionObserver(gtfs.StaticVersionPublication{Server: mixed})
+
+			if app.historyStartupPending {
+				t.Error("historyStartupPending = true after static publication, want false")
+			}
+
+			finalReasons := queryReasons()
+			if reason := finalReasons["1"]; reason != nil {
+				t.Errorf("stop 1 close_reason = %q, want still open", *reason)
+			}
+			if bundleCoversB {
+				// Takeover: server-scoped entry still covers "b", so episode stays open.
+				if reason := finalReasons["2"]; reason != nil {
+					t.Errorf("stop 2 close_reason = %q, want still open (takeover)", *reason)
+				}
+			} else {
+				// Departure: "b" is not covered by server-scoped bundle, closes as agency_removed.
+				if reason := finalReasons["2"]; reason == nil || *reason != "agency_removed" {
+					t.Errorf("stop 2 close_reason = %v, want agency_removed", reason)
+				}
+			}
+		})
 	}
 }

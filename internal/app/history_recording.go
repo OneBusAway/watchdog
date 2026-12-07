@@ -2,8 +2,10 @@ package app
 
 import (
 	"context"
+	"strings"
 	"time"
 
+	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/metrics"
@@ -115,9 +117,14 @@ func (app *Application) refreshHistory(ctx context.Context, servers []models.Oba
 // episodes that no configured entry records any more as agency_removed, and
 // drops them from history's memory: a whole server when its base URL is gone,
 // the same way the startup pass closes a server removed while Watchdog was
-// down (#475), and the removed agencies of a base URL that only agency-mode
-// entries still configure. A server-scoped entry records every agency OBA
-// reports, so its base URL keeps all of them.
+// down (#475), and the removed agencies of a base URL.
+//
+// When an agency-scoped entry is removed from a base URL that retains a
+// server-scoped entry, the server-scoped entry takes over any agency still
+// covered by its static bundle, leaving its episodes open. An agency that is
+// neither configured nor covered by the server-scoped bundle closes as
+// agency_removed (#592). If the server-scoped static data is not yet loaded,
+// the agency flush is skipped so episodes are not retired prematurely.
 //
 // It also closes the open vehicle-anomaly episodes that no configured entry
 // keeps any more, so a server that left the configuration, or a feed that did,
@@ -127,13 +134,13 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 		return true
 	}
 	configuredURLs := make(map[string]bool, len(servers))
-	serverScopedURLs := make(map[string]bool)
+	serverScopedServers := make(map[string]models.ObaServer)
 	configuredAgencies := make(map[string]map[string]bool)
 	for _, server := range servers {
 		baseURL := utils.SanitizeServerURL(server.ObaBaseURL)
 		configuredURLs[baseURL] = true
 		if server.IsServerScoped() {
-			serverScopedURLs[baseURL] = true
+			serverScopedServers[baseURL] = server
 			continue
 		}
 		if configuredAgencies[baseURL] == nil {
@@ -142,14 +149,31 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 		configuredAgencies[baseURL][server.AgencyID] = true
 	}
 	for _, baseURL := range app.HistoryService.TrackedServerURLs() {
-		if serverScopedURLs[baseURL] {
+		if !configuredURLs[baseURL] {
+			app.HistoryService.CloseServer(ctx, baseURL)
 			continue
 		}
-		if configuredURLs[baseURL] {
-			app.HistoryService.FlushAgencies(ctx, baseURL, configuredAgencies[baseURL])
-		} else {
-			app.HistoryService.CloseServer(ctx, baseURL)
+
+		// When a server-scoped entry is present on this base URL, include its
+		// static agencies in the keep set so its agencies are not retired.
+		// If an agency-scoped entry on the same base URL is removed, it is
+		// omitted from keep and closes as agency_removed (#592).
+		keep := make(map[string]bool)
+		for agencyID := range configuredAgencies[baseURL] {
+			keep[agencyID] = true
 		}
+		if _, hasServerScoped := serverScopedServers[baseURL]; hasServerScoped {
+			staticAgencies, hasStatic := app.serverScopedAgencies(baseURL)
+			if hasStatic {
+				for agencyID := range staticAgencies {
+					keep[agencyID] = true
+				}
+			} else {
+				continue
+			}
+		}
+
+		app.HistoryService.FlushAgencies(ctx, baseURL, keep)
 	}
 
 	app.HistoryService.ReconcileRemovedServers(ctx, servers)
@@ -189,34 +213,58 @@ func (app *Application) ReconcileHistoryAtStartup(ctx context.Context, servers [
 }
 
 // reconcileUnmatchedEpisodesAtStartup reports whether every load and close
-// succeeded.
+// succeeded. For base URLs with a server-scoped entry, it resolves the
+// static agencies so the server-scoped entry takes over agencies still
+// covered by its bundle, closing any omitted agencies as agency_removed (#592).
+// If a server-scoped entry's static bundle has not yet loaded, reconciliation
+// for that URL is deferred and marked pending (returning false) so a later
+// pass retries once static data publishes.
 func (app *Application) reconcileUnmatchedEpisodesAtStartup(ctx context.Context, servers []models.ObaServer) bool {
 	configuredAgencies := make(map[string]map[string]bool)
 	serverByURL := make(map[string]models.ObaServer)
-	serverScopedURLs := make(map[string]bool)
-	for _, server := range servers {
-		if server.IsServerScoped() {
-			serverScopedURLs[utils.SanitizeServerURL(server.ObaBaseURL)] = true
-		}
-	}
+	serverScopedServers := make(map[string]models.ObaServer)
+	allURLs := make(map[string]bool)
 	for _, server := range servers {
 		baseURL := utils.SanitizeServerURL(server.ObaBaseURL)
-		// One base URL can carry both a server-scoped entry and agency-mode
-		// entries; the server-scoped entry records every agency OBA reports,
-		// so its agencies must never be closed as removed. flushRemovedServer-
-		// History guards the same case with its serverScopedURLs set.
-		if baseURL == "" || server.IsServerScoped() || serverScopedURLs[baseURL] {
+		if baseURL == "" {
 			continue
 		}
-		if configuredAgencies[baseURL] == nil {
-			configuredAgencies[baseURL] = make(map[string]bool)
+		allURLs[baseURL] = true
+		if server.IsServerScoped() {
+			serverScopedServers[baseURL] = server
+		} else {
+			if configuredAgencies[baseURL] == nil {
+				configuredAgencies[baseURL] = make(map[string]bool)
+			}
+			configuredAgencies[baseURL][server.AgencyID] = true
 		}
-		configuredAgencies[baseURL][server.AgencyID] = true
-		serverByURL[baseURL] = server
+		if _, exists := serverByURL[baseURL]; !exists {
+			serverByURL[baseURL] = server
+		}
 	}
 	ok := true
-	for baseURL, keep := range configuredAgencies {
-		if !app.HistoryService.ReconcileConfiguredAgencies(ctx, serverByURL[baseURL], keep) {
+	for baseURL := range allURLs {
+		keep := configuredAgencies[baseURL]
+		if keep == nil {
+			keep = make(map[string]bool)
+		}
+		sServer, hasServerScoped := serverScopedServers[baseURL]
+		representative := serverByURL[baseURL]
+		if hasServerScoped {
+			representative = sServer
+			staticAgencies, hasStatic := app.serverScopedAgencies(baseURL)
+			if hasStatic {
+				for agencyID := range staticAgencies {
+					keep[agencyID] = true
+				}
+			} else if app.hasOpenUnmatchedEpisodes(ctx, baseURL) {
+				ok = false
+				continue
+			} else if len(configuredAgencies[baseURL]) == 0 {
+				continue
+			}
+		}
+		if !app.HistoryService.ReconcileConfiguredAgencies(ctx, representative, keep) {
 			ok = false
 		}
 	}
@@ -225,6 +273,80 @@ func (app *Application) reconcileUnmatchedEpisodesAtStartup(ctx context.Context,
 		ok = false
 	}
 	return ok
+}
+
+// serverScopedAgencies returns the agencies present in the static store for a
+// server-scoped base URL.
+func (app *Application) serverScopedAgencies(baseURL string) (map[string]bool, bool) {
+	if app.GtfsService == nil || app.GtfsService.StaticStore == nil {
+		return nil, false
+	}
+	prefix := models.ServerKeyPrefix(baseURL)
+	agencies := make(map[string]bool)
+	app.GtfsService.StaticStore.Range(func(serverKey string, _ *models.StaticData) bool {
+		if strings.HasPrefix(serverKey, prefix) {
+			agencyID := strings.TrimPrefix(serverKey, prefix)
+			if agencyID != "" {
+				agencies[agencyID] = true
+			}
+		}
+		return true
+	})
+	if len(agencies) == 0 {
+		return nil, false
+	}
+	return agencies, true
+}
+
+// hasOpenUnmatchedEpisodes reports whether any open unmatched-stop or
+// unmatched-trip episodes exist in the database for the given base URL.
+func (app *Application) hasOpenUnmatchedEpisodes(ctx context.Context, baseURL string) bool {
+	if app.InvestigationDB == nil {
+		return false
+	}
+	q := dbgen.New(app.InvestigationDB)
+	stops, err := q.ListOpenUnmatchedStopEpisodesForServer(ctx, baseURL)
+	if err != nil {
+		return true
+	}
+	if len(stops) > 0 {
+		return true
+	}
+	trips, err := q.ListOpenUnmatchedTripEpisodesForServer(ctx, baseURL)
+	if err != nil {
+		return true
+	}
+	return len(trips) > 0
+}
+
+// onStaticPublicationReconcileHistory retries startup reconciliation for a
+// server-scoped entry when its static bundle publishes, closing any departed
+// agency episodes that were pending static resolution (#592).
+func (app *Application) onStaticPublicationReconcileHistory(server models.ObaServer) {
+	if app.HistoryService == nil || app.InvestigationDB == nil {
+		return
+	}
+	app.collectMu.Lock()
+	defer app.collectMu.Unlock()
+	if !app.historyStartupPending {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), historyFlushTimeout)
+	defer cancel()
+
+	var servers []models.ObaServer
+	if app.ConfigService != nil && app.ConfigService.Config != nil {
+		config := app.ConfigService.Config
+		config.Mu.RLock()
+		servers = config.Servers
+		config.Mu.RUnlock()
+	} else {
+		servers = []models.ObaServer{server}
+	}
+
+	if app.reconcileUnmatchedEpisodesAtStartup(ctx, servers) {
+		app.historyStartupPending = false
+	}
 }
 
 // FlushHistory waits for an in-flight collection cycle to finish, then saves
