@@ -177,7 +177,25 @@ func (x *staticStopIndex) stops(serverKey string) map[string]remoteGtfs.Stop {
 // linkOpenedEpisodeMetadata is trigger 1: link a newly opened episode to the
 // newest metadata row of its stop when the facts are unchanged, otherwise to
 // a row for the current static version.
-func linkOpenedEpisodeMetadata(ctx context.Context, q *dbgen.Queries, versionID int64, episode *openEpisode, stop remoteGtfs.Stop, found bool) error {
+type preparedStop struct {
+	stop  remoteGtfs.Stop
+	facts stopFacts
+}
+
+// prepare resolves the static facts for a stop lookup when the in-memory
+// snapshots still match version.
+func (x *staticStopIndex) prepare(version staticVersion, agencyID, stopID string) (preparedStop, bool) {
+	if !x.matches(version, agencyID) {
+		return preparedStop{}, false
+	}
+	stop, found := x.lookup(agencyID, stopID)
+	return preparedStop{
+		stop:  stop,
+		facts: stopFactsFor(stop, found),
+	}, true
+}
+
+func linkOpenedEpisodeMetadata(ctx context.Context, q *dbgen.Queries, versionID int64, episode *openEpisode, stop remoteGtfs.Stop, found bool, schemeEnsured *bool) error {
 	facts := stopFactsFor(stop, found)
 	metadataID := int64(0)
 	newest, err := q.GetNewestStopMetadataForStop(ctx, episode.reportedID)
@@ -185,7 +203,7 @@ func linkOpenedEpisodeMetadata(ctx context.Context, q *dbgen.Queries, versionID 
 	case err == nil && stopFactsFromRow(newest.StopMetadataVersion).equal(facts):
 		metadataID = newest.StopMetadataVersion.StopMetadataVersionID
 	case err == nil || errors.Is(err, pgx.ErrNoRows):
-		metadataID, err = insertStopMetadata(ctx, q, versionID, episode, facts, stop)
+		metadataID, err = insertStopMetadata(ctx, q, versionID, episode, facts, stop, schemeEnsured)
 		if err != nil {
 			return err
 		}
@@ -195,10 +213,30 @@ func linkOpenedEpisodeMetadata(ctx context.Context, q *dbgen.Queries, versionID 
 	return linkEpisodeMetadata(ctx, q, episode, metadataID)
 }
 
+// recordStopMetadataFacts is trigger 2 for one open unmatched-stop episode
+// whose static facts were resolved outside the write transaction.
+func recordStopMetadataFacts(ctx context.Context, q *dbgen.Queries, versionID int64, episode *openEpisode, stopID string, prepared preparedStop, schemeEnsured *bool) error {
+	newest, err := q.GetNewestLinkedStopMetadata(ctx, episode.episodeID)
+	if err == nil && stopFactsFromRow(newest.StopMetadataVersion).equal(prepared.facts) {
+		return nil
+	}
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("newest linked metadata for stop %q: %w", stopID, err)
+	}
+	metadataID, err := insertStopMetadata(ctx, q, versionID, episode, prepared.facts, prepared.stop, schemeEnsured)
+	if err != nil {
+		return fmt.Errorf("metadata for stop %q: %w", stopID, err)
+	}
+	if err := linkEpisodeMetadata(ctx, q, episode, metadataID); err != nil {
+		return fmt.Errorf("link metadata for stop %q: %w", stopID, err)
+	}
+	return nil
+}
+
 // insertStopMetadata returns the stop's metadata row for versionID, inserting
 // it when it does not exist yet. A newly inserted found row gets its cluster
 // assignment.
-func insertStopMetadata(ctx context.Context, q *dbgen.Queries, versionID int64, episode *openEpisode, facts stopFacts, stop remoteGtfs.Stop) (int64, error) {
+func insertStopMetadata(ctx context.Context, q *dbgen.Queries, versionID int64, episode *openEpisode, facts stopFacts, stop remoteGtfs.Stop, schemeEnsured *bool) (int64, error) {
 	row, err := q.InsertStopMetadataVersion(ctx, dbgen.InsertStopMetadataVersionParams{
 		GtfsStaticVersionID: versionID,
 		AgencyID:            episode.agencyID,
@@ -214,7 +252,7 @@ func insertStopMetadata(ctx context.Context, q *dbgen.Queries, versionID int64, 
 		return 0, fmt.Errorf("insert stop metadata: %w", err)
 	}
 	if row.Created && facts.found {
-		if err := recordClusterAssignment(ctx, q, row.StopMetadataVersionID, stop); err != nil {
+		if err := recordClusterAssignment(ctx, q, row.StopMetadataVersionID, stop, schemeEnsured); err != nil {
 			return 0, err
 		}
 	}
@@ -235,15 +273,20 @@ func linkEpisodeMetadata(ctx context.Context, q *dbgen.Queries, episode *openEpi
 
 // recordClusterAssignment assigns a stop's metadata row to its S2 cell and
 // root station. A stop geo.GetClusterID cannot place gets no assignment.
-func recordClusterAssignment(ctx context.Context, q *dbgen.Queries, metadataID int64, stop remoteGtfs.Stop) error {
+func recordClusterAssignment(ctx context.Context, q *dbgen.Queries, metadataID int64, stop remoteGtfs.Stop, schemeEnsured *bool) error {
 	cluster, ok := geo.GetClusterID(stop)
 	if !ok {
 		return nil
 	}
-	// The scheme is inserted at startup; inserting it here as well keeps
-	// assignments working if that startup write failed.
-	if err := ensureClusterScheme(ctx, q); err != nil {
-		return err
+	if schemeEnsured == nil || !*schemeEnsured {
+		// The scheme is inserted at startup; inserting it here as well keeps
+		// assignments working if that startup write failed.
+		if err := ensureClusterScheme(ctx, q); err != nil {
+			return err
+		}
+		if schemeEnsured != nil {
+			*schemeEnsured = true
+		}
 	}
 	if err := q.UpsertS2Cell(ctx, dbgen.UpsertS2CellParams{
 		SchemeVersion:   clusterSchemeVersion,

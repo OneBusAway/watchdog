@@ -1372,3 +1372,61 @@ func TestRecordOBAMetrics_SaveWithoutTimeMovementKeepsCacheLoaded(t *testing.T) 
 		t.Fatal("entry.loaded = false after SaveUnmatchedStopLastReported with no time movement; want true")
 	}
 }
+
+func TestRecordStaticVersion_BatchesLargeOpenEpisodeBacklog(t *testing.T) {
+	h, pool, counter := newCountedHistory(t)
+	const stopCount = unmatchedMetadataBatchSize + 10
+	const tripCount = 5
+
+	stopIDs := make([]string, 0, stopCount)
+	staticStops := make([]remoteGtfs.Stop, 0, stopCount)
+	for i := 1; i <= stopCount; i++ {
+		id := fmt.Sprintf("s%02d", i)
+		stopIDs = append(stopIDs, id)
+		staticStops = append(staticStops, testStop(id, "Stop "+id, nil))
+	}
+	tripIDs := make([]string, 0, tripCount)
+	trips := make(map[string]gtfs.TripInfo, tripCount)
+	for i := 1; i <= tripCount; i++ {
+		id := fmt.Sprintf("t%02d", i)
+		tripIDs = append(tripIDs, id)
+		trips[id] = gtfs.TripInfo{RouteID: "r1", ServiceID: "svc", BlockID: "blk"}
+	}
+
+	response := stopsResponse([]string{"a"}, map[string][]string{"a": stopIDs})
+	response.Data.Entry.RealtimeTripIDsUnmatched = map[string][]string{"a": tripIDs}
+	response.Data.Entry.RealtimeTripCountsUnmatched = map[string]int{"a": len(tripIDs)}
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), response, stopT0)
+
+	store := gtfs.NewStaticStore()
+	v1 := withStaticVersion(t, h, pool, store, stopT0.Add(time.Minute), staticStops...)
+	withTrips(h, agencyATrips(trips))
+	counter.reset()
+
+	h.recordMetadataForVersion(ctx, stopServer, v1)
+
+	if got := counter.count("BEGIN"); got != 2 {
+		t.Errorf("BEGIN count = %d, want 2 batches for %d episodes", got, stopCount+tripCount)
+	}
+	if got := counter.count("INSERT INTO cluster_scheme"); got != 2 {
+		t.Errorf("cluster_scheme inserts = %d, want 1 per batch tx", got)
+	}
+	if got := count(t, pool, "unmatched_stop_episode_metadata"); got != stopCount {
+		t.Errorf("unmatched_stop_episode_metadata rows = %d, want %d", got, stopCount)
+	}
+	if got := count(t, pool, "unmatched_trip_episode_metadata"); got != tripCount {
+		t.Errorf("unmatched_trip_episode_metadata rows = %d, want %d", got, tripCount)
+	}
+	if got := count(t, pool, "stop_cluster_assignment"); got != stopCount {
+		t.Errorf("stop_cluster_assignment rows = %d, want %d", got, stopCount)
+	}
+
+	// Changing the stored snapshot without updating the recorded version's
+	// snapshot pointer makes every lookup mismatch and skips opening a tx.
+	store.Set(models.ServerKey(stopServer.ObaBaseURL, "a"), &models.StaticData{})
+	counter.reset()
+	h.recordMetadataForVersion(ctx, stopServer, v1)
+	if got := counter.count("BEGIN"); got != 0 {
+		t.Errorf("BEGIN count after snapshot mismatch = %d, want 0", got)
+	}
+}
