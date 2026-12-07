@@ -737,6 +737,8 @@ func TestListUnmatchedTripEpisodes_Filter_close_reason(t *testing.T) {
 	tr.episode(t, tripEpisodesNow.Add(-time.Hour), time.Time{})
 	router, _ := newTripEpisodeListRouter(t, pool)
 	wantTripEpisodeIDs(t, router, tripEpisodesPath+"?close_reason=not_reported", closed)
+	// Trip episodes close with the agency-disappearance reasons too.
+	wantTripEpisodeIDs(t, router, tripEpisodesPath+"?close_reason=agency_removed")
 	wantInvalidParam(t, doGet(t, router, tripEpisodesPath+"?close_reason=fresh_source_timestamp", nil), "close_reason")
 }
 
