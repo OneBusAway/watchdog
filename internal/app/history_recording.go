@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"watchdog.onebusaway.org/internal/db/dbgen"
@@ -10,6 +9,7 @@ import (
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
+	"watchdog.onebusaway.org/internal/report"
 	"watchdog.onebusaway.org/internal/utils"
 )
 
@@ -148,6 +148,7 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 		}
 		configuredAgencies[baseURL][server.AgencyID] = true
 	}
+	ok := true
 	for _, baseURL := range app.HistoryService.TrackedServerURLs() {
 		if !configuredURLs[baseURL] {
 			app.HistoryService.CloseServer(ctx, baseURL)
@@ -162,13 +163,19 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 		for agencyID := range configuredAgencies[baseURL] {
 			keep[agencyID] = true
 		}
-		if _, hasServerScoped := serverScopedServers[baseURL]; hasServerScoped {
-			staticAgencies, hasStatic := app.serverScopedAgencies(baseURL)
+		if sServer, hasServerScoped := serverScopedServers[baseURL]; hasServerScoped {
+			isConfigured := func(id string) bool {
+				return configuredAgencies[baseURL] != nil && configuredAgencies[baseURL][id]
+			}
+			staticAgencies, hasStatic := app.serverScopedAgencies(sServer, isConfigured)
 			if hasStatic {
 				for agencyID := range staticAgencies {
 					keep[agencyID] = true
 				}
 			} else {
+				if app.hasOpenUnmatchedEpisodes(ctx, sServer) {
+					ok = false
+				}
 				continue
 			}
 		}
@@ -176,13 +183,18 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 		app.HistoryService.FlushAgencies(ctx, baseURL, keep)
 	}
 
-	app.HistoryService.ReconcileRemovedServers(ctx, servers)
+	if !app.HistoryService.ReconcileRemovedServers(ctx, servers) {
+		ok = false
+	}
 
 	// Vehicle-anomaly episodes close the same way, against a synthetic
 	// response of the feed that left, with the explicit reason of a server or
 	// feed that left the configuration. Each server is bounded by its own
 	// write timeout inside CloseOpenVehicleEpisodes (#466).
-	return app.reconcileVehicleEpisodes(ctx, servers)
+	if !app.reconcileVehicleEpisodes(ctx, servers) {
+		ok = false
+	}
+	return ok
 }
 
 func (app *Application) reconcileVehicleEpisodes(ctx context.Context, servers []models.ObaServer) bool {
@@ -252,12 +264,15 @@ func (app *Application) reconcileUnmatchedEpisodesAtStartup(ctx context.Context,
 		representative := serverByURL[baseURL]
 		if hasServerScoped {
 			representative = sServer
-			staticAgencies, hasStatic := app.serverScopedAgencies(baseURL)
+			isConfigured := func(id string) bool {
+				return configuredAgencies[baseURL] != nil && configuredAgencies[baseURL][id]
+			}
+			staticAgencies, hasStatic := app.serverScopedAgencies(sServer, isConfigured)
 			if hasStatic {
 				for agencyID := range staticAgencies {
 					keep[agencyID] = true
 				}
-			} else if app.hasOpenUnmatchedEpisodes(ctx, baseURL) {
+			} else if app.hasOpenUnmatchedEpisodes(ctx, sServer) {
 				ok = false
 				continue
 			} else if len(configuredAgencies[baseURL]) == 0 {
@@ -275,38 +290,62 @@ func (app *Application) reconcileUnmatchedEpisodesAtStartup(ctx context.Context,
 	return ok
 }
 
-// serverScopedAgencies returns the agencies present in the static store for a
-// server-scoped base URL.
-func (app *Application) serverScopedAgencies(baseURL string) (map[string]bool, bool) {
-	if app.GtfsService == nil || app.GtfsService.StaticStore == nil {
+// serverScopedAgencies returns the agencies declared by the server-scoped
+// bundle for server, excluding agencies that have their own configured agency
+// entry in isConfiguredAgency. It returns (nil, false) when the server-scoped
+// bundle has not yet published or is unavailable (#592).
+func (app *Application) serverScopedAgencies(server models.ObaServer, isConfiguredAgency func(string) bool) (map[string]bool, bool) {
+	if app.GtfsService == nil || app.GtfsService.RouteAgencyIndex == nil || app.GtfsService.StaticStore == nil {
 		return nil, false
 	}
-	prefix := models.ServerKeyPrefix(baseURL)
-	agencies := make(map[string]bool)
-	app.GtfsService.StaticStore.Range(func(serverKey string, _ *models.StaticData) bool {
-		if strings.HasPrefix(serverKey, prefix) {
-			agencyID := strings.TrimPrefix(serverKey, prefix)
-			if agencyID != "" {
-				agencies[agencyID] = true
+	serverKey := server.ServerKey()
+	if !app.GtfsService.RouteAgencyIndex.Has(serverKey) {
+		return nil, false
+	}
+	declared := app.GtfsService.RouteAgencyIndex.AgencyNames(serverKey)
+	agencies := make(map[string]bool, len(declared))
+	for agencyID := range declared {
+		if agencyID == "" {
+			continue
+		}
+		// Skip keys that belong to a configured agency entry on the same base URL.
+		if isConfiguredAgency != nil {
+			if isConfiguredAgency(agencyID) {
+				continue
+			}
+		} else {
+			key := models.ServerKey(server.ObaBaseURL, agencyID)
+			if app.GtfsService.StaticStore.IsConfiguredAgencyEntry(key) {
+				continue
 			}
 		}
-		return true
-	})
-	if len(agencies) == 0 {
-		return nil, false
+		key := models.ServerKey(server.ObaBaseURL, agencyID)
+		if _, ok := app.GtfsService.StaticStore.Get(key); ok {
+			agencies[agencyID] = true
+		}
 	}
 	return agencies, true
 }
 
 // hasOpenUnmatchedEpisodes reports whether any open unmatched-stop or
-// unmatched-trip episodes exist in the database for the given base URL.
-func (app *Application) hasOpenUnmatchedEpisodes(ctx context.Context, baseURL string) bool {
+// unmatched-trip episodes exist in the database for the given server.
+// If the database query fails, it treats the server as having open episodes
+// so history is not prematurely retired, and reports the error to Sentry (#592).
+func (app *Application) hasOpenUnmatchedEpisodes(ctx context.Context, server models.ObaServer) bool {
 	if app.InvestigationDB == nil {
 		return false
 	}
+	baseURL := utils.SanitizeServerURL(server.ObaBaseURL)
 	q := dbgen.New(app.InvestigationDB)
 	stops, err := q.ListOpenUnmatchedStopEpisodesForServer(ctx, baseURL)
 	if err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("Failed to list open unmatched-stop episodes for server",
+				"server_name", server.ServerName, "error", err)
+		}
+		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
+			Tags: map[string]string{"server_name": server.ServerName},
+		})
 		return true
 	}
 	if len(stops) > 0 {
@@ -314,6 +353,13 @@ func (app *Application) hasOpenUnmatchedEpisodes(ctx context.Context, baseURL st
 	}
 	trips, err := q.ListOpenUnmatchedTripEpisodesForServer(ctx, baseURL)
 	if err != nil {
+		if app.Logger != nil {
+			app.Logger.Error("Failed to list open unmatched-trip episodes for server",
+				"server_name", server.ServerName, "error", err)
+		}
+		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
+			Tags: map[string]string{"server_name": server.ServerName},
+		})
 		return true
 	}
 	return len(trips) > 0
