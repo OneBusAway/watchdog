@@ -401,16 +401,17 @@ func (h *HistoryService) ReplacedStaticHash(ctx context.Context, server models.O
 	if h == nil || h.pool == nil || len(server.GtfsStaticFeeds) != 1 {
 		return ""
 	}
-	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	queryCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
-	replaced, err := dbgen.New(h.pool).GetReplacedStaticContentHash(ctx, dbgen.GetReplacedStaticContentHashParams{
+	replaced, err := dbgen.New(h.pool).GetReplacedStaticContentHash(queryCtx, dbgen.GetReplacedStaticContentHashParams{
 		NormalizedBaseUrl:   utils.SanitizeServerURL(server.ObaBaseURL),
 		NormalizedSourceUrl: utils.SanitizeServerURL(server.GtfsStaticFeeds[0]),
 		ContentSha256:       hash,
 		ExternalAgencyID:    server.AgencyID,
 	})
 	if err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) {
+		// A canceled campaign (shutdown or a config change) is not a failure.
+		if !errors.Is(err, pgx.ErrNoRows) && ctx.Err() == nil {
 			reportWriteFailure(h.logger, staticVersionStep, publicationTags(server), fmt.Errorf("read replaced static version: %w", err))
 		}
 		return ""

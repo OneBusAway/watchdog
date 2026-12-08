@@ -479,14 +479,13 @@ func TestStaticVersion_ServerScopedReuse(t *testing.T) {
 	}
 }
 
-// A slow write for an older publication must not replace the version a
-// newer publication already made current.
 // After a restart, the recorded versions say which bundle the current one
 // replaced, whether the current one is already recorded or the feed changed
 // while Watchdog was down. Each entry follows its own versions.
 func TestReplacedStaticHash(t *testing.T) {
 	ctx := context.Background()
-	h := NewHistoryService(newMigratedPool(t), discardLogger(), "test", nil)
+	logger, logs := bufferLogger()
+	h := NewHistoryService(newMigratedPool(t), logger, "test", nil)
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	serverScoped, agencyOne := testServer, agencyServer("1")
 	serverScoped.GtfsStaticFeeds = []string{testFeedURL}
@@ -519,8 +518,18 @@ func TestReplacedStaticHash(t *testing.T) {
 			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
 		}
 	}
+
+	// Shutdown or a config change cancels the campaign, which is not a failure.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got := h.ReplacedStaticHash(canceled, serverScoped, hashOf("B")); got != "" {
+		t.Errorf("canceled: got %q, want none", got)
+	}
+	noWriteFailures(t, logs)
 }
 
+// A slow write for an older publication must not replace the version a
+// newer publication already made current.
 func TestStaticVersion_OlderPublicationDoesNotReplaceNewer(t *testing.T) {
 	pool := newMigratedPool(t)
 	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
