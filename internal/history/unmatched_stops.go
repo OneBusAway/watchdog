@@ -318,10 +318,20 @@ func recordClusterAssignment(ctx context.Context, q *dbgen.Queries, metadataID i
 // rootStationName returns the stop_name of the station stationID in the
 // stop's parent_station chain, or nil when it is not there.
 func rootStationName(stop remoteGtfs.Stop, stationID string) *string {
-	for s := &stop; s != nil; s = s.Parent {
-		if s.Id == stationID {
-			name := cleanText(s.Name)
+	slow, fast := &stop, &stop
+	for slow != nil {
+		if slow.Id == stationID {
+			name := cleanText(slow.Name)
 			return &name
+		}
+		slow = slow.Parent
+		if fast != nil && fast.Parent != nil {
+			fast = fast.Parent.Parent
+		} else {
+			fast = nil
+		}
+		if fast != nil && fast == slow {
+			return nil
 		}
 	}
 	return nil

@@ -1465,3 +1465,57 @@ func TestRecordStaticVersion_BatchesLargeOpenEpisodeBacklog(t *testing.T) {
 		t.Errorf("begin count after snapshot mismatch = %d, want 0", got)
 	}
 }
+
+func TestRootStationName_CycleGuard(t *testing.T) {
+	a := remoteGtfs.Stop{Id: "a", Name: "A"}
+	b := remoteGtfs.Stop{Id: "b", Name: "B", Parent: &a}
+	a.Parent = &b
+	if got := rootStationName(a, "missing-station"); got != nil {
+		t.Fatalf("rootStationName on cycle = %v, want nil", *got)
+	}
+}
+
+func TestRecordOBAMetrics_ClustersStationPlatformAndBoardingArea(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	station := remoteGtfs.Stop{Id: "S1", Name: "Central Station", Type: remoteGtfs.StopType_Station}
+	platform := remoteGtfs.Stop{
+		Id:        "P1",
+		Name:      "Platform 1",
+		Type:      remoteGtfs.StopType_Platform,
+		Latitude:  floatPtr(47.6),
+		Longitude: floatPtr(-122.3),
+		Parent:    &station,
+	}
+	boarding := remoteGtfs.Stop{
+		Id:        "B1",
+		Name:      "Boarding Area 1",
+		Type:      remoteGtfs.StopType_BoardingArea,
+		Latitude:  floatPtr(47.6),
+		Longitude: floatPtr(-122.3),
+		Parent:    &platform,
+	}
+	withStaticVersion(t, h, pool, gtfs.NewStaticStore(), stopT0.Add(-time.Hour), station, platform, boarding)
+
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), stopsResponse([]string{"a"}, map[string][]string{"a": {"P1", "B1"}}), stopT0)
+
+	if got := count(t, pool, "stop_cluster_assignment"); got != 2 {
+		t.Fatalf("stop_cluster_assignment rows = %d, want 2 (platform + boarding area)", got)
+	}
+	rows, err := pool.Query(ctx, `SELECT root_station_id, root_station_name FROM stop_cluster_assignment`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var stationID, stationName *string
+		if err := rows.Scan(&stationID, &stationName); err != nil {
+			t.Fatal(err)
+		}
+		if stationID == nil || *stationID != "S1" || stationName == nil || *stationName != "Central Station" {
+			t.Errorf("root station = (%v, %v), want (S1, Central Station)", stationID, stationName)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+}

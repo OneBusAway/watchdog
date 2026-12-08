@@ -1,6 +1,8 @@
 package geo
 
 import (
+	"archive/zip"
+	"bytes"
 	"math"
 	"testing"
 
@@ -275,5 +277,149 @@ func TestGetClusterID_InvalidCoordinates(t *testing.T) {
 				t.Fatalf("expected stop with invalid coordinates (%v, %v) to be rejected", tc.lat, tc.lon)
 			}
 		})
+	}
+}
+
+func TestGetClusterID_StopTypePlatformAndBoardingArea(t *testing.T) {
+	station := remoteGtfs.Stop{Id: "station-platform", Type: remoteGtfs.StopType_Station}
+	platform := remoteGtfs.Stop{
+		Id:        "platform-child",
+		Type:      remoteGtfs.StopType_Platform,
+		Parent:    &station,
+		Latitude:  floatPtr(testLat),
+		Longitude: floatPtr(testLon),
+	}
+
+	cluster, ok := getClusterID(platform)
+	if !ok {
+		t.Fatal("expected valid cluster for StopType_Platform with station parent")
+	}
+	if cluster.StationID != station.Id {
+		t.Fatalf("platform StationID = %q, want %q", cluster.StationID, station.Id)
+	}
+
+	danglingPlatform := remoteGtfs.Stop{
+		Id:        "platform-no-parent",
+		Type:      remoteGtfs.StopType_Platform,
+		Latitude:  floatPtr(testLat),
+		Longitude: floatPtr(testLon),
+	}
+	danglingCluster, ok := getClusterID(danglingPlatform)
+	if !ok || danglingCluster.StationID != NoStationID {
+		t.Fatalf("StopType_Platform without parent = (%+v, %v), want valid cluster with %q", danglingCluster, ok, NoStationID)
+	}
+
+	boardingUnderStationPlatform := remoteGtfs.Stop{
+		Id:        "boarding-under-platform",
+		Type:      remoteGtfs.StopType_BoardingArea,
+		Parent:    &platform,
+		Latitude:  floatPtr(testLat),
+		Longitude: floatPtr(testLon),
+	}
+	boardingCluster, ok := getClusterID(boardingUnderStationPlatform)
+	if !ok || boardingCluster.StationID != station.Id {
+		t.Fatalf("BoardingArea under StopType_Platform = (%+v, %v), want valid cluster with %q", boardingCluster, ok, station.Id)
+	}
+
+	boardingUnderPlatformNoGrandparent := remoteGtfs.Stop{
+		Id:        "boarding-no-grandparent",
+		Type:      remoteGtfs.StopType_BoardingArea,
+		Parent:    &danglingPlatform,
+		Latitude:  floatPtr(testLat),
+		Longitude: floatPtr(testLon),
+	}
+	noGrandparentCluster, ok := getClusterID(boardingUnderPlatformNoGrandparent)
+	if !ok || noGrandparentCluster.StationID != NoStationID {
+		t.Fatalf("BoardingArea under StopType_Platform without grandparent = (%+v, %v), want %q", noGrandparentCluster, ok, NoStationID)
+	}
+
+	if _, ok := getClusterID(remoteGtfs.Stop{
+		Id:        "malformed-platform-child",
+		Type:      remoteGtfs.StopType_Platform,
+		Parent:    &danglingPlatform,
+		Latitude:  floatPtr(testLat),
+		Longitude: floatPtr(testLon),
+	}); ok {
+		t.Fatal("expected StopType_Platform whose parent is not a station to be rejected")
+	}
+
+	cycleA := remoteGtfs.Stop{Id: "cycle-a", Type: remoteGtfs.StopType_Platform, Latitude: floatPtr(testLat), Longitude: floatPtr(testLon)}
+	cycleB := remoteGtfs.Stop{Id: "cycle-b", Type: remoteGtfs.StopType_Platform, Parent: &cycleA, Latitude: floatPtr(testLat), Longitude: floatPtr(testLon)}
+	cycleA.Parent = &cycleB
+	if _, ok := getClusterID(cycleA); ok {
+		t.Fatal("expected cyclic parent_station hierarchy to be rejected without hanging")
+	}
+}
+
+func TestGetClusterID_ParsedGTFSStationHierarchy(t *testing.T) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	files := map[string]string{
+		"agency.txt":   "agency_id,agency_name,agency_url,agency_timezone\nA,Agency A,https://a.example,UTC\n",
+		"routes.txt":   "route_id,agency_id,route_short_name,route_type\nR1,A,1,3\n",
+		"calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nWK,1,1,1,1,1,1,1,20260101,20261231\n",
+		"trips.txt":    "route_id,service_id,trip_id\nR1,WK,T1\n",
+		"stops.txt": "stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station\n" +
+			"station-1,Union Station,38.8977,-77.0063,1,\n" +
+			"plat-blank,Track A,38.8978,-77.0064,,station-1\n" +
+			"plat-zero,Track B,38.8979,-77.0065,0,station-1\n" +
+			"board-child,Bay 1,38.8979,-77.0065,4,plat-blank\n" +
+			"standalone,Curb Stop,38.8900,-77.0300,0,\n" +
+			"board-alone,Curb Bay,38.8901,-77.0301,4,standalone\n" +
+			"cycle-1,Cycle One,38.8910,-77.0310,0,cycle-2\n" +
+			"cycle-2,Cycle Two,38.8911,-77.0311,0,cycle-1\n",
+		"stop_times.txt": "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT1,08:00:00,08:00:00,plat-blank,1\n",
+	}
+	for name, content := range files {
+		f, err := zw.Create(name)
+		if err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		if _, err := f.Write([]byte(content)); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close zip: %v", err)
+	}
+
+	staticData, err := remoteGtfs.ParseStatic(buf.Bytes(), remoteGtfs.ParseStaticOptions{})
+	if err != nil {
+		t.Fatalf("ParseStatic: %v", err)
+	}
+	byID := make(map[string]remoteGtfs.Stop, len(staticData.Stops))
+	for _, stop := range staticData.Stops {
+		byID[stop.Id] = stop
+	}
+
+	if got := byID["plat-blank"].Type; got != remoteGtfs.StopType_Platform {
+		t.Fatalf("parsed plat-blank Type = %v, want %v", got, remoteGtfs.StopType_Platform)
+	}
+	if got := byID["plat-zero"].Type; got != remoteGtfs.StopType_Platform {
+		t.Fatalf("parsed plat-zero Type = %v, want %v", got, remoteGtfs.StopType_Platform)
+	}
+
+	for _, id := range []string{"station-1", "plat-blank", "plat-zero", "board-child"} {
+		cluster, ok := getClusterID(byID[id])
+		if !ok {
+			t.Fatalf("%s: expected valid cluster, got false", id)
+		}
+		if cluster.StationID != "station-1" {
+			t.Fatalf("%s: StationID = %q, want station-1", id, cluster.StationID)
+		}
+	}
+
+	for _, id := range []string{"standalone", "board-alone"} {
+		cluster, ok := getClusterID(byID[id])
+		if !ok {
+			t.Fatalf("%s: expected valid cluster, got false", id)
+		}
+		if cluster.StationID != NoStationID {
+			t.Fatalf("%s: StationID = %q, want %q", id, cluster.StationID, NoStationID)
+		}
+	}
+
+	if _, ok := getClusterID(byID["cycle-1"]); ok {
+		t.Fatal("expected parsed cyclic parent_station stop to be rejected cleanly")
 	}
 }
