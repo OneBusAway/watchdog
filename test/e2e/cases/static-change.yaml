@@ -6,6 +6,11 @@ scenario: static-change
 # publishes the new bundle. So the checks for a new version wait up to 180
 # seconds.
 #
+# ghost-unavailable reports a bundle that adds GHOST but fails every download
+# of it. Its checks have to keep passing past the point where Watchdog acts
+# on the new hash and tries the download: at the 5-second fetch interval, 30
+# collections take about 150 seconds.
+#
 # cleared takes GHOST out of the bundle again and waits for that version too,
 # so the next run starts with a bundle without GHOST.
 steps:
@@ -35,6 +40,24 @@ steps:
           body:
             - {path: items, count: 1}
             - {path: items.0.static_stop_found, equals: false}
+
+  - name: ghost-unavailable
+    phase: ghost-unavailable
+    checks:
+      - name: Watchdog publishes no static version while the download fails
+        get: /v1/gtfs-static-versions?server_id={server_id}&published_from={now}&published_to={hour_ahead}
+        stays_for_collections: 30
+        expect:
+          body:
+            - {path: items, count: 0}
+      - name: GHOST's episode keeps its static context
+        get: "{ghost_episode}/static-contexts"
+        stays_for_collections: 30
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.static_stop_found, equals: false}
+            - {path: items.0.applies_until, "null": true}
 
   - name: ghost-added
     phase: ghost-added
