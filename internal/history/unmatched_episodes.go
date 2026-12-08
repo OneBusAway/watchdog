@@ -653,8 +653,8 @@ func (h *HistoryService) recordEpisodeChanges(ctx context.Context, q *dbgen.Quer
 	trips := h.newStaticTripIndex(server)
 	opened := make(map[unmatchedKey]*openEpisode, len(plan.opens))
 
-	// Separate stop and trip opens so a large trip spike cannot starve stop
-	// recording. Stops are processed first, and trips are batched.
+	// Separate stop and trip opens so trips can be batched; batching keeps
+	// the shared transaction fast so trip spikes commit within writeTimeout.
 	var stopOpens, tripOpens []unmatchedKey
 	for _, key := range plan.opens {
 		if key.kind == unmatchedTrip {

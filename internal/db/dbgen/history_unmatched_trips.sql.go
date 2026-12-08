@@ -147,8 +147,9 @@ SELECT DISTINCT ON (v.reported_trip_id)
     v.service_id,
     v.block_id
 FROM trip_metadata_version v
+JOIN gtfs_static_version g ON g.gtfs_static_version_id = v.gtfs_static_version_id
 WHERE v.reported_trip_id = ANY($1::bigint[])
-ORDER BY v.reported_trip_id, v.trip_metadata_version_id DESC
+ORDER BY v.reported_trip_id, g.published_at DESC, v.trip_metadata_version_id DESC
 `
 
 func (q *Queries) GetNewestTripMetadataForTrips(ctx context.Context, reportedTripIds []int64) ([]TripMetadataVersion, error) {

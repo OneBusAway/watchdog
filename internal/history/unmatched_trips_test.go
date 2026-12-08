@@ -3,11 +3,13 @@ package history
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
@@ -506,7 +508,7 @@ func TestRecordOBAMetrics_LargeTripListCommitsWithinTimeout(t *testing.T) {
 		t.Fatalf("got %d trip episodes, want %d", n, numTrips)
 	}
 	if n := count(t, pool, "unmatched_stop_episode"); n != 2 {
-		t.Fatalf("got %d stop episodes, want 2 (stops must not be starved by trip spikes)", n)
+		t.Fatalf("got %d stop episodes, want 2 (stops must commit alongside batched trips)", n)
 	}
 
 	// The subsequent poll closing them must also commit within writeTimeout.
@@ -525,5 +527,131 @@ func TestRecordOBAMetrics_LargeTripListCommitsWithinTimeout(t *testing.T) {
 	}
 	if closedCount != numTrips {
 		t.Fatalf("closed trip episodes = %d, want %d", closedCount, numTrips)
+	}
+}
+
+func TestGetNewestTripMetadataForTrips_PublishedAtOrdering(t *testing.T) {
+	pool := newMigratedPool(t)
+	serverID := mustEnsureServer(t, pool, testServer)
+
+	var agencyID int64
+	inTx(t, pool, func(q *dbgen.Queries) error {
+		var err error
+		agencyID, err = ensureAgency(ctx, q, serverID, "S", "1", "")
+		return err
+	})
+
+	tOld := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	var vOldID, vNewID int64
+	inTx(t, pool, func(q *dbgen.Queries) error {
+		var err error
+		vOldID, err = q.InsertGTFSStaticVersion(ctx, dbgen.InsertGTFSStaticVersionParams{
+			ServerID:    serverID,
+			PublishedAt: tOld,
+		})
+		if err != nil {
+			return err
+		}
+
+		vNewID, err = q.InsertGTFSStaticVersion(ctx, dbgen.InsertGTFSStaticVersionParams{
+			ServerID:    serverID,
+			PublishedAt: tNew,
+		})
+		return err
+	})
+
+	var repID int64
+	inTx(t, pool, func(q *dbgen.Queries) error {
+		var err error
+		repID, err = ensureReportedTrip(ctx, q, agencyID, "trip_ordering_test")
+		return err
+	})
+
+	// Insert metadata for vNew FIRST (lower trip_metadata_version_id), then vOld.
+	// Sorting by trip_metadata_version_id DESC would pick vOld, but sorting by
+	// g.published_at DESC picks vNew, matching GetNewestTripMetadataForTrip.
+	inTx(t, pool, func(q *dbgen.Queries) error {
+		rNew := "new_version_route"
+		_, err := q.InsertTripMetadataVersion(ctx, dbgen.InsertTripMetadataVersionParams{
+			GtfsStaticVersionID: vNewID,
+			AgencyID:            agencyID,
+			ReportedTripID:      repID,
+			StaticTripFound:     true,
+			RouteID:             &rNew,
+		})
+		if err != nil {
+			return err
+		}
+		rOld := "old_version_route"
+		_, err = q.InsertTripMetadataVersion(ctx, dbgen.InsertTripMetadataVersionParams{
+			GtfsStaticVersionID: vOldID,
+			AgencyID:            agencyID,
+			ReportedTripID:      repID,
+			StaticTripFound:     true,
+			RouteID:             &rOld,
+		})
+		return err
+	})
+
+	inTx(t, pool, func(q *dbgen.Queries) error {
+		rows, err := q.GetNewestTripMetadataForTrips(ctx, []int64{repID})
+		if err != nil {
+			return err
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		if rows[0].GtfsStaticVersionID != vNewID {
+			t.Fatalf("got version ID %d (published_at %v), want %d (published_at %v)",
+				rows[0].GtfsStaticVersionID, tOld, vNewID, tNew)
+		}
+		if rows[0].RouteID == nil || *rows[0].RouteID != "new_version_route" {
+			t.Fatalf("got route_id %v, want 'new_version_route'", rows[0].RouteID)
+		}
+		return nil
+	})
+}
+
+func TestRecordOBAMetrics_ConcurrentTripBatchFirstInsert(t *testing.T) {
+	pool := newMigratedPool(t)
+	hs := NewHistoryService(pool, discardLogger(), "test", nil)
+
+	const concurrency = 8
+	const tripsPerBatch = 30
+	var wg sync.WaitGroup
+	wg.Add(concurrency)
+
+	observedAt := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	// Run RecordOBAMetrics concurrently with overlapping new trip IDs from
+	// several goroutines to drive openTripChunk and its retry under READ COMMITTED.
+	for i := 0; i < concurrency; i++ {
+		go func(workerID int) {
+			defer wg.Done()
+			tripIDs := make([]string, tripsPerBatch)
+			for j := 0; j < tripsPerBatch; j++ {
+				tripIDs[j] = fmt.Sprintf("trip_%d", j+(workerID*15))
+			}
+			resp := tripsResponse([]string{"a"}, map[string][]string{"a": tripIDs})
+			server := models.ObaServer{ServerName: "Concurrent Test", ObaBaseURL: "https://concurrent.example.com", AgencyID: "a"}
+			servers := []models.ObaServer{{AgencyID: "a", AgencyName: "Agency a"}}
+
+			hs.RecordOBAMetrics(ctx, server, servers, resp, observedAt)
+		}(i)
+	}
+
+	wg.Wait()
+
+	expectedTrips := make(map[string]bool)
+	for i := 0; i < concurrency; i++ {
+		for j := 0; j < tripsPerBatch; j++ {
+			expectedTrips[fmt.Sprintf("trip_%d", j+(i*15))] = true
+		}
+	}
+
+	if got := count(t, pool, "reported_trip"); got != len(expectedTrips) {
+		t.Fatalf("reported_trip has %d rows, want %d", got, len(expectedTrips))
 	}
 }
