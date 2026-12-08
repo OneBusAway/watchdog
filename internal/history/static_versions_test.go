@@ -736,15 +736,18 @@ func TestReplacedStaticHash_ReadFailureDoesNotIncrementWriteFailures(t *testing.
 	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
 	pool.Close()
 
-	rec := report.CaptureSentry(t)
-	serverURL := utils.SanitizeServerURL(testServer.ObaBaseURL)
-	before := testutil.ToFloat64(metrics.InvestigationHistoryWriteFailures.WithLabelValues(staticVersionStep, testServer.ServerName, serverURL))
+	server := testServer
+	server.GtfsStaticFeeds = []string{testFeedURL}
 
-	if got := h.ReplacedStaticHash(context.Background(), testServer, hashOf("feed")); got != "" {
+	rec := report.CaptureSentry(t)
+	serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
+	before := testutil.ToFloat64(metrics.InvestigationHistoryWriteFailures.WithLabelValues(staticVersionStep, server.ServerName, serverURL))
+
+	if got := h.ReplacedStaticHash(context.Background(), server, hashOf("feed")); got != "" {
 		t.Fatalf("ReplacedStaticHash = %q, want empty on closed pool", got)
 	}
 
-	after := testutil.ToFloat64(metrics.InvestigationHistoryWriteFailures.WithLabelValues(staticVersionStep, testServer.ServerName, serverURL))
+	after := testutil.ToFloat64(metrics.InvestigationHistoryWriteFailures.WithLabelValues(staticVersionStep, server.ServerName, serverURL))
 	if after != before {
 		t.Fatalf("InvestigationHistoryWriteFailures incremented from %v to %v on a read failure", before, after)
 	}
