@@ -231,3 +231,22 @@ func TestResolveScopeServerModeExcludesConfiguredAgencyEntries(t *testing.T) {
 		t.Fatalf("separate agencies = %v, want solo under %q only", scope.SeparateAgencies, agencyScoped.ServerName)
 	}
 }
+
+func TestResolveScope_UsesRouteAgencyIndexDeclaredAgenciesOverLeftoverSnapshot(t *testing.T) {
+	const baseURL = "https://leftover.example.org"
+	serverScoped := models.ObaServer{ServerName: "Scoped", ObaBaseURL: baseURL}
+
+	staticStore := gtfs.NewStaticStore()
+	staticStore.SetConfiguredServers([]models.ObaServer{serverScoped})
+	staticStore.Set(models.ServerKey(baseURL, "a"), &models.StaticData{})
+	// Leftover snapshot from a previously configured agency-scoped entry "b".
+	staticStore.Set(models.ServerKey(baseURL, "b"), &models.StaticData{})
+
+	index := gtfs.NewRouteAgencyIndex()
+	index.Replace(serverScoped.ServerKey(), nil, nil, map[string]string{"a": "Agency A"})
+
+	scope := ResolveScope(serverScoped, staticStore, index).(ServerScope)
+	if len(scope.StaticAgencies) != 1 || scope.StaticAgencies[0].AgencyID != "a" {
+		t.Fatalf("StaticAgencies = %+v, want only agency a", scope.StaticAgencies)
+	}
+}

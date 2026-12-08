@@ -107,7 +107,17 @@ mistake the agency has since reverted on the feed URL. Watchdog logs this once
 at warn level and withholds static-derived metrics as described in
 [Expired or mismatched bundles](#expired-or-mismatched-bundles). Once
 the backend has served Watchdog's current bundle, a later return to the older
-hash is a rollback and is followed like any other change. The shared metadata request is skipped
+hash is a rollback and is followed like any other change.
+
+After a restart, Watchdog reads the hash of the replaced bundle from the static
+versions in the investigation database. Without `DATABASE_URL`, or if that read
+fails, it does not know which bundle its own replaced, so it treats a backend
+that is behind as one that serves a different bundle and does not withhold
+metrics. The database does not record whether the backend had caught up, so if
+the backend was rolled back around the restart, the replaced bundle also counts
+as the backend being behind until it serves Watchdog's bundle.
+
+The shared metadata request is skipped
 while every entry for a backend is in collection backoff, and while the
 metadata read itself is in backoff. It resumes once an entry is ready and the
 metadata backoff has passed. A skipped request leaves the last hash-match observation intact. Neither skip delays the fallback download, which reads the feed URL rather than the backend.

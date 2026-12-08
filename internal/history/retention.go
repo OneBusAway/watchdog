@@ -314,8 +314,9 @@ func deleteUnlinkedMetadata(ctx context.Context, q *dbgen.Queries, _ retentionWi
 }
 
 // deleteUnreferencedStatic keeps the current static versions of configured
-// servers and their bounding boxes, which recording references from cache,
-// as well as any static version published after the retention run started (#505).
+// servers and their bounding boxes, which recording references from cache, the
+// versions they replaced, which ReplacedStaticHash reads after a restart, and
+// any static version published after the retention run started (#505).
 func deleteUnreferencedStatic(ctx context.Context, q *dbgen.Queries, window retentionWindow, counts *retentionCounts) error {
 	serverScoped, err := q.ListNewestServerScopedGTFSStaticVersions(ctx, window.configured)
 	if err != nil {

@@ -1165,25 +1165,25 @@ func (h *HistoryService) closeServerEntry(ctx context.Context, baseURL string, e
 // (#438). An episode leaves memory only once its close is on disk: when the
 // write fails the row is still open in the database, so the episode stays
 // here for the next config update to retry, and a restart reloads it either
-// way.
-func (h *HistoryService) FlushAgencies(ctx context.Context, baseURL string, keep map[string]bool) {
+// way. It reports whether the drain, load, and close succeeded.
+func (h *HistoryService) FlushAgencies(ctx context.Context, baseURL string, keep map[string]bool) bool {
 	if h == nil || h.pool == nil || h.unmatched == nil {
-		return
+		return true
 	}
 	sanitizedURL := utils.SanitizeServerURL(baseURL)
 	entry, ok := h.unmatched.lookup(sanitizedURL)
 	if !ok {
-		return
+		return true
 	}
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	if !h.drainPendingLocked(ctx, sanitizedURL, entry) {
-		return
+		return false
 	}
 	if !entry.loaded && !h.loadOpenEpisodes(ctx, entry.server, sanitizedURL, entry, time.Now().UTC()) {
-		return
+		return false
 	}
-	h.closeRemovedAgenciesLocked(ctx, entry, keep)
+	return h.closeRemovedAgenciesLocked(ctx, entry, keep)
 }
 
 // ReconcileConfiguredAgencies is FlushAgencies for a server that may not have

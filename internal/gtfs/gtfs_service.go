@@ -25,6 +25,7 @@ type GtfsService struct {
 	BackendHashObserver func(models.ObaServer, *bool)
 	FeedObserver        StaticFeedRefreshObserver
 	VersionObserver     StaticVersionObserver
+	ReplacedHashLookup  ReplacedStaticHashLookup
 	refreshCoordinator  *staticRefreshCoordinator
 	// staticParseSlot admits one static feed parse or publish at a time. A
 	// production merged feed costs hundreds of MB of heap to parse, so

@@ -71,21 +71,89 @@ WHERE NOT EXISTS (
 );
 
 -- name: ListNewestServerScopedGTFSStaticVersions :many
-SELECT DISTINCT ON (v.server_id) v.gtfs_static_version_id
-FROM gtfs_static_version v
-JOIN onebusaway_server s ON s.server_id = v.server_id
-WHERE v.server_scoped
-  AND s.normalized_base_url = ANY(@configured_base_urls::text[])
-ORDER BY v.server_id, v.published_at DESC, v.gtfs_static_version_id DESC;
+-- Per server and source: the newest version, plus the newest version whose
+-- source_content_sha256 differs from it (the replaced bundle).
+WITH ranked AS (
+    SELECT v.gtfs_static_version_id,
+           v.server_id,
+           vs.source_id,
+           vs.source_content_sha256,
+           v.published_at,
+           row_number() OVER (
+               PARTITION BY v.server_id, vs.source_id
+               ORDER BY v.published_at DESC, v.gtfs_static_version_id DESC
+           ) AS pos
+    FROM gtfs_static_version v
+    LEFT JOIN gtfs_static_version_source vs ON vs.gtfs_static_version_id = v.gtfs_static_version_id
+    JOIN onebusaway_server s ON s.server_id = v.server_id
+    WHERE v.server_scoped
+      AND s.normalized_base_url = ANY(@configured_base_urls::text[])
+),
+current_version AS (
+    SELECT server_id, source_id, source_content_sha256
+    FROM ranked
+    WHERE pos = 1
+),
+replaced_version AS (
+    SELECT DISTINCT ON (r.server_id, r.source_id) r.gtfs_static_version_id
+    FROM ranked r
+    JOIN current_version c
+      ON c.server_id = r.server_id
+     AND c.source_id IS NOT DISTINCT FROM r.source_id
+    WHERE r.pos > 1
+      AND r.source_content_sha256 <> c.source_content_sha256
+    ORDER BY r.server_id, r.source_id, r.published_at DESC, r.gtfs_static_version_id DESC
+)
+SELECT DISTINCT gtfs_static_version_id
+FROM (
+    SELECT gtfs_static_version_id FROM ranked WHERE pos = 1
+    UNION ALL
+    SELECT gtfs_static_version_id FROM replaced_version
+) kept;
 
 -- name: ListNewestAgencyScopedGTFSStaticVersions :many
-SELECT DISTINCT ON (v.server_id, va.agency_id) v.gtfs_static_version_id
-FROM gtfs_static_version v
-JOIN gtfs_static_version_agency va ON va.gtfs_static_version_id = v.gtfs_static_version_id
-JOIN onebusaway_server s ON s.server_id = v.server_id
-WHERE NOT v.server_scoped
-  AND s.normalized_base_url = ANY(@configured_base_urls::text[])
-ORDER BY v.server_id, va.agency_id, v.published_at DESC, v.gtfs_static_version_id DESC;
+-- Per agency and source: the newest version, plus the newest version whose
+-- source_content_sha256 differs from it (the replaced bundle).
+WITH ranked AS (
+    SELECT v.gtfs_static_version_id,
+           v.server_id,
+           va.agency_id,
+           vs.source_id,
+           vs.source_content_sha256,
+           v.published_at,
+           row_number() OVER (
+               PARTITION BY v.server_id, va.agency_id, vs.source_id
+               ORDER BY v.published_at DESC, v.gtfs_static_version_id DESC
+           ) AS pos
+    FROM gtfs_static_version v
+    JOIN gtfs_static_version_agency va ON va.gtfs_static_version_id = v.gtfs_static_version_id
+    LEFT JOIN gtfs_static_version_source vs ON vs.gtfs_static_version_id = v.gtfs_static_version_id
+    JOIN onebusaway_server s ON s.server_id = v.server_id
+    WHERE NOT v.server_scoped
+      AND s.normalized_base_url = ANY(@configured_base_urls::text[])
+),
+current_version AS (
+    SELECT server_id, agency_id, source_id, source_content_sha256
+    FROM ranked
+    WHERE pos = 1
+),
+replaced_version AS (
+    SELECT DISTINCT ON (r.server_id, r.agency_id, r.source_id) r.gtfs_static_version_id
+    FROM ranked r
+    JOIN current_version c
+      ON c.server_id = r.server_id
+     AND c.agency_id = r.agency_id
+     AND c.source_id IS NOT DISTINCT FROM r.source_id
+    WHERE r.pos > 1
+      AND r.source_content_sha256 <> c.source_content_sha256
+    ORDER BY r.server_id, r.agency_id, r.source_id, r.published_at DESC, r.gtfs_static_version_id DESC
+)
+SELECT DISTINCT gtfs_static_version_id
+FROM (
+    SELECT gtfs_static_version_id FROM ranked WHERE pos = 1
+    UNION ALL
+    SELECT gtfs_static_version_id FROM replaced_version
+) kept;
 
 -- name: ListGTFSStaticVersionsPublishedSince :many
 SELECT gtfs_static_version_id

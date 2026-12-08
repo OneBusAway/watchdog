@@ -1,17 +1,24 @@
 package history
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/gtfs"
+	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
+	"watchdog.onebusaway.org/internal/report"
+	"watchdog.onebusaway.org/internal/utils"
 )
 
 const testFeedURL = "https://feeds.test-transit.example/gtfs.zip"
@@ -478,6 +485,55 @@ func TestStaticVersion_ServerScopedReuse(t *testing.T) {
 	}
 }
 
+// After a restart, the recorded versions say which bundle the current one
+// replaced, whether the current one is already recorded or the feed changed
+// while Watchdog was down. Each entry follows its own versions.
+func TestReplacedStaticHash(t *testing.T) {
+	ctx := context.Background()
+	logger, logs := bufferLogger()
+	h := NewHistoryService(newMigratedPool(t), logger, "test", nil)
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	serverScoped, agencyOne := testServer, agencyServer("1")
+	serverScoped.GtfsStaticFeeds = []string{testFeedURL}
+	agencyOne.GtfsStaticFeeds = []string{testFeedURL}
+	otherFeed := serverScoped
+	otherFeed.GtfsStaticFeeds = []string{"https://feeds.test-transit.example/other.zip"}
+
+	if got := h.ReplacedStaticHash(ctx, serverScoped, hashOf("B")); got != "" {
+		t.Fatalf("with nothing recorded: got %q, want none", got)
+	}
+	for i, content := range []string{"old", "A", "B"} {
+		h.recordStaticVersion(ctx, testPublication(content, t0.Add(time.Duration(i)*time.Hour)))
+	}
+	h.recordStaticVersion(ctx, agencyPublication("1", "agency-A", t0.Add(4*time.Hour), 47))
+	h.recordStaticVersion(ctx, agencyPublication("2", "agency-2", t0.Add(5*time.Hour), 47))
+
+	for _, tt := range []struct {
+		name    string
+		server  models.ObaServer
+		current string
+		want    string
+	}{
+		{"current bundle already recorded", serverScoped, "B", hashOf("A")},
+		{"feed changed while down", serverScoped, "C", hashOf("B")},
+		{"agency entry follows its own versions", agencyOne, "agency-B", hashOf("agency-A")},
+		{"agency entry's only version", agencyOne, "agency-A", ""},
+		{"another feed URL", otherFeed, "B", ""},
+	} {
+		if got := h.ReplacedStaticHash(ctx, tt.server, hashOf(tt.current)); got != tt.want {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+		}
+	}
+
+	// Shutdown or a config change cancels the campaign, which is not a failure.
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got := h.ReplacedStaticHash(canceled, serverScoped, hashOf("B")); got != "" {
+		t.Errorf("canceled: got %q, want none", got)
+	}
+	noWriteFailures(t, logs)
+}
+
 // A slow write for an older publication must not replace the version a
 // newer publication already made current.
 func TestStaticVersion_OlderPublicationDoesNotReplaceNewer(t *testing.T) {
@@ -672,5 +728,31 @@ func TestCurrentStaticPrune_IgnoresUnconfiguredPublication(t *testing.T) {
 	if len(h.static.publishedAt) != 0 || len(h.static.versions) != 0 || len(h.static.boxes) != 0 {
 		t.Fatalf("expected no stale entries for unconfigured server, got versions=%d boxes=%d publishedAt=%d",
 			len(h.static.versions), len(h.static.boxes), len(h.static.publishedAt))
+	}
+}
+
+func TestReplacedStaticHash_ReadFailureDoesNotIncrementWriteFailures(t *testing.T) {
+	pool := newMigratedPool(t)
+	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	pool.Close()
+
+	server := testServer
+	server.GtfsStaticFeeds = []string{testFeedURL}
+
+	rec := report.CaptureSentry(t)
+	serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
+	before := testutil.ToFloat64(metrics.InvestigationHistoryWriteFailures.WithLabelValues(staticVersionStep, server.ServerName, serverURL))
+
+	if got := h.ReplacedStaticHash(context.Background(), server, hashOf("feed")); got != "" {
+		t.Fatalf("ReplacedStaticHash = %q, want empty on closed pool", got)
+	}
+
+	after := testutil.ToFloat64(metrics.InvestigationHistoryWriteFailures.WithLabelValues(staticVersionStep, server.ServerName, serverURL))
+	if after != before {
+		t.Fatalf("InvestigationHistoryWriteFailures incremented from %v to %v on a read failure", before, after)
+	}
+	events := rec.Events()
+	if len(events) != 1 || (!strings.Contains(events[0].Message, "read investigation history") && !strings.Contains(fmt.Sprint(events[0].Exception), "read investigation history")) {
+		t.Fatalf("Sentry events = %+v, want 1 read-failure event", events)
 	}
 }

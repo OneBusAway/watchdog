@@ -370,10 +370,30 @@ func TestRetention_Unreferenced(t *testing.T) {
 	configured := f.server(configuredBaseURL)
 	agencyA := f.agency(configured, "A")
 	agencyB := f.agency(configured, "B")
+	configuredSource := f.id(`INSERT INTO static_gtfs_source (server_id, normalized_source_url)
+		VALUES ($1, 'https://configured.example.com/server.zip') RETURNING source_id`, configured)
+	agencySource := f.id(`INSERT INTO static_gtfs_source (server_id, normalized_source_url)
+		VALUES ($1, 'https://configured.example.com/agency.zip') RETURNING source_id`, configured)
 	referencedVersion := f.staticVersion(configured, daysAgo(300), true)
 	unreferencedVersion := f.staticVersion(configured, daysAgo(250), true)
+	f.exec(`INSERT INTO gtfs_static_version_source (gtfs_static_version_id, source_id, source_content_sha256)
+		VALUES ($1, $2, repeat('0', 64))`, unreferencedVersion, configuredSource)
 	unreferencedBox := f.boundingBox(unreferencedVersion, configured)
+	replacedVersion := f.staticVersion(configured, daysAgo(200), true)
+	f.exec(`INSERT INTO gtfs_static_version_source (gtfs_static_version_id, source_id, source_content_sha256)
+		VALUES ($1, $2, repeat('a', 64))`, replacedVersion, configuredSource)
+	var agencyVersions []int64
+	for i, age := range []int{220, 210, 20} {
+		version := f.staticVersion(configured, daysAgo(age), false)
+		f.exec(`INSERT INTO gtfs_static_version_agency (gtfs_static_version_id, agency_id) VALUES ($1, $2)`, version, agencyA)
+		hashChar := string(rune('b' + i))
+		f.exec(`INSERT INTO gtfs_static_version_source (gtfs_static_version_id, source_id, source_content_sha256)
+			VALUES ($1, $2, repeat($3, 64))`, version, agencySource, hashChar)
+		agencyVersions = append(agencyVersions, version)
+	}
 	currentVersion := f.staticVersion(configured, daysAgo(30), true)
+	f.exec(`INSERT INTO gtfs_static_version_source (gtfs_static_version_id, source_id, source_content_sha256)
+		VALUES ($1, $2, repeat('b', 64))`, currentVersion, configuredSource)
 	currentBox := f.boundingBox(currentVersion, configured)
 
 	kept := f.stopEpisode(agencyA, "kept-stop", daysAgo(100), ptr(daysAgo(10)), daysAgo(10))
@@ -421,7 +441,11 @@ func TestRetention_Unreferenced(t *testing.T) {
 		{"version referenced by metadata", "gtfs_static_version", "gtfs_static_version_id", referencedVersion, true},
 		{"unreferenced older version", "gtfs_static_version", "gtfs_static_version_id", unreferencedVersion, false},
 		{"unreferenced older version's box", "bounding_box_version", "bounding_box_version_id", unreferencedBox, false},
+		{"version the current one replaced", "gtfs_static_version", "gtfs_static_version_id", replacedVersion, true},
 		{"current version", "gtfs_static_version", "gtfs_static_version_id", currentVersion, true},
+		{"unreferenced older agency version", "gtfs_static_version", "gtfs_static_version_id", agencyVersions[0], false},
+		{"agency version the current one replaced", "gtfs_static_version", "gtfs_static_version_id", agencyVersions[1], true},
+		{"current agency version", "gtfs_static_version", "gtfs_static_version_id", agencyVersions[2], true},
 		{"current version's box", "bounding_box_version", "bounding_box_version_id", currentBox, true},
 
 		{"referenced response's sibling agency row", "onebusaway_metrics_response_agency", "response_agency_id", siblingRow, true},
@@ -739,5 +763,60 @@ func TestRetention_ReReadsConfiguredServersBeforeStaticStep(t *testing.T) {
 	}
 	if !f.exists("bounding_box_version", "bounding_box_version_id", reusedBox) {
 		t.Errorf("bounding box %d for server re-added mid-run was deleted; want kept", reusedBox)
+	}
+}
+
+func TestRetention_KeepsNewestDistinctHashVersionForReplacedLookup(t *testing.T) {
+	f := newRetentionFixture(t)
+	srv := f.server(configuredBaseURL)
+	src1URL := "https://configured.example.com/gtfs.zip"
+	src2URL := "https://configured.example.com/gtfs-v2.zip"
+	src1 := f.id(`INSERT INTO static_gtfs_source (server_id, normalized_source_url)
+		VALUES ($1, $2) RETURNING source_id`, srv, src1URL)
+	src2 := f.id(`INSERT INTO static_gtfs_source (server_id, normalized_source_url)
+		VALUES ($1, $2) RETURNING source_id`, srv, src2URL)
+
+	addVersion := func(sourceID int64, days int, hashChar string) int64 {
+		v := f.staticVersion(srv, daysAgo(days), true)
+		f.exec(`INSERT INTO gtfs_static_version_source (gtfs_static_version_id, source_id, source_content_sha256)
+			VALUES ($1, $2, repeat($3, 64))`, v, sourceID, hashChar)
+		return v
+	}
+
+	vOlder := addVersion(src1, 120, "0")
+	vReplaced := addVersion(src1, 90, "a")
+	vDupHash := addVersion(src1, 60, "b")
+	vCurrent := addVersion(src1, 30, "b")
+
+	vSrc2Replaced := addVersion(src2, 40, "c")
+	vSrc2Current := addVersion(src2, 10, "d")
+
+	f.run(configuredServers, retentionBatchSize)
+
+	for _, id := range []int64{vCurrent, vReplaced, vSrc2Current, vSrc2Replaced} {
+		if !f.exists("gtfs_static_version", "gtfs_static_version_id", id) {
+			t.Errorf("version %d was deleted; want kept", id)
+		}
+	}
+	for _, id := range []int64{vDupHash, vOlder} {
+		if f.exists("gtfs_static_version", "gtfs_static_version_id", id) {
+			t.Errorf("version %d was kept; want deleted", id)
+		}
+	}
+
+	h := NewHistoryService(f.pool, discardLogger(), "test-build", nil)
+	if got := h.ReplacedStaticHash(context.Background(), models.ObaServer{
+		ServerName:      "configured",
+		ObaBaseURL:      configuredBaseURL,
+		GtfsStaticFeeds: []string{src1URL},
+	}, strings.Repeat("b", 64)); got != strings.Repeat("a", 64) {
+		t.Errorf("src1 ReplacedStaticHash = %q, want %q", got, strings.Repeat("a", 64))
+	}
+	if got := h.ReplacedStaticHash(context.Background(), models.ObaServer{
+		ServerName:      "configured",
+		ObaBaseURL:      configuredBaseURL,
+		GtfsStaticFeeds: []string{src2URL},
+	}, strings.Repeat("d", 64)); got != strings.Repeat("c", 64) {
+		t.Errorf("src2 ReplacedStaticHash = %q, want %q", got, strings.Repeat("c", 64))
 	}
 }

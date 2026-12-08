@@ -77,11 +77,12 @@ func s2CellCenterDegrees(cellID s2.CellID) (lat, lon float64) {
 //
 // ---- Per location_type behavior ----
 //
-// location_type = 0 (Stop / Platform):
+// location_type = 0 (Stop) or go-gtfs StopType_Platform = 5 (location_type = 0
+// or empty with parent_station set):
 //   - The parent_station field is optional.
 //   - If it has a parent_station (Type 1 Station), the stop is tagged with the station.
 //   - Valid: platform with parent station (Type 1).
-//   - Invalid: parent exists but is not of type 1.
+//   - Invalid: parent exists but is not of type 1 (or forms a parent cycle).
 //   - If it has no parent, the stop is tagged NoStationID.
 //   - Coordinates are always required for the S2 cluster.
 //
@@ -96,10 +97,10 @@ func s2CellCenterDegrees(cellID s2.CellID) (lat, lon float64) {
 //   - Invalid: missing parent or parent not type 1, data is malformed.
 //
 // location_type = 4 (Boarding Area):
-//   - Must have a parent of type 0 (Platform/Stop).
-//   - Note: A Platform/Stop (type 0) may optionally have a parent of type 1 (Station)
+//   - Must have a parent of type 0 or 5 (Stop / Platform).
+//   - Note: A Platform/Stop (type 0 or 5) may optionally have a parent of type 1 (Station)
 //     if defined as part of a station hierarchy.
-//   - Valid: parent is a Stop, and grandparent is a Station.
+//   - Valid: parent is a Stop/Platform, and grandparent is a Station.
 //   - Valid fallback: parent exists, but grandparent is missing - tagged NoStationID.
 //   - Invalid: grandparent exists but is not a Station, or coordinates are missing - data is malformed.
 //
@@ -108,29 +109,29 @@ func getClusterID(stop remoteGtfs.Stop) (Cluster, bool) {
 	stationID := NoStationID
 
 	switch stop.Type {
-	case 0: // Stop or Platform
+	case remoteGtfs.StopType_Stop, remoteGtfs.StopType_Platform: // Stop or Platform
 		if stop.Parent != nil {
-			root := stop.Root()
-			if root.Type != 1 {
+			root, ok := stopRoot(&stop)
+			if !ok || root.Type != remoteGtfs.StopType_Station {
 				return Cluster{}, false // malformed hierarchy
 			}
 			stationID = root.Id
 		}
-	case 1: // Station
+	case remoteGtfs.StopType_Station: // Station
 		// The root of a stop hierarchy is tagged by its own ID
 		stationID = stop.Id
-	case 2, 3: // Entrance/Exit or Generic Node
-		if stop.Parent == nil || stop.Parent.Type != 1 {
+	case remoteGtfs.StopType_EntranceOrExit, remoteGtfs.StopType_GenericNode: // Entrance/Exit or Generic Node
+		if stop.Parent == nil || stop.Parent.Type != remoteGtfs.StopType_Station {
 			return Cluster{}, false // malformed hierarchy
 		}
 		stationID = stop.Parent.Id
-	case 4: // Boarding Area
-		if stop.Parent == nil || stop.Parent.Type != 0 {
+	case remoteGtfs.StopType_BoardingArea: // Boarding Area
+		if stop.Parent == nil || !isStopOrPlatform(stop.Parent.Type) {
 			return Cluster{}, false // malformed hierarchy
 		}
 		grandparent := stop.Parent.Parent
 		if grandparent != nil {
-			if grandparent.Type != 1 {
+			if grandparent.Type != remoteGtfs.StopType_Station {
 				return Cluster{}, false // malformed hierarchy
 			}
 			stationID = grandparent.Id
@@ -151,4 +152,26 @@ func getClusterID(stop remoteGtfs.Stop) (Cluster, bool) {
 		Latitude:  lat,
 		Longitude: lon,
 	}, true
+}
+
+func isStopOrPlatform(t remoteGtfs.StopType) bool {
+	return t == remoteGtfs.StopType_Stop || t == remoteGtfs.StopType_Platform
+}
+
+// stopRoot walks Parent pointers to the root stop without calling stop.Root(),
+// which would loop forever if malformed GTFS data creates a parent_station cycle.
+func stopRoot(stop *remoteGtfs.Stop) (*remoteGtfs.Stop, bool) {
+	slow, fast := stop, stop
+	for slow != nil && slow.Parent != nil {
+		slow = slow.Parent
+		if fast != nil && fast.Parent != nil {
+			fast = fast.Parent.Parent
+		} else {
+			fast = nil
+		}
+		if fast != nil && fast == slow {
+			return nil, false
+		}
+	}
+	return slow, slow != nil
 }
