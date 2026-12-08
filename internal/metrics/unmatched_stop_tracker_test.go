@@ -5,6 +5,9 @@ import (
 	"sort"
 	"testing"
 	"time"
+
+	remoteGtfs "github.com/OneBusAway/go-gtfs"
+	"watchdog.onebusaway.org/internal/geo"
 )
 
 func TestUnmatchedStopTrackerTracksByAgency(t *testing.T) {
@@ -150,5 +153,57 @@ func TestRecordClusterSeenRetiresSeriesOnRename(t *testing.T) {
 	tracker.clear(-time.Hour)
 	if n := len(seriesMatching(UnmatchedStopClusterCount, map[string]string{"agency_id": agencyID})); n != 0 {
 		t.Fatalf("%d cluster series survived the stale sweep after a rename", n)
+	}
+}
+
+func TestReportUnmatchedStopClusters_ParsedPlatformAndBoardingArea(t *testing.T) {
+	const (
+		agencyID   = "cluster-platform-agency"
+		agencyName = "Platform Agency"
+		serverName = "Platform Server"
+		serverURL  = "https://cluster-platform.example.com"
+		serverKey  = "https://cluster-platform.example.com|cluster-platform-agency"
+	)
+	tracker := NewUnmatchedStopTracker()
+	defer UnmatchedStopClusterCount.DeletePartialMatch(map[string]string{"agency_id": agencyID})
+
+	lat, lon := 38.8895, -77.0352
+	station := remoteGtfs.Stop{Id: "station-union", Name: "Union Station", Type: remoteGtfs.StopType_Station}
+	platform := remoteGtfs.Stop{
+		Id:        "plat-1",
+		Name:      "Platform 1",
+		Type:      remoteGtfs.StopType_Platform,
+		Parent:    &station,
+		Latitude:  &lat,
+		Longitude: &lon,
+	}
+	boarding := remoteGtfs.Stop{
+		Id:        "board-1",
+		Name:      "Boarding Area 1",
+		Type:      remoteGtfs.StopType_BoardingArea,
+		Parent:    &platform,
+		Latitude:  &lat,
+		Longitude: &lon,
+	}
+
+	reportUnmatchedStopClusters(serverKey, agencyID, agencyName, serverName, serverURL, map[string]remoteGtfs.Stop{
+		platform.Id: platform,
+		boarding.Id: boarding,
+	}, tracker)
+
+	wantCluster, ok := geo.GetClusterID(platform)
+	if !ok {
+		t.Fatal("geo.GetClusterID returned false for StopType_Platform")
+	}
+	series := seriesMatching(UnmatchedStopClusterCount, map[string]string{
+		"agency_id":  agencyID,
+		"station_id": "station-union",
+		"cluster_id": wantCluster.ID,
+	})
+	if len(series) != 1 {
+		t.Fatalf("got %d cluster series for parsed platform+boarding area, want 1", len(series))
+	}
+	if got := series[0].Gauge.GetValue(); got != 2 {
+		t.Fatalf("UnmatchedStopClusterCount = %v, want 2 (platform + boarding area)", got)
 	}
 }
