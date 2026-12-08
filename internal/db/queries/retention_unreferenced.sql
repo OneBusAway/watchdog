@@ -71,21 +71,33 @@ WHERE NOT EXISTS (
 );
 
 -- name: ListNewestServerScopedGTFSStaticVersions :many
-SELECT DISTINCT ON (v.server_id) v.gtfs_static_version_id
-FROM gtfs_static_version v
-JOIN onebusaway_server s ON s.server_id = v.server_id
-WHERE v.server_scoped
-  AND s.normalized_base_url = ANY(@configured_base_urls::text[])
-ORDER BY v.server_id, v.published_at DESC, v.gtfs_static_version_id DESC;
+-- The two newest versions per server: the current one and the one it replaced.
+SELECT newest.gtfs_static_version_id
+FROM (
+    SELECT v.gtfs_static_version_id,
+        row_number() OVER (PARTITION BY v.server_id
+            ORDER BY v.published_at DESC, v.gtfs_static_version_id DESC) AS position
+    FROM gtfs_static_version v
+    JOIN onebusaway_server s ON s.server_id = v.server_id
+    WHERE v.server_scoped
+      AND s.normalized_base_url = ANY(@configured_base_urls::text[])
+) newest
+WHERE newest.position <= 2;
 
 -- name: ListNewestAgencyScopedGTFSStaticVersions :many
-SELECT DISTINCT ON (v.server_id, va.agency_id) v.gtfs_static_version_id
-FROM gtfs_static_version v
-JOIN gtfs_static_version_agency va ON va.gtfs_static_version_id = v.gtfs_static_version_id
-JOIN onebusaway_server s ON s.server_id = v.server_id
-WHERE NOT v.server_scoped
-  AND s.normalized_base_url = ANY(@configured_base_urls::text[])
-ORDER BY v.server_id, va.agency_id, v.published_at DESC, v.gtfs_static_version_id DESC;
+-- The two newest versions per agency: the current one and the one it replaced.
+SELECT newest.gtfs_static_version_id
+FROM (
+    SELECT v.gtfs_static_version_id,
+        row_number() OVER (PARTITION BY v.server_id, va.agency_id
+            ORDER BY v.published_at DESC, v.gtfs_static_version_id DESC) AS position
+    FROM gtfs_static_version v
+    JOIN gtfs_static_version_agency va ON va.gtfs_static_version_id = v.gtfs_static_version_id
+    JOIN onebusaway_server s ON s.server_id = v.server_id
+    WHERE NOT v.server_scoped
+      AND s.normalized_base_url = ANY(@configured_base_urls::text[])
+) newest
+WHERE newest.position <= 2;
 
 -- name: ListGTFSStaticVersionsPublishedSince :many
 SELECT gtfs_static_version_id

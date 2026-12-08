@@ -38,6 +38,30 @@ WHERE v.server_id = @server_id
 ORDER BY v.published_at DESC, v.gtfs_static_version_id DESC
 LIMIT 1;
 
+-- name: GetReplacedStaticContentHash :one
+-- The feed's content hash in the entry's newest version that differs from
+-- @content_sha256: the bundle that @content_sha256 replaced. An empty
+-- @external_agency_id is a server-scoped entry. Each entry follows its own
+-- versions, as in the two queries above.
+SELECT vs.source_content_sha256
+FROM gtfs_static_version v
+JOIN onebusaway_server o ON o.server_id = v.server_id
+JOIN gtfs_static_version_source vs ON vs.gtfs_static_version_id = v.gtfs_static_version_id
+JOIN static_gtfs_source src ON src.source_id = vs.source_id
+WHERE o.normalized_base_url = @normalized_base_url
+  AND src.normalized_source_url = @normalized_source_url
+  AND vs.source_content_sha256 <> @content_sha256
+  AND v.server_scoped = (@external_agency_id::text = '')
+  AND (v.server_scoped OR EXISTS (
+      SELECT 1
+      FROM gtfs_static_version_agency va
+      JOIN agency a ON a.agency_id = va.agency_id
+      WHERE va.gtfs_static_version_id = v.gtfs_static_version_id
+        AND a.external_agency_id = @external_agency_id
+  ))
+ORDER BY v.published_at DESC, v.gtfs_static_version_id DESC
+LIMIT 1;
+
 -- name: InsertGTFSStaticVersion :one
 INSERT INTO gtfs_static_version (
     server_id, published_at, combined_content_sha256, parser_version, server_scoped

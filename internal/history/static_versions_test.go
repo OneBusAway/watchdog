@@ -1,6 +1,7 @@
 package history
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"testing"
@@ -480,6 +481,46 @@ func TestStaticVersion_ServerScopedReuse(t *testing.T) {
 
 // A slow write for an older publication must not replace the version a
 // newer publication already made current.
+// After a restart, the recorded versions say which bundle the current one
+// replaced, whether the current one is already recorded or the feed changed
+// while Watchdog was down. Each entry follows its own versions.
+func TestReplacedStaticHash(t *testing.T) {
+	ctx := context.Background()
+	h := NewHistoryService(newMigratedPool(t), discardLogger(), "test", nil)
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	serverScoped, agencyOne := testServer, agencyServer("1")
+	serverScoped.GtfsStaticFeeds = []string{testFeedURL}
+	agencyOne.GtfsStaticFeeds = []string{testFeedURL}
+	otherFeed := serverScoped
+	otherFeed.GtfsStaticFeeds = []string{"https://feeds.test-transit.example/other.zip"}
+
+	if got := h.ReplacedStaticHash(ctx, serverScoped, hashOf("B")); got != "" {
+		t.Fatalf("with nothing recorded: got %q, want none", got)
+	}
+	for i, content := range []string{"old", "A", "B"} {
+		h.recordStaticVersion(ctx, testPublication(content, t0.Add(time.Duration(i)*time.Hour)))
+	}
+	h.recordStaticVersion(ctx, agencyPublication("1", "agency-A", t0.Add(4*time.Hour), 47))
+	h.recordStaticVersion(ctx, agencyPublication("2", "agency-2", t0.Add(5*time.Hour), 47))
+
+	for _, tt := range []struct {
+		name    string
+		server  models.ObaServer
+		current string
+		want    string
+	}{
+		{"current bundle already recorded", serverScoped, "B", hashOf("A")},
+		{"feed changed while down", serverScoped, "C", hashOf("B")},
+		{"agency entry follows its own versions", agencyOne, "agency-B", hashOf("agency-A")},
+		{"agency entry's only version", agencyOne, "agency-A", ""},
+		{"another feed URL", otherFeed, "B", ""},
+	} {
+		if got := h.ReplacedStaticHash(ctx, tt.server, hashOf(tt.current)); got != tt.want {
+			t.Errorf("%s: got %q, want %q", tt.name, got, tt.want)
+		}
+	}
+}
+
 func TestStaticVersion_OlderPublicationDoesNotReplaceNewer(t *testing.T) {
 	pool := newMigratedPool(t)
 	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
