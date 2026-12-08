@@ -151,7 +151,6 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 	historyService := history.NewHistoryService(investigationDB, logger, version, cfg.GetServers())
 	historyService.SetStaticStore(staticStore)
 	historyService.SetFetchInterval(time.Duration(cfg.FetchInterval) * time.Second)
-	gtfsService.SetStaticVersionObserver(historyService.StaticVersionObserver())
 	var obaMetricsHistory obaMetricsRecorder
 	var vehicleHistory vehiclePositionRecorder
 	if investigationDB != nil {
@@ -164,7 +163,7 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 		backupService = backup.NewService(*backupCfg, logger, client)
 	}
 
-	return &Application{
+	app := &Application{
 		ConfigService:  configService,
 		GtfsService:    gtfsService,
 		MetricsService: metricsService,
@@ -184,4 +183,14 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 		Logger:               logger,
 		Version:              version,
 	}
+
+	historyObserver := historyService.StaticVersionObserver()
+	gtfsService.SetStaticVersionObserver(func(publication gtfs.StaticVersionPublication) {
+		historyObserver(publication)
+		if publication.Server.IsServerScoped() {
+			app.onStaticPublicationReconcileHistory(publication.Server)
+		}
+	})
+
+	return app
 }
