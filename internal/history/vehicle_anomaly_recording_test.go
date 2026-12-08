@@ -587,8 +587,9 @@ func (separateTripResolver) AgencyNames(string) map[string]string { return nil }
 
 // A server-scoped entry leaves the vehicles of a separately configured agency
 // to that agency's entry. Their anomalies must not fail the transaction that
-// also records the other vehicles, and the server-scoped entry must not close
-// the episodes the agency's entry opened.
+// also records the other vehicles. On a shared feed source both entries see the
+// same episode: the server-scoped entry leaves it open while the vehicle is
+// still anomalous, and may close it once the vehicle recovers.
 func TestRecordVehiclePositions_ServerScopeSkipsSeparatelyConfiguredAgency(t *testing.T) {
 	logger, logs := bufferLogger()
 	h, pool, _ := newCountedHistory(t)
@@ -622,6 +623,34 @@ func TestRecordVehiclePositions_ServerScopeSkipsSeparatelyConfiguredAgency(t *te
 			t.Errorf("the episode of %s was closed as %s", episode.vehicleID, *episode.closeReason)
 		}
 	}
+
+	// bus-solo recovers, and the server-scoped entry sees it first and closes
+	// the episode solo's entry opened. Solo's entry then finds nothing to do.
+	wantRecovered := func(after string) {
+		t.Helper()
+		noWriteFailures(t, logs)
+		episodes := storedVehicleEpisodes(t, pool)
+		if len(episodes) != 2 {
+			t.Fatalf("after %s: got %d episodes, want 2: %+v", after, len(episodes), episodes)
+		}
+		for _, episode := range episodes {
+			if episode.vehicleID == "bus-1" {
+				if episode.closeReason != nil {
+					t.Errorf("after %s: bus-1 is still anomalous, but its episode was closed as %s", after, *episode.closeReason)
+				}
+				continue
+			}
+			if episode.closeReason == nil || *episode.closeReason != string(closeCoordinatesValidAgain) || episode.links[evidenceResolution] != 1 {
+				t.Errorf("after %s: bus-solo's episode = %+v, want it closed as coordinates_valid_again with one resolution", after, episode)
+			}
+		}
+	}
+	t2 := t1.Add(30 * time.Second)
+	recovered := onTrip(testVehicle("bus-solo", t2), "trip-solo")
+	recordServerScoped(t2, zeroCoordinates(testVehicle("bus-1", t2)), recovered)
+	wantRecovered("the server-scoped entry")
+	recordVehicles(h, ctx, solo, filteredSnapshot(t2, []string{"bus-1"}, recovered))
+	wantRecovered("solo's entry")
 }
 
 // The server-scoped entry may have an open episode for a vehicle whose agency
