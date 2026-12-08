@@ -165,8 +165,12 @@ func discoverAgenciesForServer(obaBaseURL string, separate map[string]string, st
 	// already populated.
 	agenciesByID := make(map[string]*AgencyIdentity)
 	serverKey := models.ServerKey(obaBaseURL, "")
-	if routeAgencyIndex != nil && routeAgencyIndex.Has(serverKey) {
-		for agencyID, name := range routeAgencyIndex.AgencyNames(serverKey) {
+	var declared map[string]string
+	if routeAgencyIndex != nil {
+		declared = routeAgencyIndex.AgencyNames(serverKey)
+	}
+	if len(declared) > 0 {
+		for agencyID, name := range declared {
 			if agencyID == "" {
 				continue
 			}
