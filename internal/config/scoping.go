@@ -131,30 +131,14 @@ func separateAgencies(obaBaseURL string, staticStore *gtfs.StaticStore) map[stri
 	return separate
 }
 
-// discoverAgenciesForServer inspects the static store for entries belonging to
-// this server (oba_base_url prefix), and for each unique agency_id returns an
-// AgencyIdentity carrying its id and (recovered from the route → agency index)
-// agency name.
+// discoverAgenciesForServer returns the agencies covered by a server-scoped
+// entry on obaBaseURL, excluding any agency in separate.
 //
-// Multi-agency static feeds are accepted: a single feed whose agency.txt
-// declares agencies A and B contributes one serverKey per agency, so both
-// A and B end up in the StaticAgencies list.
-//
-// routeAgencyIndex is consulted to recover the human-readable agency_name when
-// the static store doesn't carry it directly (the bundle does, but going via
-// the index keeps the look-up cheap). It may be nil during early startup.
-//
-// Every agency on a server resolves to the SAME merged *StaticData pointer in
-// staticStore. Runtime stop lookup deliberately scans that one flattened bundle,
-// where duplicate stop IDs are first-occurrence-wins. Agency-mode instead stores
-// an owned stop slice selected through trips, including each selected stop's
-// parent chain.
-//
-// Vehicle attribution is not part of scope discovery: server-mode resolves
-// route_id/trip_id through gtfs.RouteAgencyIndex, while agency-mode filtering
-// happens before the realtime snapshot is published.
-//
-// Agencies in separate have their own configured entry and are left out.
+// When routeAgencyIndex has declared agency names for ServerKey(obaBaseURL, ""),
+// those declarations are used directly so leftover static-store keys from
+// removed agency-scoped entries are not rediscovered. Otherwise it falls back
+// to scanning StaticStore keys under obaBaseURL's prefix (for early startup or
+// tests that populate StaticStore without RouteAgencyIndex).
 func discoverAgenciesForServer(obaBaseURL string, separate map[string]string, staticStore *gtfs.StaticStore, routeAgencyIndex *gtfs.RouteAgencyIndex) []AgencyIdentity {
 	prefix := models.ServerKeyPrefix(obaBaseURL)
 	// agenciesByID indexes the agencies discovered under this server's

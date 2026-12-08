@@ -148,14 +148,6 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 		}
 		configuredAgencies[baseURL][server.AgencyID] = true
 	}
-	if app.agencyScopedBaseURLs == nil {
-		app.agencyScopedBaseURLs = make(map[string]bool)
-	}
-	for baseURL, agencies := range configuredAgencies {
-		if len(agencies) > 0 {
-			app.agencyScopedBaseURLs[baseURL] = true
-		}
-	}
 	ok := true
 	// Record any base URLs that currently have agency-scoped entries so a
 	// subsequent refresh that removes the last agency-scoped entry on a shared
@@ -206,13 +198,15 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 			}
 		}
 
-		app.HistoryService.FlushAgencies(ctx, baseURL, keep)
-		if app.agencyScopedBaseURLs != nil {
-			if len(configuredAgencies[baseURL]) > 0 {
-				app.agencyScopedBaseURLs[baseURL] = true
-			} else {
-				delete(app.agencyScopedBaseURLs, baseURL)
-			}
+		if !app.HistoryService.FlushAgencies(ctx, baseURL, keep) {
+			// Keep agencyScopedBaseURLs[baseURL] so the next refresh retries.
+			ok = false
+			continue
+		}
+		if len(configuredAgencies[baseURL]) > 0 {
+			app.agencyScopedBaseURLs[baseURL] = true
+		} else {
+			delete(app.agencyScopedBaseURLs, baseURL)
 		}
 	}
 
