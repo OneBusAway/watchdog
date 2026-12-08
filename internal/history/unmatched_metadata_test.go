@@ -386,3 +386,52 @@ func TestRecordMetadataWithDB_AgencyScopedFiltersOtherAgencies(t *testing.T) {
 		t.Errorf("InsertStopMetadataVersion calls = %d, want 2 covered stops for agency a", got)
 	}
 }
+
+func TestRecordMetadataWithTimeout_StopsWhenOverallDeadlineExpires(t *testing.T) {
+	h := NewHistoryService(nil, discardLogger(), "test", nil)
+	store := gtfs.NewStaticStore()
+	server := testServer
+	publishedAt := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+
+	populateOpenStopsAndTrips(h, server, map[string]int{"a": 110}, nil)
+	installStaticStops(h, store, server, 42, publishedAt, map[string]int{"a": 110})
+
+	db := &fakeMetadataDB{
+		onCommit: func(txIndex int, _ *fakeMetadataTx) error {
+			if txIndex == 1 {
+				time.Sleep(30 * time.Millisecond)
+			}
+			return nil
+		},
+	}
+	h.recordMetadataWithTimeout(context.Background(), db, server, 42, 20*time.Millisecond)
+
+	if len(db.txs) != 1 {
+		t.Fatalf("tx count = %d, want 1 (must stop when overall batch deadline expires)", len(db.txs))
+	}
+}
+
+func TestRecordMetadataWithDB_StopsOnCancellationBetweenBatches(t *testing.T) {
+	h := NewHistoryService(nil, discardLogger(), "test", nil)
+	store := gtfs.NewStaticStore()
+	server := testServer
+	publishedAt := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
+
+	populateOpenStopsAndTrips(h, server, map[string]int{"a": 60}, nil)
+	installStaticStops(h, store, server, 42, publishedAt, map[string]int{"a": 60})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	db := &fakeMetadataDB{
+		onCommit: func(txIndex int, _ *fakeMetadataTx) error {
+			if txIndex == 1 {
+				cancel()
+			}
+			return nil
+		},
+	}
+	h.recordMetadataWithDB(ctx, db, server, 42)
+
+	if len(db.txs) != 1 {
+		t.Fatalf("tx count = %d, want 1 (must stop between batches when ctx is cancelled)", len(db.txs))
+	}
+}

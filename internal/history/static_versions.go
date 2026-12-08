@@ -352,14 +352,15 @@ func (h *HistoryService) RetryStaticVersion(ctx context.Context, server models.O
 // older publication still waiting.
 func (h *HistoryService) recordPublication(ctx context.Context, publication gtfs.StaticVersionPublication, snapshots map[string]*models.StaticData) {
 	// write bounds the transaction, but the queries run on the context fn
-	// captures, so bound that too.
-	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	// captures, so bound that too. Keep ctx itself uncanceled by writeTimeout
+	// so onStaticVersion (trigger 2) does not inherit the 5s publication timeout.
+	writeCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 
 	var recorded staticVersionRecord
-	result := h.writeOutcome(ctx, staticVersionStep, publicationTags(publication.Server), func(q *dbgen.Queries) error {
+	result := h.writeOutcome(writeCtx, staticVersionStep, publicationTags(publication.Server), func(q *dbgen.Queries) error {
 		var err error
-		recorded, err = recordStaticVersion(ctx, q, publication, h.resolver, h.version)
+		recorded, err = recordStaticVersion(writeCtx, q, publication, h.resolver, h.version)
 		return err
 	})
 	if result != writeCommitted {
@@ -386,8 +387,9 @@ func (h *HistoryService) recordPublication(ctx context.Context, publication gtfs
 	}) {
 		// Also for a reused version: an episode opened before it was current
 		// has no metadata yet. Unchanged facts write nothing. The trigger
-		// bounds itself, so it does not share the timeout above.
-		h.onStaticVersion(context.WithoutCancel(ctx), publication.Server, recorded.versionID)
+		// bounds its own batches with metadataSyncTimeout (and honors ctx when
+		// a cancellable context is supplied, e.g. from RetryStaticVersion).
+		h.onStaticVersion(ctx, publication.Server, recorded.versionID)
 	}
 }
 
