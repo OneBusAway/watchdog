@@ -4,15 +4,21 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/gtfs"
+	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
+	"watchdog.onebusaway.org/internal/report"
+	"watchdog.onebusaway.org/internal/utils"
 )
 
 const testFeedURL = "https://feeds.test-transit.example/gtfs.zip"
@@ -722,5 +728,28 @@ func TestCurrentStaticPrune_IgnoresUnconfiguredPublication(t *testing.T) {
 	if len(h.static.publishedAt) != 0 || len(h.static.versions) != 0 || len(h.static.boxes) != 0 {
 		t.Fatalf("expected no stale entries for unconfigured server, got versions=%d boxes=%d publishedAt=%d",
 			len(h.static.versions), len(h.static.boxes), len(h.static.publishedAt))
+	}
+}
+
+func TestReplacedStaticHash_ReadFailureDoesNotIncrementWriteFailures(t *testing.T) {
+	pool := newMigratedPool(t)
+	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	pool.Close()
+
+	rec := report.CaptureSentry(t)
+	serverURL := utils.SanitizeServerURL(testServer.ObaBaseURL)
+	before := testutil.ToFloat64(metrics.InvestigationHistoryWriteFailures.WithLabelValues(staticVersionStep, testServer.ServerName, serverURL))
+
+	if got := h.ReplacedStaticHash(context.Background(), testServer, hashOf("feed")); got != "" {
+		t.Fatalf("ReplacedStaticHash = %q, want empty on closed pool", got)
+	}
+
+	after := testutil.ToFloat64(metrics.InvestigationHistoryWriteFailures.WithLabelValues(staticVersionStep, testServer.ServerName, serverURL))
+	if after != before {
+		t.Fatalf("InvestigationHistoryWriteFailures incremented from %v to %v on a read failure", before, after)
+	}
+	events := rec.Events()
+	if len(events) != 1 || (!strings.Contains(events[0].Message, "read investigation history") && !strings.Contains(fmt.Sprint(events[0].Exception), "read investigation history")) {
+		t.Fatalf("Sentry events = %+v, want 1 read-failure event", events)
 	}
 }

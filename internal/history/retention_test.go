@@ -752,3 +752,37 @@ func TestRetention_ReReadsConfiguredServersBeforeStaticStep(t *testing.T) {
 		t.Errorf("bounding box %d for server re-added mid-run was deleted; want kept", reusedBox)
 	}
 }
+
+func TestRetention_KeepsNewestDistinctHashVersionForReplacedLookup(t *testing.T) {
+	f := newRetentionFixture(t)
+	srv := f.server(configuredBaseURL)
+	src := f.id(`INSERT INTO static_gtfs_source (server_id, normalized_source_url)
+		VALUES ($1, 'https://configured.example.com/gtfs.zip') RETURNING source_id`, srv)
+
+	addVersion := func(days int, hashChar string) int64 {
+		v := f.staticVersion(srv, daysAgo(days), true)
+		f.exec(`INSERT INTO gtfs_static_version_source (gtfs_static_version_id, source_id, source_content_sha256)
+			VALUES ($1, $2, repeat($3, 64))`, v, src, hashChar)
+		return v
+	}
+
+	vOlder := addVersion(120, "0")
+	vReplaced := addVersion(90, "a")
+	vDupHash := addVersion(60, "b")
+	vCurrent := addVersion(30, "b")
+
+	f.run(configuredServers, retentionBatchSize)
+
+	if !f.exists("gtfs_static_version", "gtfs_static_version_id", vCurrent) {
+		t.Errorf("current version %d was deleted; want kept", vCurrent)
+	}
+	if !f.exists("gtfs_static_version", "gtfs_static_version_id", vReplaced) {
+		t.Errorf("replaced distinct-hash version %d was deleted; want kept", vReplaced)
+	}
+	if f.exists("gtfs_static_version", "gtfs_static_version_id", vDupHash) {
+		t.Errorf("duplicate-hash version %d was kept; want deleted", vDupHash)
+	}
+	if f.exists("gtfs_static_version", "gtfs_static_version_id", vOlder) {
+		t.Errorf("older version %d was kept; want deleted", vOlder)
+	}
+}

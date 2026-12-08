@@ -222,3 +222,18 @@ func reportWriteFailure(logger *slog.Logger, step string, tags writeTags, err er
 	})
 	metrics.InvestigationHistoryWriteFailures.WithLabelValues(step, tags.serverName, tags.serverURL).Inc()
 }
+
+func reportReadFailure(logger *slog.Logger, step string, tags writeTags, err error) {
+	if logger != nil {
+		logger.Error("Failed to read investigation history",
+			"step", step,
+			"server_name", tags.serverName,
+			"agency_id", tags.agencyID,
+			"agency_name", tags.agencyName,
+			"error", err)
+	}
+	report.ReportErrorWithSentryOptions(fmt.Errorf("read investigation history (%s): %w", step, err), report.SentryReportOptions{
+		Tags:  tags.sentryTags(),
+		Level: sentry.LevelError,
+	})
+}
