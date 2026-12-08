@@ -15,6 +15,7 @@ import (
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/models"
+	"watchdog.onebusaway.org/internal/utils"
 )
 
 // staticVersionStep names static version recording in logs, Sentry and the
@@ -391,6 +392,31 @@ func (h *HistoryService) recordPublication(ctx context.Context, publication gtfs
 		// a cancellable context is supplied, e.g. from RetryStaticVersion).
 		h.onStaticVersion(ctx, publication.Server, recorded.versionID)
 	}
+}
+
+// ReplacedStaticHash returns the content hash of the bundle that the bundle
+// with the given hash replaced for server, or "" when none is recorded.
+// app.New registers it with GtfsService.SetReplacedStaticHashLookup.
+func (h *HistoryService) ReplacedStaticHash(ctx context.Context, server models.ObaServer, hash string) string {
+	if h == nil || h.pool == nil || len(server.GtfsStaticFeeds) != 1 {
+		return ""
+	}
+	queryCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	replaced, err := dbgen.New(h.pool).GetReplacedStaticContentHash(queryCtx, dbgen.GetReplacedStaticContentHashParams{
+		NormalizedBaseUrl:   utils.SanitizeServerURL(server.ObaBaseURL),
+		NormalizedSourceUrl: utils.SanitizeServerURL(server.GtfsStaticFeeds[0]),
+		ContentSha256:       hash,
+		ExternalAgencyID:    server.AgencyID,
+	})
+	if err != nil {
+		// A canceled campaign (shutdown or a config change) is not a failure.
+		if !errors.Is(err, pgx.ErrNoRows) && ctx.Err() == nil {
+			reportWriteFailure(h.logger, staticVersionStep, publicationTags(server), fmt.Errorf("read replaced static version: %w", err))
+		}
+		return ""
+	}
+	return replaced
 }
 
 // publishedSnapshots returns the snapshots a publication installed, keyed

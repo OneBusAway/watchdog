@@ -1,6 +1,7 @@
 package gtfs
 
 import (
+	"context"
 	"time"
 
 	"watchdog.onebusaway.org/internal/models"
@@ -80,6 +81,33 @@ func (c *staticRefreshCoordinator) recordFeedCheck(server models.ObaServer, at t
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.feedChecks[server.ServerKey()] = feedCheckState{fingerprint: staticConfigFingerprint(server), check: check}
+}
+
+// ReplacedStaticHashLookup returns the content hash of the bundle that the
+// bundle with the given hash replaced for server, or "" when it is not known.
+type ReplacedStaticHashLookup func(ctx context.Context, server models.ObaServer, hash string) string
+
+// SetReplacedStaticHashLookup registers where the replaced bundle's hash is
+// looked up when Watchdog does not remember it, which is after a restart.
+func (gs *GtfsService) SetReplacedStaticHashLookup(lookup ReplacedStaticHashLookup) {
+	gs.ReplacedHashLookup = lookup
+}
+
+// replacedStaticHash looks up the bundle that hash replaced when this is the
+// first snapshot published for the server's configuration. Later publications
+// replace a snapshot the coordinator remembers.
+func (gs *GtfsService) replacedStaticHash(ctx context.Context, server models.ObaServer, hash string) string {
+	if gs.ReplacedHashLookup == nil {
+		return ""
+	}
+	c := gs.refreshCoordinator
+	c.mu.Lock()
+	content, ok := c.snapshotContent[server.ServerKey()]
+	c.mu.Unlock()
+	if ok && content.fingerprint == staticConfigFingerprint(server) {
+		return ""
+	}
+	return gs.ReplacedHashLookup(ctx, server, hash)
 }
 
 // supersedesLocked reports whether hash is the snapshot that Watchdog's

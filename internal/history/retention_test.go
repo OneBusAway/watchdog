@@ -373,6 +373,13 @@ func TestRetention_Unreferenced(t *testing.T) {
 	referencedVersion := f.staticVersion(configured, daysAgo(300), true)
 	unreferencedVersion := f.staticVersion(configured, daysAgo(250), true)
 	unreferencedBox := f.boundingBox(unreferencedVersion, configured)
+	replacedVersion := f.staticVersion(configured, daysAgo(200), true)
+	var agencyVersions []int64
+	for _, age := range []int{220, 210, 20} {
+		version := f.staticVersion(configured, daysAgo(age), false)
+		f.exec(`INSERT INTO gtfs_static_version_agency (gtfs_static_version_id, agency_id) VALUES ($1, $2)`, version, agencyA)
+		agencyVersions = append(agencyVersions, version)
+	}
 	currentVersion := f.staticVersion(configured, daysAgo(30), true)
 	currentBox := f.boundingBox(currentVersion, configured)
 
@@ -421,7 +428,11 @@ func TestRetention_Unreferenced(t *testing.T) {
 		{"version referenced by metadata", "gtfs_static_version", "gtfs_static_version_id", referencedVersion, true},
 		{"unreferenced older version", "gtfs_static_version", "gtfs_static_version_id", unreferencedVersion, false},
 		{"unreferenced older version's box", "bounding_box_version", "bounding_box_version_id", unreferencedBox, false},
+		{"version the current one replaced", "gtfs_static_version", "gtfs_static_version_id", replacedVersion, true},
 		{"current version", "gtfs_static_version", "gtfs_static_version_id", currentVersion, true},
+		{"unreferenced older agency version", "gtfs_static_version", "gtfs_static_version_id", agencyVersions[0], false},
+		{"agency version the current one replaced", "gtfs_static_version", "gtfs_static_version_id", agencyVersions[1], true},
+		{"current agency version", "gtfs_static_version", "gtfs_static_version_id", agencyVersions[2], true},
 		{"current version's box", "bounding_box_version", "bounding_box_version_id", currentBox, true},
 
 		{"referenced response's sibling agency row", "onebusaway_metrics_response_agency", "response_agency_id", siblingRow, true},

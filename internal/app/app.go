@@ -184,6 +184,7 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 		Version:              version,
 	}
 
+	gtfsService.SetReplacedStaticHashLookup(historyService.ReplacedStaticHash)
 	historyObserver := historyService.StaticVersionObserver()
 	gtfsService.SetStaticVersionObserver(func(publication gtfs.StaticVersionPublication) {
 		historyObserver(publication)

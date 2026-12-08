@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/models"
 )
 
@@ -338,6 +339,50 @@ func TestBackendHashRollbackAfterDeployment(t *testing.T) {
 	h.wantMatch(t, true, "rolled back to A")
 }
 
+// TestBackendBehindAfterRestart restarts Watchdog while the backend still
+// serves bundle A, which B replaced (#561). The new process looks A up, so the
+// backend is still behind. The lookup does not outlive a catch-up: once the
+// backend has served B, A is a rollback.
+func TestBackendBehindAfterRestart(t *testing.T) {
+	h := newBackendHashHarness(t)
+	bundleA := h.body.Load().([]byte)
+	bundleB := withExtraZipEntry(t, bundleA)
+	h.body.Store(bundleB)
+	h.hash.Store(bundleHash(bundleA))
+
+	store := NewStaticStore()
+	store.SetConfiguredServers([]models.ObaServer{h.server})
+	h.service = NewGtfsService(store, NewRealtimeStore(), geo.NewBoundingBoxStore(), NewRouteAgencyIndex(), h.service.Logger, h.service.Client)
+	h.service.refreshCoordinator.now = func() time.Time { return h.clock }
+	lookups := 0
+	h.service.SetReplacedStaticHashLookup(func(_ context.Context, _ models.ObaServer, hash string) string {
+		lookups++
+		if hash != bundleHash(bundleB) {
+			t.Errorf("looked up what %s replaced, want the startup bundle", hash)
+		}
+		return bundleHash(bundleA)
+	})
+	h.run(t, h.server, StaticRefreshStartup)
+	h.ticks(t, 6, 30*time.Second)
+	if got := h.service.BackendBundleRelation(h.server); got != BackendBundleBehind {
+		t.Fatalf("relation after the restart = %v, want behind", got)
+	}
+
+	h.hash.Store(bundleHash(bundleB))
+	h.tick(t, 30*time.Second)
+	h.hash.Store(bundleHash(bundleA))
+	h.tick(t, 30*time.Second)
+	if got := h.service.BackendBundleRelation(h.server); got != BackendBundleDiffers {
+		t.Fatalf("relation after a rollback = %v, want differs", got)
+	}
+
+	h.body.Store(withExtraZipEntry(t, bundleB))
+	h.run(t, h.server, StaticRefreshFallback)
+	if lookups != 1 {
+		t.Errorf("looked up the replaced bundle %d times, want once, at the first publication", lookups)
+	}
+}
+
 // TestBackendHashFeedAheadOfBackend covers a refresh that picks up a new
 // bundle before the backend's redeploy finishes. The backend had matched for a
 // long time, but its hash must hold against the new local bundle before a
@@ -508,13 +553,13 @@ func TestBackendHashSharedDeploymentAggregation(t *testing.T) {
 			entries := []models.ObaServer{h.server, sibling}
 			h.store.SetConfiguredServers(entries)
 			c := h.service.refreshCoordinator
-			c.recordPublished(context.Background(), h.server, hash)
+			c.recordPublished(context.Background(), h.server, hash, "")
 			siblingHash := hash
 			if kind == "mismatch" {
 				siblingHash = strings.Repeat("b", 64)
 			}
 			if kind != "unknown" {
-				c.recordPublished(context.Background(), sibling, siblingHash)
+				c.recordPublished(context.Background(), sibling, siblingHash, "")
 			}
 			calls := 0
 			var observed *bool

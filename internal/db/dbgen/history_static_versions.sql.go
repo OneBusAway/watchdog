@@ -87,6 +87,50 @@ func (q *Queries) GetLatestGTFSStaticVersionForServer(ctx context.Context, arg G
 	return i, err
 }
 
+const getReplacedStaticContentHash = `-- name: GetReplacedStaticContentHash :one
+SELECT vs.source_content_sha256
+FROM gtfs_static_version v
+JOIN onebusaway_server o ON o.server_id = v.server_id
+JOIN gtfs_static_version_source vs ON vs.gtfs_static_version_id = v.gtfs_static_version_id
+JOIN static_gtfs_source src ON src.source_id = vs.source_id
+WHERE o.normalized_base_url = $1
+  AND src.normalized_source_url = $2
+  AND vs.source_content_sha256 <> $3
+  AND v.server_scoped = ($4::text = '')
+  AND (v.server_scoped OR EXISTS (
+      SELECT 1
+      FROM gtfs_static_version_agency va
+      JOIN agency a ON a.agency_id = va.agency_id
+      WHERE va.gtfs_static_version_id = v.gtfs_static_version_id
+        AND a.external_agency_id = $4
+  ))
+ORDER BY v.published_at DESC, v.gtfs_static_version_id DESC
+LIMIT 1
+`
+
+type GetReplacedStaticContentHashParams struct {
+	NormalizedBaseUrl   string
+	NormalizedSourceUrl string
+	ContentSha256       string
+	ExternalAgencyID    string
+}
+
+// The feed's content hash in the entry's newest version that differs from
+// @content_sha256: the bundle that @content_sha256 replaced. An empty
+// @external_agency_id is a server-scoped entry. Each entry follows its own
+// versions, as in the two queries above.
+func (q *Queries) GetReplacedStaticContentHash(ctx context.Context, arg GetReplacedStaticContentHashParams) (string, error) {
+	row := q.db.QueryRow(ctx, getReplacedStaticContentHash,
+		arg.NormalizedBaseUrl,
+		arg.NormalizedSourceUrl,
+		arg.ContentSha256,
+		arg.ExternalAgencyID,
+	)
+	var source_content_sha256 string
+	err := row.Scan(&source_content_sha256)
+	return source_content_sha256, err
+}
+
 const insertBoundingBoxVersion = `-- name: InsertBoundingBoxVersion :one
 INSERT INTO bounding_box_version (
     gtfs_static_version_id, server_id, agency_id,
