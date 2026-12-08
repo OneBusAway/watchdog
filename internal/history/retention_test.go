@@ -374,7 +374,12 @@ func TestRetention_Unreferenced(t *testing.T) {
 		VALUES ($1, 'https://configured.example.com/server.zip') RETURNING source_id`, configured)
 	agencySource := f.id(`INSERT INTO static_gtfs_source (server_id, normalized_source_url)
 		VALUES ($1, 'https://configured.example.com/agency.zip') RETURNING source_id`, configured)
+	// An old version with the same hash as the current one, on the same source.
+	// It is not the newest and not the replaced bundle, so only the metadata
+	// reference below keeps it.
 	referencedVersion := f.staticVersion(configured, daysAgo(300), true)
+	f.exec(`INSERT INTO gtfs_static_version_source (gtfs_static_version_id, source_id, source_content_sha256)
+		VALUES ($1, $2, repeat('b', 64))`, referencedVersion, configuredSource)
 	unreferencedVersion := f.staticVersion(configured, daysAgo(250), true)
 	f.exec(`INSERT INTO gtfs_static_version_source (gtfs_static_version_id, source_id, source_content_sha256)
 		VALUES ($1, $2, repeat('0', 64))`, unreferencedVersion, configuredSource)
