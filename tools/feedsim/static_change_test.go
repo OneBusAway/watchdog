@@ -71,10 +71,32 @@ func TestMetadataHashFollowsTheBundle(t *testing.T) {
 		t.Errorf("reporting: hash changed to %s without a static change", h)
 	}
 
+	// ghost-unavailable reports a new hash but fails every download, and its
+	// bundle differs from ghost-added's, so a consumer that holds off
+	// retrying the failed hash still sees ghost-added's as new.
+	setPhase(t, srv, "static-change", "ghost-unavailable")
+	if status, _ := get(t, srv.URL+"/s/static-change/gtfs.zip"); status != 500 {
+		t.Fatalf("ghost-unavailable: gtfs.zip status %d, want 500", status)
+	}
+	status, body := get(t, srv.URL+"/s/static-change/api/v2/metadata.json")
+	if status != 200 {
+		t.Fatalf("ghost-unavailable: metadata.json: status %d: %s", status, body)
+	}
+	var m struct {
+		StaticGtfsHash string `json:"staticGtfsHash"`
+	}
+	if err := json.Unmarshal(body, &m); err != nil {
+		t.Fatalf("%v: %s", err, body)
+	}
+	unavailableHash := m.StaticGtfsHash
+	if unavailableHash == "" || unavailableHash == healthyHash {
+		t.Fatalf("ghost-unavailable: hash %q should be new: healthy %s", unavailableHash, healthyHash)
+	}
+
 	setPhase(t, srv, "static-change", "ghost-added")
 	added, addedHash := staticState(t, srv.URL)
-	if addedHash != sha(added) || addedHash == healthyHash {
-		t.Fatalf("ghost-added: metadata hash %s, zip hash %s, healthy hash %s", addedHash, sha(added), healthyHash)
+	if addedHash != sha(added) || addedHash == healthyHash || addedHash == unavailableHash {
+		t.Fatalf("ghost-added: metadata hash %s, zip hash %s, healthy hash %s, ghost-unavailable hash %s", addedHash, sha(added), healthyHash, unavailableHash)
 	}
 	if !strings.Contains(zipFile(t, added, "stops.txt"), "GHOST,Ghost Stop") {
 		t.Fatal("ghost-added: GHOST isn't in stops.txt")
