@@ -105,9 +105,11 @@ type Application struct {
 // investigationTokens are the bearer tokens the Investigation API accepts,
 // from investigation.AcceptedTokens. When empty, the API is disabled.
 //
+// ctx is canceled at shutdown.
+//
 // backupCfg configures the sidecar backup freshness check, from
 // backup.ConfigFromEnv. nil disables it.
-func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version string, droppedStore *config.DroppedServersStore, investigationDB *pgxpool.Pool, investigationTokens []string, backupCfg *backup.Config) *Application {
+func New(ctx context.Context, cfg *config.Config, logger *slog.Logger, client *http.Client, version string, droppedStore *config.DroppedServersStore, investigationDB *pgxpool.Pool, investigationTokens []string, backupCfg *backup.Config) *Application {
 
 	staticStore := gtfs.NewStaticStore()
 	staticStore.SetConfiguredServers(cfg.GetServers())
@@ -150,6 +152,7 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 	// investigation storage is disabled.
 	historyService := history.NewHistoryService(investigationDB, logger, version, cfg.GetServers())
 	historyService.SetStaticStore(staticStore)
+	historyService.SetShutdownContext(ctx)
 	historyService.SetFetchInterval(time.Duration(cfg.FetchInterval) * time.Second)
 	var obaMetricsHistory obaMetricsRecorder
 	var vehicleHistory vehiclePositionRecorder

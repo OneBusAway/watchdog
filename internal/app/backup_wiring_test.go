@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
@@ -16,7 +17,7 @@ func TestNewWiresBackupServiceOnlyWhenConfigured(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := config.NewConfig(4000, "testing", nil)
 
-	if app := New(cfg, logger, &http.Client{}, "test", config.NewDroppedServersStore(), nil, nil, nil); app.BackupService != nil {
+	if app := New(context.Background(), cfg, logger, &http.Client{}, "test", config.NewDroppedServersStore(), nil, nil, nil); app.BackupService != nil {
 		t.Error("BackupService should be nil without a backup config")
 	}
 
@@ -28,7 +29,7 @@ func TestNewWiresBackupServiceOnlyWhenConfigured(t *testing.T) {
 		AccessKeyID:     "id",
 		SecretAccessKey: "secret",
 	}
-	if app := New(cfg, logger, &http.Client{}, "test", config.NewDroppedServersStore(), nil, nil, backupCfg); app.BackupService == nil {
+	if app := New(context.Background(), cfg, logger, &http.Client{}, "test", config.NewDroppedServersStore(), nil, nil, backupCfg); app.BackupService == nil {
 		t.Error("BackupService should be set when a backup config is given")
 	}
 }

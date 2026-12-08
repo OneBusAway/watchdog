@@ -156,7 +156,11 @@ func (c *currentStatic) prune(configuredKeys map[string]bool) {
 // publication. app.New registers it with GtfsService.SetStaticVersionObserver.
 func (h *HistoryService) StaticVersionObserver() gtfs.StaticVersionObserver {
 	return func(publication gtfs.StaticVersionPublication) {
-		h.recordStaticVersion(context.Background(), publication)
+		if h == nil || h.pool == nil {
+			return
+		}
+		// Shutdown cancels trigger 2 but not the version write.
+		h.recordPublication(context.Background(), h.shutdownCtx, publication, h.publishedSnapshots(publication))
 	}
 }
 
@@ -330,7 +334,7 @@ func (h *HistoryService) recordStaticVersion(ctx context.Context, publication gt
 		return
 	}
 	// Read before the write: this is the snapshot the publication installed.
-	h.recordPublication(ctx, publication, h.publishedSnapshots(publication))
+	h.recordPublication(ctx, ctx, publication, h.publishedSnapshots(publication))
 }
 
 // RetryStaticVersion records the server's newest publication whose write
@@ -345,13 +349,13 @@ func (h *HistoryService) RetryStaticVersion(ctx context.Context, server models.O
 	if !ok {
 		return
 	}
-	h.recordPublication(ctx, pending.publication, pending.snapshots)
+	h.recordPublication(ctx, ctx, pending.publication, pending.snapshots)
 }
 
 // recordPublication records a publication with the snapshots it installed.
 // A failed write is kept for RetryStaticVersion; a committed one clears any
 // older publication still waiting.
-func (h *HistoryService) recordPublication(ctx context.Context, publication gtfs.StaticVersionPublication, snapshots map[string]*models.StaticData) {
+func (h *HistoryService) recordPublication(ctx, triggerCtx context.Context, publication gtfs.StaticVersionPublication, snapshots map[string]*models.StaticData) {
 	// write bounds the transaction, but the queries run on the context fn
 	// captures, so bound that too. Keep ctx itself uncanceled by writeTimeout
 	// so onStaticVersion (trigger 2) does not inherit the 5s publication timeout.
@@ -388,9 +392,9 @@ func (h *HistoryService) recordPublication(ctx context.Context, publication gtfs
 	}) {
 		// Also for a reused version: an episode opened before it was current
 		// has no metadata yet. Unchanged facts write nothing. The trigger
-		// bounds its own batches with metadataSyncTimeout (and honors ctx when
-		// a cancellable context is supplied, e.g. from RetryStaticVersion).
-		h.onStaticVersion(ctx, publication.Server, recorded.versionID)
+		// bounds its own batches with metadataSyncTimeout (and honors triggerCtx when
+		// it is cancellable: at shutdown, or by RetryStaticVersion's caller).
+		h.onStaticVersion(triggerCtx, publication.Server, recorded.versionID)
 	}
 }
 
