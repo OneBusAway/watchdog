@@ -900,8 +900,13 @@ func (h *HistoryService) ReconcileConfiguredAgencies(ctx context.Context, server
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	entry.server = server
-	if !entry.loaded && !h.loadOpenEpisodes(ctx, server, baseURL, entry, time.Now().UTC()) {
-		return false
+	if !entry.loaded {
+		loadCtx, cancel := context.WithTimeout(ctx, writeTimeout)
+		loaded := h.loadOpenEpisodes(loadCtx, server, baseURL, entry, time.Now().UTC())
+		cancel()
+		if !loaded {
+			return false
+		}
 	}
 	return h.closeRemovedAgenciesLocked(ctx, entry, keep)
 }

@@ -164,36 +164,36 @@ func discoverAgenciesForServer(obaBaseURL string, separate map[string]string, st
 	// store, then the name is recovered from routeAgencyIndex if not
 	// already populated.
 	agenciesByID := make(map[string]*AgencyIdentity)
+	serverKey := models.ServerKey(obaBaseURL, "")
+	if routeAgencyIndex != nil && routeAgencyIndex.Has(serverKey) {
+		for agencyID, name := range routeAgencyIndex.AgencyNames(serverKey) {
+			if agencyID == "" {
+				continue
+			}
+			if _, ok := separate[agencyID]; ok {
+				continue
+			}
+			agenciesByID[agencyID] = &AgencyIdentity{AgencyID: agencyID, AgencyName: name}
+		}
+	} else {
+		var matchingKeys []string
+		staticStore.Range(func(key string, _ *models.StaticData) bool {
+			if strings.HasPrefix(key, prefix) {
+				matchingKeys = append(matchingKeys, key)
+			}
+			return true
+		})
 
-	var matchingKeys []string
-	staticStore.Range(func(serverKey string, _ *models.StaticData) bool {
-		if strings.HasPrefix(serverKey, prefix) {
-			matchingKeys = append(matchingKeys, serverKey)
-		}
-		return true
-	})
-
-	for _, serverKey := range matchingKeys {
-		agencyID := strings.TrimPrefix(serverKey, prefix)
-		if agencyID == "" {
-			continue
-		}
-		if _, ok := separate[agencyID]; ok {
-			continue
-		}
-		identity, ok := agenciesByID[agencyID]
-		if !ok {
-			identity = &AgencyIdentity{AgencyID: agencyID}
-			agenciesByID[agencyID] = identity
-		}
-		// Recover agency_name from the route → agency index (the same map that
-		// the static-download path populated). If the index is empty (e.g.,
-		// the bundle hadn't been parsed yet), we leave agency_name blank; the
-		// per-agency pipeline falls back to "" which is acceptable for label
-		// cardinality.
-		if identity.AgencyName == "" && routeAgencyIndex != nil {
-			if name, ok := routeAgencyIndex.AgencyNameFor(models.ServerKey(obaBaseURL, ""), agencyID); ok {
-				identity.AgencyName = name
+		for _, key := range matchingKeys {
+			agencyID := strings.TrimPrefix(key, prefix)
+			if agencyID == "" {
+				continue
+			}
+			if _, ok := separate[agencyID]; ok {
+				continue
+			}
+			if _, ok := agenciesByID[agencyID]; !ok {
+				agenciesByID[agencyID] = &AgencyIdentity{AgencyID: agencyID}
 			}
 		}
 	}

@@ -1113,3 +1113,56 @@ func TestReconcileHistoryAtStartup_AgencyScopedSnapshotPresentServerScopedNotLoa
 		t.Fatal(err)
 	}
 }
+
+func TestFlushRemovedServerHistory_PureServerScopedSkipsFlushOnBundleDrop(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	t0 := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+
+	const baseURL = "https://pure-scoped.example.org"
+	scoped := models.ObaServer{ObaBaseURL: baseURL, ServerName: "PureScoped"}
+
+	response := &metrics.OBAMetrics{CurrentTime: t0.UnixMilli(), Version: 2}
+	response.Data.Entry.AgencyIDs = []string{"a", "c"}
+	response.Data.Entry.StopIDsUnmatched = map[string][]string{"c": {"stop-c"}}
+
+	cfg := config.NewConfig(4000, "testing", []models.ObaServer{scoped})
+	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+	app.HistoryService.RecordOBAMetrics(ctx, scoped, []models.ObaServer{
+		{AgencyID: "a", AgencyName: "Agency a"},
+		{AgencyID: "c", AgencyName: "Agency c"},
+	}, response, t0)
+
+	// New bundle drops "c", leaving only "a".
+	app.GtfsService.RouteAgencyIndex.Replace(scoped.ServerKey(), nil, nil, map[string]string{"a": "Agency a"})
+
+	// Refresh on pure server-scoped URL must not close "c" as agency_removed.
+	app.OnConfigUpdated(ctx, []models.ObaServer{scoped})
+	if got := dbtest.ID(t, pool, `SELECT count(*) FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL`); got != 1 {
+		t.Fatalf("open episodes after pure server-scoped refresh = %d, want 1", got)
+	}
+}
+
+func TestServerScopedAgencies_UsesDeclaredSetWithoutSnapshotKey(t *testing.T) {
+	cfg := config.NewConfig(4000, "testing", nil)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	app := New(cfg, logger, &http.Client{}, "test", nil, nil, nil, nil)
+
+	const baseURL = "https://declared-only.example.org"
+	scoped := models.ObaServer{ObaBaseURL: baseURL, ServerName: "DeclaredOnly"}
+	// Only "a" has a StaticStore entry; "b" is declared in RouteAgencyIndex without a StaticStore key.
+	app.GtfsService.StaticStore.Set(models.ServerKey(baseURL, "a"), &models.StaticData{})
+	app.GtfsService.RouteAgencyIndex.Replace(scoped.ServerKey(), nil, nil, map[string]string{
+		"a": "Agency a",
+		"b": "Agency b",
+	})
+
+	got, ok := app.serverScopedAgencies(scoped, func(string) bool { return false })
+	if !ok {
+		t.Fatal("serverScopedAgencies returned ok=false, want true")
+	}
+	if !got["a"] || !got["b"] || len(got) != 2 {
+		t.Fatalf("serverScopedAgencies = %v, want {a: true, b: true}", got)
+	}
+}

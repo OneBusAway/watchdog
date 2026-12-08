@@ -76,6 +76,10 @@ type Application struct {
 	// reconcileVehicleEpisodesHook overrides HistoryService.ReconcileOpenVehicleEpisodes
 	// in tests to isolate vehicle-reconciliation failures from unmatched-episode ones.
 	reconcileVehicleEpisodesHook func(context.Context, []models.ObaServer) bool
+	// agencyScopedBaseURLs tracks base URLs that have (or had) an agency-scoped
+	// entry configured, so flushRemovedServerHistory only flushes removed
+	// agency-scoped entries on shared base URLs and skips pure server-scoped URLs.
+	agencyScopedBaseURLs map[string]bool
 	// collectStart is the round-robin start offset into the collection
 	// targets. Each cycle admits targets starting from this offset and then
 	// advances it, so a shared cycle deadline cannot persistently starve
@@ -182,6 +186,7 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 		vehicleHistory:       vehicleHistory,
 		Logger:               logger,
 		Version:              version,
+		agencyScopedBaseURLs: agencyScopedBaseURLsFrom(cfg.GetServers()),
 	}
 
 	historyObserver := historyService.StaticVersionObserver()
@@ -193,4 +198,16 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 	})
 
 	return app
+}
+
+func agencyScopedBaseURLsFrom(servers []models.ObaServer) map[string]bool {
+	urls := make(map[string]bool)
+	for _, s := range servers {
+		if !s.IsServerScoped() {
+			if baseURL := utils.SanitizeServerURL(s.ObaBaseURL); baseURL != "" {
+				urls[baseURL] = true
+			}
+		}
+	}
+	return urls
 }
