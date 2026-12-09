@@ -1128,7 +1128,7 @@ func TestFlushRemovedServerHistory_PureServerScopedSkipsFlushOnBundleDrop(t *tes
 	response.Data.Entry.StopIDsUnmatched = map[string][]string{"c": {"stop-c"}}
 
 	cfg := config.NewConfig(4000, "testing", []models.ObaServer{scoped})
-	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
 	app.HistoryService.RecordOBAMetrics(ctx, scoped, []models.ObaServer{
 		{AgencyID: "a", AgencyName: "Agency a"},
 		{AgencyID: "c", AgencyName: "Agency c"},
@@ -1147,7 +1147,7 @@ func TestFlushRemovedServerHistory_PureServerScopedSkipsFlushOnBundleDrop(t *tes
 func TestServerScopedAgencies_UsesDeclaredSetWithoutSnapshotKey(t *testing.T) {
 	cfg := config.NewConfig(4000, "testing", nil)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	app := New(cfg, logger, &http.Client{}, "test", nil, nil, nil, nil)
+	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, nil, nil, nil)
 
 	const baseURL = "https://declared-only.example.org"
 	scoped := models.ObaServer{ObaBaseURL: baseURL, ServerName: "DeclaredOnly"}
@@ -1185,7 +1185,7 @@ func TestFlushRemovedServerHistory_SharedToServerScopedRetriesFailedFlush(t *tes
 	}
 
 	cfg := config.NewConfig(4000, "testing", []models.ObaServer{mixed, mixedB})
-	app := New(cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
 	app.HistoryService.RecordOBAMetrics(ctx, mixed, []models.ObaServer{{AgencyID: "a", AgencyName: "Agency a"}}, response([]string{"a"}, map[string][]string{"a": {"1"}}), t0)
 	app.HistoryService.RecordOBAMetrics(ctx, mixedB, []models.ObaServer{mixedB}, response([]string{"b"}, map[string][]string{"b": {"2"}}), t0)
 	app.GtfsService.RouteAgencyIndex.Replace(mixed.ServerKey(), nil, nil, map[string]string{"a": "Agency a"})
