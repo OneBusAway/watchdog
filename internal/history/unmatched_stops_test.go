@@ -1519,3 +1519,30 @@ func TestRecordOBAMetrics_ClustersStationPlatformAndBoardingArea(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Shutdown stops trigger 2 on the publication path, not the version write.
+func TestStaticVersionObserver_Shutdown(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	// With no static version yet, only trigger 2 can write this metadata.
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}}), stopT0)
+	store := gtfs.NewStaticStore()
+	store.Set(models.ServerKey(stopServer.ObaBaseURL, "a"), &models.StaticData{Stops: []remoteGtfs.Stop{testStop("1", "Main St", nil)}})
+	h.SetStaticStore(store)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	h.SetShutdownContext(canceled)
+
+	h.StaticVersionObserver()(gtfs.StaticVersionPublication{
+		Server:      stopServer,
+		PublishedAt: stopT0.Add(time.Hour),
+		Feeds:       []gtfs.StaticFeedContent{{URL: testFeedURL, ContentSHA256: hashOf("feed")}},
+		Agencies:    []gtfs.StaticPublishedAgency{{AgencyID: "a", AgencyName: "Agency a"}},
+	})
+
+	if _, ok := h.CurrentStaticVersion(stopServer.ServerKey()); !ok {
+		t.Error("static version was not recorded")
+	}
+	if n := count(t, pool, "stop_metadata_version"); n != 0 {
+		t.Errorf("got %d metadata rows, want 0", n)
+	}
+}

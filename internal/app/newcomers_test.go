@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"log/slog"
 	"net/http"
 	"os"
@@ -133,7 +134,7 @@ func TestNewlyAddedServersSeededFromBootConfig(t *testing.T) {
 	cfg := config.NewConfig(4000, "testing", []models.ObaServer{booted})
 	logger := slog.New(slog.NewTextHandler(os.Stdout, nil))
 
-	app := New(cfg, logger, &http.Client{}, "test", config.NewDroppedServersStore(), nil, nil, nil)
+	app := New(context.Background(), cfg, logger, &http.Client{}, "test", config.NewDroppedServersStore(), nil, nil, nil)
 
 	assertServerKeys(t, app.NewlyAddedServers([]models.ObaServer{booted}))
 

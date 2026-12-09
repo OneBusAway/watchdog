@@ -286,7 +286,7 @@ func TestBackendStaleAfterRestart(t *testing.T) {
 	h.hash.Store(feedHash(replaced))
 	restart := func() {
 		cfg := config.NewConfig(4000, "testing", []models.ObaServer{h.server})
-		h.app = New(cfg, h.app.Logger, &http.Client{Timeout: 5 * time.Second}, "test", config.NewDroppedServersStore(), pool, nil, nil)
+		h.app = New(context.Background(), cfg, h.app.Logger, &http.Client{Timeout: 5 * time.Second}, "test", config.NewDroppedServersStore(), pool, nil, nil)
 		h.app.GtfsService.StartStaticRefreshCampaigns(h.ctx, []models.ObaServer{h.server}, gtfs.StaticRefreshStartup, 1)
 		h.waitForStaticCampaign(t)
 	}

@@ -68,6 +68,8 @@ type HistoryService struct {
 	// startedAt is when this process started applying the vehicle anomaly
 	// rules: the effective_at of any rule version it records.
 	startedAt time.Time
+	// shutdownCtx stops trigger 2 on the publication path.
+	shutdownCtx context.Context
 }
 
 // NewHistoryService builds the service from the investigation pool (which may
@@ -77,6 +79,7 @@ type HistoryService struct {
 func NewHistoryService(pool *pgxpool.Pool, logger *slog.Logger, version string, servers []models.ObaServer) *HistoryService {
 	return &HistoryService{
 		pool:          pool,
+		shutdownCtx:   context.Background(),
 		logger:        logger,
 		version:       version,
 		resolver:      NewServerNameResolver(servers),
@@ -93,6 +96,11 @@ func NewHistoryService(pool *pgxpool.Pool, logger *slog.Logger, version string, 
 // app.New calls it once, before collection starts.
 func (h *HistoryService) SetStaticStore(store *gtfs.StaticStore) {
 	h.staticStore = store
+}
+
+// SetShutdownContext sets the context that is canceled at shutdown.
+func (h *HistoryService) SetShutdownContext(ctx context.Context) {
+	h.shutdownCtx = ctx
 }
 
 // SetServers updates the configured servers for canonical name resolution.

@@ -190,7 +190,7 @@ func main() {
 	// reported (by variable name, never value) and leaves it disabled.
 	backupCfg := sidecarBackupConfig(logger)
 
-	app := app.New(&cfg, logger, client, version, droppedStore, investigationDB, investigationTokens, backupCfg)
+	app := app.New(ctx, &cfg, logger, client, version, droppedStore, investigationDB, investigationTokens, backupCfg)
 
 	// Insert the stop cluster scheme investigation history assigns stops
 	// under, if it is missing. A no-op without the investigation store.
