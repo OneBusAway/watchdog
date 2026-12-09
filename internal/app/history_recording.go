@@ -149,6 +149,17 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 		configuredAgencies[baseURL][server.AgencyID] = true
 	}
 	ok := true
+	// Record any base URLs that currently have agency-scoped entries so a
+	// subsequent refresh that removes the last agency-scoped entry on a shared
+	// base URL still flushes it as agency_removed.
+	if app.agencyScopedBaseURLs == nil {
+		app.agencyScopedBaseURLs = make(map[string]bool)
+	}
+	for baseURL, agencies := range configuredAgencies {
+		if len(agencies) > 0 {
+			app.agencyScopedBaseURLs[baseURL] = true
+		}
+	}
 	for _, baseURL := range app.HistoryService.TrackedServerURLs() {
 		if !configuredURLs[baseURL] {
 			app.HistoryService.CloseServer(ctx, baseURL)
@@ -164,6 +175,13 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 			keep[agencyID] = true
 		}
 		if sServer, hasServerScoped := serverScopedServers[baseURL]; hasServerScoped {
+			// Skip FlushAgencies on pure server-scoped URLs (no agency-scoped
+			// entries now or previously): a bundle-dropped agency on a pure
+			// server-scoped URL closes deterministically as agency_unlisted on
+			// the collection tick rather than racing with agency_removed.
+			if len(configuredAgencies[baseURL]) == 0 && !app.agencyScopedBaseURLs[baseURL] {
+				continue
+			}
 			isConfigured := func(id string) bool {
 				return configuredAgencies[baseURL] != nil && configuredAgencies[baseURL][id]
 			}
@@ -180,7 +198,16 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 			}
 		}
 
-		app.HistoryService.FlushAgencies(ctx, baseURL, keep)
+		if !app.HistoryService.FlushAgencies(ctx, baseURL, keep) {
+			// Keep agencyScopedBaseURLs[baseURL] so the next refresh retries.
+			ok = false
+			continue
+		}
+		if len(configuredAgencies[baseURL]) > 0 {
+			app.agencyScopedBaseURLs[baseURL] = true
+		} else {
+			delete(app.agencyScopedBaseURLs, baseURL)
+		}
 	}
 
 	if !app.HistoryService.ReconcileRemovedServers(ctx, servers) {
@@ -254,6 +281,14 @@ func (app *Application) reconcileUnmatchedEpisodesAtStartup(ctx context.Context,
 			serverByURL[baseURL] = server
 		}
 	}
+	if app.agencyScopedBaseURLs == nil {
+		app.agencyScopedBaseURLs = make(map[string]bool)
+	}
+	for baseURL, agencies := range configuredAgencies {
+		if len(agencies) > 0 {
+			app.agencyScopedBaseURLs[baseURL] = true
+		}
+	}
 	ok := true
 	for baseURL := range allURLs {
 		keep := configuredAgencies[baseURL]
@@ -305,24 +340,10 @@ func (app *Application) serverScopedAgencies(server models.ObaServer, isConfigur
 	declared := app.GtfsService.RouteAgencyIndex.AgencyNames(serverKey)
 	agencies := make(map[string]bool, len(declared))
 	for agencyID := range declared {
-		if agencyID == "" {
+		if agencyID == "" || isConfiguredAgency(agencyID) {
 			continue
 		}
-		// Skip keys that belong to a configured agency entry on the same base URL.
-		if isConfiguredAgency != nil {
-			if isConfiguredAgency(agencyID) {
-				continue
-			}
-		} else {
-			key := models.ServerKey(server.ObaBaseURL, agencyID)
-			if app.GtfsService.StaticStore.IsConfiguredAgencyEntry(key) {
-				continue
-			}
-		}
-		key := models.ServerKey(server.ObaBaseURL, agencyID)
-		if _, ok := app.GtfsService.StaticStore.Get(key); ok {
-			agencies[agencyID] = true
-		}
+		agencies[agencyID] = true
 	}
 	return agencies, true
 }
@@ -335,9 +356,11 @@ func (app *Application) hasOpenUnmatchedEpisodes(ctx context.Context, server mod
 	if app.InvestigationDB == nil {
 		return false
 	}
+	queryCtx, cancel := context.WithTimeout(ctx, historyFlushTimeout)
+	defer cancel()
 	baseURL := utils.SanitizeServerURL(server.ObaBaseURL)
 	q := dbgen.New(app.InvestigationDB)
-	stops, err := q.ListOpenUnmatchedStopEpisodesForServer(ctx, baseURL)
+	stops, err := q.ListOpenUnmatchedStopEpisodesForServer(queryCtx, baseURL)
 	if err != nil {
 		if app.Logger != nil {
 			app.Logger.Error("Failed to list open unmatched-stop episodes for server",
@@ -351,7 +374,7 @@ func (app *Application) hasOpenUnmatchedEpisodes(ctx context.Context, server mod
 	if len(stops) > 0 {
 		return true
 	}
-	trips, err := q.ListOpenUnmatchedTripEpisodesForServer(ctx, baseURL)
+	trips, err := q.ListOpenUnmatchedTripEpisodesForServer(queryCtx, baseURL)
 	if err != nil {
 		if app.Logger != nil {
 			app.Logger.Error("Failed to list open unmatched-trip episodes for server",

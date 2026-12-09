@@ -416,7 +416,7 @@ func (h *HistoryService) ReplacedStaticHash(ctx context.Context, server models.O
 	if err != nil {
 		// A canceled campaign (shutdown or a config change) is not a failure.
 		if !errors.Is(err, pgx.ErrNoRows) && ctx.Err() == nil {
-			reportWriteFailure(h.logger, staticVersionStep, publicationTags(server), fmt.Errorf("read replaced static version: %w", err))
+			reportReadFailure(h.logger, staticVersionStep, publicationTags(server), fmt.Errorf("read replaced static version: %w", err))
 		}
 		return ""
 	}
