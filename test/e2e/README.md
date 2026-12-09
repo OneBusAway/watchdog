@@ -59,7 +59,7 @@ A new scenario needs a hostname alias for feedsim in `docker-compose.yml` and an
 ```yaml
 name: Vehicle anomaly episodes open on a fault and close on recovery
 scenario: vehicle-anomalies        # the feedsim scenario this case drives
-pending: "OneBusAway/watchdog#157" # optional: failures are skipped; a pass is an error
+pending: "OneBusAway/watchdog#157" # optional: failures are skipped, except feedsim control errors such as an unknown phase; a pass is an error
 independent_steps: false           # optional: true keeps running the later steps after a failing step; see below
 steps:
   - name: faulty
