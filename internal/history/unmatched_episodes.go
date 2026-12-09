@@ -652,8 +652,20 @@ func (h *HistoryService) recordEpisodeChanges(ctx context.Context, q *dbgen.Quer
 	stops := newStaticStopIndex(h.staticStore, server)
 	trips := h.newStaticTripIndex(server)
 	opened := make(map[unmatchedKey]*openEpisode, len(plan.opens))
-	schemeEnsured := false
+
+	// Separate stop and trip opens so trips can be batched; batching keeps
+	// the shared transaction fast so trip spikes commit within writeTimeout.
+	var stopOpens, tripOpens []unmatchedKey
 	for _, key := range plan.opens {
+		if key.kind == unmatchedTrip {
+			tripOpens = append(tripOpens, key)
+		} else {
+			stopOpens = append(stopOpens, key)
+		}
+	}
+
+	schemeEnsured := false
+	for _, key := range stopOpens {
 		episode, err := openUnmatchedEpisode(ctx, q, key, agencyIDs[key.agencyID], responseAgencyIDs[key.agencyID], observedAt)
 		if err != nil {
 			return nil, fmt.Errorf("server %q: %w", server.ServerName, err)
@@ -668,11 +680,20 @@ func (h *HistoryService) recordEpisodeChanges(ctx context.Context, q *dbgen.Quer
 		opened[key] = episode
 	}
 
+	if err := openBatchUnmatchedTrips(ctx, q, server, tripOpens, agencyIDs, responseAgencyIDs, observedAt, version, hasVersion, trips, opened); err != nil {
+		return nil, err
+	}
+
+	var closeItems []closeEpisodeItem
 	for _, key := range plan.closes {
-		episode := open[key]
-		if err := closeEpisode(ctx, q, episode, responseAgencyIDs[key.agencyID], closeReasonNotReported); err != nil {
-			return nil, fmt.Errorf("server %q: close unmatched %s %q: %w", server.ServerName, key.kind, key.id, err)
-		}
+		closeItems = append(closeItems, closeEpisodeItem{
+			episode:   open[key],
+			closingID: responseAgencyIDs[key.agencyID],
+			reason:    closeReasonNotReported,
+		})
+	}
+	if err := batchCloseEpisodes(ctx, q, closeItems); err != nil {
+		return nil, fmt.Errorf("server %q: %w", server.ServerName, err)
 	}
 	// Unlisted agencies have no complete response in this poll to close
 	// against, so their episodes close against their last complete one.
@@ -686,6 +707,266 @@ func (h *HistoryService) recordEpisodeChanges(ctx context.Context, q *dbgen.Quer
 		}
 	}
 	return opened, nil
+}
+
+type reportedTripKey struct {
+	agencyID int64
+	tripID   string
+}
+
+func openBatchUnmatchedTrips(
+	ctx context.Context,
+	q *dbgen.Queries,
+	server models.ObaServer,
+	keys []unmatchedKey,
+	agencyIDs map[string]int64,
+	responseAgencyIDs map[string]int64,
+	observedAt time.Time,
+	version staticVersion,
+	hasVersion bool,
+	trips *staticTripIndex,
+	opened map[unmatchedKey]*openEpisode,
+) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	const chunkSize = 1000
+	for i := 0; i < len(keys); i += chunkSize {
+		end := i + chunkSize
+		if end > len(keys) {
+			end = len(keys)
+		}
+		chunk := keys[i:end]
+		if err := openTripChunk(ctx, q, server, chunk, agencyIDs, responseAgencyIDs, observedAt, version, hasVersion, trips, opened); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureReportedTripIDs ensures reported_trip rows exist for the given pairs
+// and returns their IDs. It retries missing trips once with a fresh statement
+// snapshot to handle concurrent first-insert races under READ COMMITTED (#326, #597).
+func ensureReportedTripIDs(
+	ctx context.Context,
+	q *dbgen.Queries,
+	agencyIDs []int64,
+	tripIDs []string,
+) (map[reportedTripKey]int64, error) {
+	if len(agencyIDs) != len(tripIDs) {
+		return nil, fmt.Errorf("ensureReportedTripIDs: length mismatch: %d agencies, %d trips", len(agencyIDs), len(tripIDs))
+	}
+	if len(agencyIDs) == 0 {
+		return make(map[reportedTripKey]int64), nil
+	}
+
+	reportedRows, err := q.EnsureReportedTrips(ctx, dbgen.EnsureReportedTripsParams{
+		AgencyIds:  agencyIDs,
+		ObaTripIds: tripIDs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ensure reported trips: %w", err)
+	}
+	reportedMap := make(map[reportedTripKey]int64, len(reportedRows))
+	for _, r := range reportedRows {
+		reportedMap[reportedTripKey{agencyID: r.AgencyID, tripID: r.ObaTripID}] = r.ReportedTripID
+	}
+
+	// Retry missing trips once with a fresh statement snapshot to handle
+	// concurrent first-insert races under READ COMMITTED (#326, #597).
+	var missingAgencyIDs []int64
+	var missingTripIDs []string
+	for i := range tripIDs {
+		k := reportedTripKey{agencyID: agencyIDs[i], tripID: tripIDs[i]}
+		if _, ok := reportedMap[k]; !ok {
+			missingAgencyIDs = append(missingAgencyIDs, agencyIDs[i])
+			missingTripIDs = append(missingTripIDs, tripIDs[i])
+		}
+	}
+	if len(missingAgencyIDs) > 0 {
+		secondRows, err := q.GetReportedTrips(ctx, dbgen.GetReportedTripsParams{
+			AgencyIds:  missingAgencyIDs,
+			ObaTripIds: missingTripIDs,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("retry missing reported trips: %w", err)
+		}
+		for _, r := range secondRows {
+			reportedMap[reportedTripKey{agencyID: r.AgencyID, tripID: r.ObaTripID}] = r.ReportedTripID
+		}
+	}
+	return reportedMap, nil
+}
+
+func openTripChunk(
+	ctx context.Context,
+	q *dbgen.Queries,
+	server models.ObaServer,
+	chunk []unmatchedKey,
+	agencyIDs map[string]int64,
+	responseAgencyIDs map[string]int64,
+	observedAt time.Time,
+	version staticVersion,
+	hasVersion bool,
+	trips *staticTripIndex,
+	opened map[unmatchedKey]*openEpisode,
+) error {
+	agencyIDsList := make([]int64, len(chunk))
+	tripIDsList := make([]string, len(chunk))
+	for j, key := range chunk {
+		agencyIDsList[j] = agencyIDs[key.agencyID]
+		tripIDsList[j] = key.id
+	}
+	reportedMap, err := ensureReportedTripIDs(ctx, q, agencyIDsList, tripIDsList)
+	if err != nil {
+		return fmt.Errorf("server %q: %w", server.ServerName, err)
+	}
+	reportedTripIDs := make([]int64, len(chunk))
+	tripAgencyIDs := make([]int64, len(chunk))
+	firstRespAgencyIDs := make([]int64, len(chunk))
+	observedAts := make([]time.Time, len(chunk))
+	for j, key := range chunk {
+		aID := agencyIDs[key.agencyID]
+		repID, ok := reportedMap[reportedTripKey{agencyID: aID, tripID: key.id}]
+		if !ok {
+			return fmt.Errorf("server %q: missing reported trip ID for %s/%s", server.ServerName, key.agencyID, key.id)
+		}
+		reportedTripIDs[j] = repID
+		tripAgencyIDs[j] = aID
+		firstRespAgencyIDs[j] = responseAgencyIDs[key.agencyID]
+		observedAts[j] = observedAt
+	}
+	episodeRows, err := q.InsertUnmatchedTripEpisodes(ctx, dbgen.InsertUnmatchedTripEpisodesParams{
+		ReportedTripIds:        reportedTripIDs,
+		AgencyIds:              tripAgencyIDs,
+		FirstResponseAgencyIds: firstRespAgencyIDs,
+		LastReportedAts:        observedAts,
+	})
+	if err != nil {
+		return fmt.Errorf("server %q: insert unmatched trip episodes: %w", server.ServerName, err)
+	}
+	episodeMap := make(map[int64]int64, len(episodeRows))
+	for _, ep := range episodeRows {
+		episodeMap[ep.ReportedTripID] = ep.UnmatchedTripEpisodeID
+	}
+	for j, key := range chunk {
+		repID := reportedTripIDs[j]
+		epID := episodeMap[repID]
+		opened[key] = &openEpisode{
+			kind:           unmatchedTrip,
+			agencyID:       tripAgencyIDs[j],
+			reportedID:     repID,
+			episodeID:      epID,
+			lastReportedAt: observedAt,
+		}
+	}
+
+	if !hasVersion {
+		return nil
+	}
+
+	type tripMetaLookup struct {
+		episode *openEpisode
+		facts   tripFacts
+	}
+	var needMeta []tripMetaLookup
+	for _, key := range chunk {
+		lookup, ok := trips.lookup(version, key.agencyID, key.id)
+		if !ok {
+			continue
+		}
+		needMeta = append(needMeta, tripMetaLookup{
+			episode: opened[key],
+			facts:   tripFactsFor(lookup),
+		})
+	}
+	if len(needMeta) == 0 {
+		return nil
+	}
+
+	repIDs := make([]int64, len(needMeta))
+	for j, m := range needMeta {
+		repIDs[j] = m.episode.reportedID
+	}
+	existingRows, err := q.GetNewestTripMetadataForTrips(ctx, repIDs)
+	if err != nil {
+		return fmt.Errorf("server %q: get newest trip metadata: %w", server.ServerName, err)
+	}
+	existingMap := make(map[int64]dbgen.TripMetadataVersion, len(existingRows))
+	for _, r := range existingRows {
+		existingMap[r.ReportedTripID] = r
+	}
+
+	var (
+		insertStaticIDs []int64
+		insertAgencyIDs []int64
+		insertRepIDs    []int64
+		insertFounds    []bool
+		insertRoutes    []string
+		insertServices  []string
+		insertBlocks    []string
+	)
+	metadataIDByReported := make(map[int64]int64, len(needMeta))
+	for _, m := range needMeta {
+		rID := m.episode.reportedID
+		if exist, ok := existingMap[rID]; ok && tripFactsFromRow(exist).equal(m.facts) {
+			metadataIDByReported[rID] = exist.TripMetadataVersionID
+		} else {
+			insertStaticIDs = append(insertStaticIDs, version.id)
+			insertAgencyIDs = append(insertAgencyIDs, m.episode.agencyID)
+			insertRepIDs = append(insertRepIDs, rID)
+			insertFounds = append(insertFounds, m.facts.found)
+			insertRoutes = append(insertRoutes, stringFromPtr(m.facts.routeID))
+			insertServices = append(insertServices, stringFromPtr(m.facts.serviceID))
+			insertBlocks = append(insertBlocks, stringFromPtr(m.facts.blockID))
+		}
+	}
+
+	if len(insertRepIDs) > 0 {
+		newRows, err := q.InsertTripMetadataVersions(ctx, dbgen.InsertTripMetadataVersionsParams{
+			GtfsStaticVersionIds: insertStaticIDs,
+			AgencyIds:            insertAgencyIDs,
+			ReportedTripIds:      insertRepIDs,
+			StaticTripFounds:     insertFounds,
+			RouteIds:             insertRoutes,
+			ServiceIds:           insertServices,
+			BlockIds:             insertBlocks,
+		})
+		if err != nil {
+			return fmt.Errorf("server %q: insert trip metadata versions: %w", server.ServerName, err)
+		}
+		for _, r := range newRows {
+			metadataIDByReported[r.ReportedTripID] = r.TripMetadataVersionID
+		}
+	}
+
+	linkEpisodeIDs := make([]int64, len(needMeta))
+	linkMetaIDs := make([]int64, len(needMeta))
+	linkRepIDs := make([]int64, len(needMeta))
+	linkAgencyIDs := make([]int64, len(needMeta))
+	for j, m := range needMeta {
+		rID := m.episode.reportedID
+		linkEpisodeIDs[j] = m.episode.episodeID
+		linkMetaIDs[j] = metadataIDByReported[rID]
+		linkRepIDs[j] = rID
+		linkAgencyIDs[j] = m.episode.agencyID
+	}
+	if err := q.LinkUnmatchedTripEpisodeMetadatas(ctx, dbgen.LinkUnmatchedTripEpisodeMetadatasParams{
+		UnmatchedTripEpisodeIds: linkEpisodeIDs,
+		TripMetadataVersionIds:  linkMetaIDs,
+		ReportedTripIds:         linkRepIDs,
+		AgencyIds:               linkAgencyIDs,
+	}); err != nil {
+		return fmt.Errorf("server %q: link trip episode metadatas: %w", server.ServerName, err)
+	}
+	return nil
+}
+
+func stringFromPtr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }
 
 // openUnmatchedEpisode records the reported identity and opens its episode.
@@ -722,27 +1003,72 @@ func openUnmatchedEpisode(ctx context.Context, q *dbgen.Queries, key unmatchedKe
 	return episode, nil
 }
 
+type closeEpisodeItem struct {
+	episode   *openEpisode
+	closingID int64
+	reason    string
+}
+
+func batchCloseEpisodes(ctx context.Context, q *dbgen.Queries, items []closeEpisodeItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	const chunkSize = 1000
+	for i := 0; i < len(items); i += chunkSize {
+		end := i + chunkSize
+		if end > len(items) {
+			end = len(items)
+		}
+		chunk := items[i:end]
+		var (
+			stopIDs, tripIDs               []int64
+			stopClosingIDs, tripClosingIDs []int64
+			stopTimes, tripTimes           []time.Time
+			stopReasons, tripReasons       []string
+		)
+		for _, it := range chunk {
+			if it.episode.kind == unmatchedTrip {
+				tripIDs = append(tripIDs, it.episode.episodeID)
+				tripClosingIDs = append(tripClosingIDs, it.closingID)
+				tripTimes = append(tripTimes, it.episode.lastReportedAt)
+				tripReasons = append(tripReasons, it.reason)
+			} else {
+				stopIDs = append(stopIDs, it.episode.episodeID)
+				stopClosingIDs = append(stopClosingIDs, it.closingID)
+				stopTimes = append(stopTimes, it.episode.lastReportedAt)
+				stopReasons = append(stopReasons, it.reason)
+			}
+		}
+		if len(stopIDs) > 0 {
+			if _, err := q.CloseUnmatchedStopEpisodes(ctx, dbgen.CloseUnmatchedStopEpisodesParams{
+				EpisodeIds:               stopIDs,
+				ClosingResponseAgencyIds: stopClosingIDs,
+				CloseReasons:             stopReasons,
+				LastReportedAts:          stopTimes,
+			}); err != nil {
+				return fmt.Errorf("close unmatched-stop episodes: %w", err)
+			}
+		}
+		if len(tripIDs) > 0 {
+			if _, err := q.CloseUnmatchedTripEpisodes(ctx, dbgen.CloseUnmatchedTripEpisodesParams{
+				EpisodeIds:               tripIDs,
+				ClosingResponseAgencyIds: tripClosingIDs,
+				CloseReasons:             tripReasons,
+				LastReportedAts:          tripTimes,
+			}); err != nil {
+				return fmt.Errorf("close unmatched-trip episodes: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
 // closeEpisode closes an open episode against closingID. last_reported_at is
 // the time held in memory, so a closed episode is always exact.
 func closeEpisode(ctx context.Context, q *dbgen.Queries, episode *openEpisode, closingID int64, reason string) error {
-	var err error
-	switch episode.kind {
-	case unmatchedTrip:
-		_, err = q.CloseUnmatchedTripEpisode(ctx, dbgen.CloseUnmatchedTripEpisodeParams{
-			ClosingResponseAgencyID: closingID,
-			CloseReason:             ptr(reason),
-			LastReportedAt:          episode.lastReportedAt,
-			UnmatchedTripEpisodeID:  episode.episodeID,
-		})
-	default:
-		_, err = q.CloseUnmatchedStopEpisode(ctx, dbgen.CloseUnmatchedStopEpisodeParams{
-			ClosingResponseAgencyID: closingID,
-			CloseReason:             ptr(reason),
-			LastReportedAt:          episode.lastReportedAt,
-			UnmatchedStopEpisodeID:  episode.episodeID,
-		})
-	}
-	return err
+	return batchCloseEpisodes(ctx, q, []closeEpisodeItem{
+		{episode: episode, closingID: closingID, reason: reason},
+	})
 }
 
 // linkOpenedMetadata is trigger 1 for either kind.
@@ -1049,10 +1375,16 @@ func closeDisappearedAgencyEpisodes(ctx context.Context, q *dbgen.Queries, serve
 		if err != nil {
 			return err
 		}
+		var closeItems []closeEpisodeItem
 		for _, episode := range group {
-			if err := closeEpisode(ctx, q, episode, closingID, reason); err != nil {
-				return fmt.Errorf("close %s episode %d (%s): %w", episode.kind, episode.episodeID, reason, err)
-			}
+			closeItems = append(closeItems, closeEpisodeItem{
+				episode:   episode,
+				closingID: closingID,
+				reason:    reason,
+			})
+		}
+		if err := batchCloseEpisodes(ctx, q, closeItems); err != nil {
+			return fmt.Errorf("close %s disappeared agency episodes (%s): %w", reason, group[0].kind, err)
 		}
 	}
 	return nil

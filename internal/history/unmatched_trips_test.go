@@ -2,11 +2,13 @@ package history
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
@@ -480,4 +482,133 @@ func TestRecordOBAMetrics_TripFailedWriteReplayedWithOwnTime(t *testing.T) {
 	if got := onlyTripEpisode(t, pool).openedAt; !got.Equal(stopT0) {
 		t.Fatalf("opened at %v, want the failed poll's time %v", got, stopT0)
 	}
+}
+
+func TestRecordOBAMetrics_LargeTripListCommitsWithinTimeout(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	const numTrips = 2500
+	tripIDs := make([]string, numTrips)
+	for i := 0; i < numTrips; i++ {
+		tripIDs[i] = fmt.Sprintf("trip-%04d", i)
+	}
+
+	reported := tripsResponse([]string{"a"}, map[string][]string{"a": tripIDs})
+	reported.Data.Entry.StopIDsUnmatched = map[string][]string{"a": {"stop-1", "stop-2"}}
+	reported.Data.Entry.StopIDsUnmatchedCount = map[string]int{"a": 2}
+
+	start := time.Now()
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), reported, stopT0)
+	elapsed := time.Since(start)
+
+	if elapsed >= writeTimeout {
+		t.Fatalf("opening %d unmatched trips took %v, want < %v", numTrips, elapsed, writeTimeout)
+	}
+	if n := count(t, pool, "unmatched_trip_episode"); n != numTrips {
+		t.Fatalf("got %d trip episodes, want %d", n, numTrips)
+	}
+	if n := count(t, pool, "unmatched_stop_episode"); n != 2 {
+		t.Fatalf("got %d stop episodes, want 2 (stops must commit alongside batched trips)", n)
+	}
+
+	// The subsequent poll closing them must also commit within writeTimeout.
+	quiet := tripsResponse([]string{"a"}, map[string][]string{})
+	startClose := time.Now()
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), quiet, stopT0.Add(time.Minute))
+	elapsedClose := time.Since(startClose)
+
+	if elapsedClose >= writeTimeout {
+		t.Fatalf("closing %d unmatched trips took %v, want < %v", numTrips, elapsedClose, writeTimeout)
+	}
+
+	var closedCount int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM unmatched_trip_episode WHERE close_reason = 'not_reported'`).Scan(&closedCount); err != nil {
+		t.Fatal(err)
+	}
+	if closedCount != numTrips {
+		t.Fatalf("closed trip episodes = %d, want %d", closedCount, numTrips)
+	}
+}
+
+func TestGetNewestTripMetadataForTrips_PublishedAtOrdering(t *testing.T) {
+	pool := newMigratedPool(t)
+	serverID := mustEnsureServer(t, pool, testServer)
+
+	var agencyID int64
+	inTx(t, pool, func(q *dbgen.Queries) error {
+		var err error
+		agencyID, err = ensureAgency(ctx, q, serverID, "S", "1", "")
+		return err
+	})
+
+	tOld := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	tNew := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+
+	var vOldID, vNewID int64
+	inTx(t, pool, func(q *dbgen.Queries) error {
+		var err error
+		vOldID, err = q.InsertGTFSStaticVersion(ctx, dbgen.InsertGTFSStaticVersionParams{
+			ServerID:    serverID,
+			PublishedAt: tOld,
+		})
+		if err != nil {
+			return err
+		}
+
+		vNewID, err = q.InsertGTFSStaticVersion(ctx, dbgen.InsertGTFSStaticVersionParams{
+			ServerID:    serverID,
+			PublishedAt: tNew,
+		})
+		return err
+	})
+
+	var repID int64
+	inTx(t, pool, func(q *dbgen.Queries) error {
+		var err error
+		repID, err = ensureReportedTrip(ctx, q, agencyID, "trip_ordering_test")
+		return err
+	})
+
+	// Insert metadata for vNew FIRST (lower trip_metadata_version_id), then vOld.
+	// Sorting by trip_metadata_version_id DESC would pick vOld, but sorting by
+	// g.published_at DESC picks vNew, matching GetNewestTripMetadataForTrip.
+	inTx(t, pool, func(q *dbgen.Queries) error {
+		rNew := "new_version_route"
+		_, err := q.InsertTripMetadataVersion(ctx, dbgen.InsertTripMetadataVersionParams{
+			GtfsStaticVersionID: vNewID,
+			AgencyID:            agencyID,
+			ReportedTripID:      repID,
+			StaticTripFound:     true,
+			RouteID:             &rNew,
+		})
+		if err != nil {
+			return err
+		}
+		rOld := "old_version_route"
+		_, err = q.InsertTripMetadataVersion(ctx, dbgen.InsertTripMetadataVersionParams{
+			GtfsStaticVersionID: vOldID,
+			AgencyID:            agencyID,
+			ReportedTripID:      repID,
+			StaticTripFound:     true,
+			RouteID:             &rOld,
+		})
+		return err
+	})
+
+	inTx(t, pool, func(q *dbgen.Queries) error {
+		rows, err := q.GetNewestTripMetadataForTrips(ctx, []int64{repID})
+		if err != nil {
+			return err
+		}
+		if len(rows) != 1 {
+			t.Fatalf("got %d rows, want 1", len(rows))
+		}
+		if rows[0].GtfsStaticVersionID != vNewID {
+			t.Fatalf("got version ID %d (published_at %v), want %d (published_at %v)",
+				rows[0].GtfsStaticVersionID, tOld, vNewID, tNew)
+		}
+		if rows[0].RouteID == nil || *rows[0].RouteID != "new_version_route" {
+			t.Fatalf("got route_id %v, want 'new_version_route'", rows[0].RouteID)
+		}
+		return nil
+	})
 }

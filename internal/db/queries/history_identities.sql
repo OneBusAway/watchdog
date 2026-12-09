@@ -107,3 +107,31 @@ UNION ALL
 SELECT reported_trip_id FROM reported_trip
 WHERE agency_id = @agency_id AND oba_trip_id = @oba_trip_id
 LIMIT 1;
+
+-- name: EnsureReportedTrips :many
+WITH input AS (
+    SELECT DISTINCT unnest(@agency_ids::bigint[]) AS agency_id,
+                    unnest(@oba_trip_ids::text[]) AS oba_trip_id
+),
+inserted AS (
+    INSERT INTO reported_trip (agency_id, oba_trip_id)
+    SELECT agency_id, oba_trip_id FROM input
+    ON CONFLICT (agency_id, oba_trip_id) DO NOTHING
+    RETURNING reported_trip_id, agency_id, oba_trip_id
+)
+SELECT i.reported_trip_id, i.agency_id, i.oba_trip_id FROM inserted i
+UNION ALL
+SELECT r.reported_trip_id, r.agency_id, r.oba_trip_id
+FROM reported_trip r
+JOIN input inp ON r.agency_id = inp.agency_id AND r.oba_trip_id = inp.oba_trip_id
+WHERE NOT EXISTS (
+    SELECT 1 FROM inserted i WHERE i.agency_id = inp.agency_id AND i.oba_trip_id = inp.oba_trip_id
+);
+
+-- name: GetReportedTrips :many
+SELECT r.reported_trip_id, r.agency_id, r.oba_trip_id
+FROM reported_trip r
+JOIN (
+    SELECT DISTINCT unnest(@agency_ids::bigint[]) AS agency_id,
+                    unnest(@oba_trip_ids::text[]) AS oba_trip_id
+) inp ON r.agency_id = inp.agency_id AND r.oba_trip_id = inp.oba_trip_id;
