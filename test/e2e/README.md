@@ -61,11 +61,13 @@ name: Vehicle anomaly episodes open on a fault and close on recovery
 scenario: vehicle-anomalies        # the feedsim scenario this case drives
 pending: "OneBusAway/watchdog#157" # optional: failures are skipped; a pass is an error
 independent_steps: false           # optional: true keeps running the later steps after a failing step; see below
+runs_alone: false                  # optional: true runs this scenario on its own, before the parallel ones; see below
 steps:
   - name: faulty
     phase: faulty                  # feedsim phase to switch to before the checks; see below
     collect_within: 30s            # how long to wait for Watchdog to fetch the phase; the default is 30s; only on a step with phase
     client_gave_up: [vehicle_positions] # optional: fail unless Watchdog gave up on these resources during an injected delay; only on a step with phase
+    skip_completed_collection: false # optional: true doesn't wait for a completed collection; only on a step with phase; see below
     checks:
       - name: one open episode per anomaly
         get: /v1/vehicle-anomaly-episodes?server_id={server_id}&status=open
@@ -87,7 +89,15 @@ Each case starts by resetting its scenario to the first phase.
 
 **Phases and collection:** Watchdog fetches from feedsim on its own schedule, so after a switch the runner can't assume Watchdog has seen the new phase. A step with `phase` therefore starts a new activation with its own ID, and waits until feedsim reports that Watchdog has been served every resource the phase lists in `requires` (see the [feedsim README](../../tools/feedsim/README.md#activations-and-request-tracking)). Only then do its checks run. A step without `phase` doesn't wait, since nothing changed.
 
-Collection only proves that Watchdog received the data. The checks still retry until Watchdog has processed it.
+Collection only proves that Watchdog received the data. So the step then reads `watchdog_collection_last_completed_timestamp_seconds` from Watchdog's `/metrics`, and waits until it is in a later second than the time feedsim served the last required resource. Watchdog sets that gauge when a collection cycle has fetched, processed and written to the database every configured server. A cycle that completed after the serve started after it, so once it has completed, Watchdog has processed the phase's data. Only then do the checks run.
+
+The runner asks `/metrics` for the gauge by name, which makes Watchdog read it for that request instead of serving the copy it caches for 10 seconds.
+
+What a completed collection doesn't prove:
+
+- Work Watchdog does outside the collection cycle, such as downloading a static bundle, may still be running. The checks still retry until their result appears.
+- A cycle cut short by its deadline doesn't move the gauge. A phase that makes every cycle run into the deadline, such as `feed-outage`'s `vehicle-positions-slow`, never completes a collection, so its step sets `skip_completed_collection: true` and says what shows Watchdog processed the phase instead.
+- The gauge covers every server, so the wait ends only once the cycle has collected every scenario's server, not just the case's own. While a phase cuts every cycle short, no case could see its collection complete, so a case with such a phase sets `runs_alone: true`: its scenario runs on its own, before the scenarios that run in parallel. Once the wait is per server ([#588](https://github.com/OneBusAway/watchdog/issues/588)), this is no longer needed.
 
 **Failures:** a failure usually brings others with it, so the runner keeps them out of the way:
 
@@ -105,11 +115,12 @@ The report lists the failures first, then what was skipped and what was not run.
 | Timeout | Set with | Default | A failure means |
 |---|---|---|---|
 | Collection | `collect_within` on the step | 30s | Watchdog didn't fetch every required resource in time. The failure lists each one with its state, and for failed ones the last status and error |
-| Processing | `within` on the check | 30s | The resources were served, but the expected result didn't appear. It starts once collection is complete, and the failure says how long collection took |
+| Completed collection | fixed | 30s | Watchdog fetched the phase but reported no collection completed after it. The failure gives the last completed collection, or why the runner couldn't read it. A cycle's deadline is twice the 5-second interval, so the cycle that fetched the phase and the next one both end within this |
+| Processing | `within` on the check | 30s | Watchdog completed a collection after the phase, but the expected result didn't appear. It starts once the wait for a completed collection is done, and the failure says how long both stages took |
 
 Every request the runner sends to Watchdog or feedsim also has a timeout of 10 seconds, so a server that stops answering fails the check or the case with an error that names the request, rather than hanging the suite. A check whose last request got no answer at all fails as `no response`.
 
-The collection timeout is never extended. When the processing timeout runs out, the check gets one extension of the same length, with the phase still active, since there's no signal for when Watchdog has finished processing. A check that passes only after the extension doesn't fail the suite, but it's reported as slow, so a regression that makes Watchdog slower still shows up: the test log marks it, and `make e2e` lists every slow check at the end of the run. Pending cases don't get the extension, since they're expected to fail.
+The collection and completed-collection timeouts are never extended. When the processing timeout runs out, the check gets one extension of the same length, with the phase still active, since a completed collection doesn't cover work outside the cycle, and a step can skip that wait. A check that passes only after the extension doesn't fail the suite, but it's reported as slow, so a regression that makes Watchdog slower still shows up: the test log marks it, and `make e2e` lists every slow check at the end of the run. Pending cases don't get the extension, since they're expected to fail.
 
 A check that still gets the wrong HTTP status when its processing timeout runs out fails as `wrong status`, without the extension. The status depends on the request, such as its token, its parameters or whether the record exists, not on how far Watchdog has processed the phase, so waiting longer wouldn't change it.
 
