@@ -394,6 +394,10 @@ func TestRetention_Unreferenced(t *testing.T) {
 	currentVersion := f.staticVersion(configured, daysAgo(30), true)
 	f.exec(`INSERT INTO gtfs_static_version_source (gtfs_static_version_id, source_id, source_content_sha256)
 		VALUES ($1, $2, repeat('b', 64))`, currentVersion, configuredSource)
+	// Same hash as the current version, so neither the newest nor the replaced
+	// version: only its metadata reference keeps it.
+	f.exec(`INSERT INTO gtfs_static_version_source (gtfs_static_version_id, source_id, source_content_sha256)
+		VALUES ($1, $2, repeat('b', 64))`, referencedVersion, configuredSource)
 	currentBox := f.boundingBox(currentVersion, configured)
 
 	kept := f.stopEpisode(agencyA, "kept-stop", daysAgo(100), ptr(daysAgo(10)), daysAgo(10))
