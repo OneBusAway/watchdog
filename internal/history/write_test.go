@@ -3,10 +3,12 @@ package history
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	dto "github.com/prometheus/client_model/go"
 
 	"watchdog.onebusaway.org/internal/db/dbgen"
@@ -133,5 +135,74 @@ func TestWriteTags_SentryTags(t *testing.T) {
 	}
 	if _, ok := agency["server_url"]; ok {
 		t.Error("Sentry tags must not carry the server URL")
+	}
+}
+
+type stubBeginner struct {
+	err error
+}
+
+func (b stubBeginner) Begin(context.Context) (pgx.Tx, error) {
+	if b.err != nil {
+		return nil, b.err
+	}
+	return noopTx{}, nil
+}
+
+type noopTx struct {
+	pgx.Tx
+}
+
+func (noopTx) Commit(context.Context) error   { return nil }
+func (noopTx) Rollback(context.Context) error { return nil }
+
+func TestWriteWithOutcome_Classification(t *testing.T) {
+	tags := serverTags(testServer)
+	tests := []struct {
+		name     string
+		beginErr error
+		fnErr    error
+		want     writeResult
+	}{
+		{
+			name:     "begin deadline counts as unreachable",
+			beginErr: context.DeadlineExceeded,
+			want:     writeRetryable,
+		},
+		{
+			name:     "begin statement timeout counts as timed out",
+			beginErr: &pgconn.PgError{Code: "57014"},
+			want:     writeTimedOut,
+		},
+		{
+			name:  "statement timeout counts as timed out",
+			fnErr: fmt.Errorf("insert: %w", &pgconn.PgError{Code: "57014"}),
+			want:  writeTimedOut,
+		},
+		{
+			name:  "write deadline counts as timed out",
+			fnErr: fmt.Errorf("insert: %w", context.DeadlineExceeded),
+			want:  writeTimedOut,
+		},
+		{
+			name:  "admin shutdown counts as retryable",
+			fnErr: &pgconn.PgError{Code: "57P01"},
+			want:  writeRetryable,
+		},
+		{
+			name:  "unique violation counts as rejected",
+			fnErr: &pgconn.PgError{Code: "23505"},
+			want:  writeRejected,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := writeWithOutcome(context.Background(), stubBeginner{err: tt.beginErr}, discardLogger(), "classification_step", tags, func(*dbgen.Queries) error {
+				return tt.fnErr
+			})
+			if got != tt.want {
+				t.Errorf("writeWithOutcome() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
