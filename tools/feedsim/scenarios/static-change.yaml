@@ -20,9 +20,11 @@ requires: [vehicle_positions, oba_metrics]
 # and ghost-added add GHOST and when cleared takes it out again.
 #
 # ghost-unavailable names GHOST differently from ghost-added, so the two
-# phases serve different bundles with different hashes. A consumer that
-# waits before it retries a hash whose download failed, as Watchdog does for
-# an hour, still downloads ghost-added's bundle right away.
+# phases serve different bundles with different hashes, and ghost-added's
+# bundle is a change of its own rather than the failed one served again.
+# Watchdog still picks it up through the failed download's retry, not
+# through the new hash: test/e2e/cases/static-change.yaml explains the
+# timing.
 phases:
   - name: healthy
   - name: reporting

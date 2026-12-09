@@ -72,8 +72,8 @@ func TestMetadataHashFollowsTheBundle(t *testing.T) {
 	}
 
 	// ghost-unavailable reports a new hash but fails every download, and its
-	// bundle differs from ghost-added's, so a consumer that holds off
-	// retrying the failed hash still sees ghost-added's as new.
+	// bundle differs from ghost-added's, so the two phases report different
+	// hashes.
 	setPhase(t, srv, "static-change", "ghost-unavailable")
 	if status, _ := get(t, srv.URL+"/s/static-change/gtfs.zip"); status != 500 {
 		t.Fatalf("ghost-unavailable: gtfs.zip status %d, want 500", status)

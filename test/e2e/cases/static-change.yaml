@@ -4,12 +4,24 @@ scenario: static-change
 # compares it with its own copy on every collection, and once the new hash
 # has held for 90 seconds over at least three collections, it downloads and
 # publishes the new bundle. So the checks for a new version wait up to 180
-# seconds.
+# seconds, except ghost-added's.
 #
 # ghost-unavailable reports a bundle that adds GHOST but fails every download
-# of it. Its checks have to keep passing past the point where Watchdog acts
-# on the new hash and tries the download: at the 5-second fetch interval, 30
-# collections take about 150 seconds.
+# of it. Watchdog tries the download about 90 seconds into the step. The
+# failed campaign stays active and retries 5 minutes later (initialDelay in
+# internal/gtfs/static_refresh_policy.go), and a new hash doesn't start
+# another campaign while it is active. So ghost-added's bundle is only
+# downloaded by that retry, about 390 seconds after ghost-unavailable starts.
+#
+# That makes the case depend on two numbers. ghost-unavailable has to end
+# before the retry, or the retry gets the 500 too and the next one is 10
+# minutes later. Only its version check stays for 30 collections: about 155
+# seconds at the 5-second fetch interval, and about 310 at the 10-second
+# collection timeout. The static-context check then runs once, after the
+# failed download. ghost-added's version check waits up to 300 seconds, which
+# covers the retry when ghost-unavailable ends early. Raising the collection
+# count or changing initialDelay can break the case. #629 replaces the count
+# with a wait for Watchdog's static download metrics.
 #
 # cleared takes GHOST out of the bundle again and waits for that version too,
 # so the next run starts with a bundle without GHOST.
@@ -52,7 +64,6 @@ steps:
             - {path: items, count: 0}
       - name: GHOST's episode keeps its static context
         get: "{ghost_episode}/static-contexts"
-        stays_for_collections: 30
         expect:
           body:
             - {path: items, count: 1}
@@ -64,7 +75,7 @@ steps:
     checks:
       - name: Watchdog publishes a new static version
         get: /v1/gtfs-static-versions?server_id={server_id}&published_from={now}&published_to={hour_ahead}
-        within: 180s
+        within: 300s
         expect:
           body:
             - {path: items, count: 1}
