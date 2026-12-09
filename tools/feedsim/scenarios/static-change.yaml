@@ -1,5 +1,5 @@
 name: static-change
-description: OBA reports a stop that isn't in the static GTFS, then the static GTFS adds it, then takes it out again, for consumers that follow bundle changes while running.
+description: OBA reports a stop that isn't in the static GTFS, then a bundle that adds it fails to download, then the static GTFS adds it, then takes it out again, for consumers that follow bundle changes while running.
 agency:
   id: sim
   name: Sim Transit
@@ -16,14 +16,29 @@ vehicles:
   - {id: V1, trip: T1, lat: 47.6020, lon: -122.3320, status: IN_TRANSIT_TO, stop: S2}
 requires: [vehicle_positions, oba_metrics]
 # metadata.json reports the hash of the bundle each phase serves, so a
-# consumer that compares it with its own copy notices when ghost-added adds
-# GHOST and when cleared takes it out again.
+# consumer that compares it with its own copy notices when ghost-unavailable
+# and ghost-added add GHOST and when cleared takes it out again.
+#
+# ghost-unavailable names GHOST differently from ghost-added, so the two
+# phases serve different bundles with different hashes, and ghost-added's
+# bundle is a change of its own rather than the failed one served again.
+# Watchdog still picks it up through the failed download's retry, not
+# through the new hash: test/e2e/cases/static-change.yaml explains the
+# timing.
 phases:
   - name: healthy
   - name: reporting
     description: OBA reports stop GHOST, which isn't in the static GTFS, as unmatched.
     oba:
       unmatched_stops: [GHOST]
+  - name: ghost-unavailable
+    description: OBA still reports GHOST, and metadata.json reports a bundle that adds it, but every static GTFS download fails.
+    oba:
+      unmatched_stops: [GHOST]
+    static_stops:
+      - {id: GHOST, name: Unavailable Ghost Stop, lat: 47.6070, lon: -122.3370}
+    faults:
+      static: {status: 500}
   - name: ghost-added
     description: OBA still reports GHOST, and the static GTFS now has it.
     oba:
