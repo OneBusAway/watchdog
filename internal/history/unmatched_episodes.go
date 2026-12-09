@@ -744,6 +744,60 @@ func openBatchUnmatchedTrips(
 	return nil
 }
 
+// ensureReportedTripIDs ensures reported_trip rows exist for the given pairs
+// and returns their IDs. It retries missing trips once with a fresh statement
+// snapshot to handle concurrent first-insert races under READ COMMITTED (#326, #597).
+func ensureReportedTripIDs(
+	ctx context.Context,
+	q *dbgen.Queries,
+	agencyIDs []int64,
+	tripIDs []string,
+) (map[reportedTripKey]int64, error) {
+	if len(agencyIDs) != len(tripIDs) {
+		return nil, fmt.Errorf("ensureReportedTripIDs: length mismatch: %d agencies, %d trips", len(agencyIDs), len(tripIDs))
+	}
+	if len(agencyIDs) == 0 {
+		return make(map[reportedTripKey]int64), nil
+	}
+
+	reportedRows, err := q.EnsureReportedTrips(ctx, dbgen.EnsureReportedTripsParams{
+		AgencyIds:  agencyIDs,
+		ObaTripIds: tripIDs,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ensure reported trips: %w", err)
+	}
+	reportedMap := make(map[reportedTripKey]int64, len(reportedRows))
+	for _, r := range reportedRows {
+		reportedMap[reportedTripKey{agencyID: r.AgencyID, tripID: r.ObaTripID}] = r.ReportedTripID
+	}
+
+	// Retry missing trips once with a fresh statement snapshot to handle
+	// concurrent first-insert races under READ COMMITTED (#326, #597).
+	var missingAgencyIDs []int64
+	var missingTripIDs []string
+	for i := range tripIDs {
+		k := reportedTripKey{agencyID: agencyIDs[i], tripID: tripIDs[i]}
+		if _, ok := reportedMap[k]; !ok {
+			missingAgencyIDs = append(missingAgencyIDs, agencyIDs[i])
+			missingTripIDs = append(missingTripIDs, tripIDs[i])
+		}
+	}
+	if len(missingAgencyIDs) > 0 {
+		secondRows, err := q.GetReportedTrips(ctx, dbgen.GetReportedTripsParams{
+			AgencyIds:  missingAgencyIDs,
+			ObaTripIds: missingTripIDs,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("retry missing reported trips: %w", err)
+		}
+		for _, r := range secondRows {
+			reportedMap[reportedTripKey{agencyID: r.AgencyID, tripID: r.ObaTripID}] = r.ReportedTripID
+		}
+	}
+	return reportedMap, nil
+}
+
 func openTripChunk(
 	ctx context.Context,
 	q *dbgen.Queries,
@@ -763,42 +817,10 @@ func openTripChunk(
 		agencyIDsList[j] = agencyIDs[key.agencyID]
 		tripIDsList[j] = key.id
 	}
-	reportedRows, err := q.EnsureReportedTrips(ctx, dbgen.EnsureReportedTripsParams{
-		AgencyIds:  agencyIDsList,
-		ObaTripIds: tripIDsList,
-	})
+	reportedMap, err := ensureReportedTripIDs(ctx, q, agencyIDsList, tripIDsList)
 	if err != nil {
-		return fmt.Errorf("server %q: ensure reported trips: %w", server.ServerName, err)
+		return fmt.Errorf("server %q: %w", server.ServerName, err)
 	}
-	reportedMap := make(map[reportedTripKey]int64, len(reportedRows))
-	for _, r := range reportedRows {
-		reportedMap[reportedTripKey{agencyID: r.AgencyID, tripID: r.ObaTripID}] = r.ReportedTripID
-	}
-
-	// Retry missing trips once with a fresh statement snapshot to handle
-	// concurrent first-insert races under READ COMMITTED (#326, #597).
-	var missingAgencyIDs []int64
-	var missingTripIDs []string
-	for _, key := range chunk {
-		aID := agencyIDs[key.agencyID]
-		if _, ok := reportedMap[reportedTripKey{agencyID: aID, tripID: key.id}]; !ok {
-			missingAgencyIDs = append(missingAgencyIDs, aID)
-			missingTripIDs = append(missingTripIDs, key.id)
-		}
-	}
-	if len(missingAgencyIDs) > 0 {
-		secondRows, err := q.GetReportedTrips(ctx, dbgen.GetReportedTripsParams{
-			AgencyIds:  missingAgencyIDs,
-			ObaTripIds: missingTripIDs,
-		})
-		if err != nil {
-			return fmt.Errorf("server %q: retry missing reported trips: %w", server.ServerName, err)
-		}
-		for _, r := range secondRows {
-			reportedMap[reportedTripKey{agencyID: r.AgencyID, tripID: r.ObaTripID}] = r.ReportedTripID
-		}
-	}
-
 	reportedTripIDs := make([]int64, len(chunk))
 	tripAgencyIDs := make([]int64, len(chunk))
 	firstRespAgencyIDs := make([]int64, len(chunk))

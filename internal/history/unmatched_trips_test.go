@@ -3,7 +3,6 @@ package history
 import (
 	"context"
 	"fmt"
-	"sync"
 	"testing"
 	"time"
 
@@ -612,46 +611,4 @@ func TestGetNewestTripMetadataForTrips_PublishedAtOrdering(t *testing.T) {
 		}
 		return nil
 	})
-}
-
-func TestRecordOBAMetrics_ConcurrentTripBatchFirstInsert(t *testing.T) {
-	pool := newMigratedPool(t)
-	hs := NewHistoryService(pool, discardLogger(), "test", nil)
-
-	const concurrency = 8
-	const tripsPerBatch = 30
-	var wg sync.WaitGroup
-	wg.Add(concurrency)
-
-	observedAt := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
-
-	// Run RecordOBAMetrics concurrently with overlapping new trip IDs from
-	// several goroutines to drive openTripChunk and its retry under READ COMMITTED.
-	for i := 0; i < concurrency; i++ {
-		go func(workerID int) {
-			defer wg.Done()
-			tripIDs := make([]string, tripsPerBatch)
-			for j := 0; j < tripsPerBatch; j++ {
-				tripIDs[j] = fmt.Sprintf("trip_%d", j+(workerID*15))
-			}
-			resp := tripsResponse([]string{"a"}, map[string][]string{"a": tripIDs})
-			server := models.ObaServer{ServerName: "Concurrent Test", ObaBaseURL: "https://concurrent.example.com", AgencyID: "a"}
-			servers := []models.ObaServer{{AgencyID: "a", AgencyName: "Agency a"}}
-
-			hs.RecordOBAMetrics(ctx, server, servers, resp, observedAt)
-		}(i)
-	}
-
-	wg.Wait()
-
-	expectedTrips := make(map[string]bool)
-	for i := 0; i < concurrency; i++ {
-		for j := 0; j < tripsPerBatch; j++ {
-			expectedTrips[fmt.Sprintf("trip_%d", j+(i*15))] = true
-		}
-	}
-
-	if got := count(t, pool, "reported_trip"); got != len(expectedTrips) {
-		t.Fatalf("reported_trip has %d rows, want %d", got, len(expectedTrips))
-	}
 }

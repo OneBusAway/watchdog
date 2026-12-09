@@ -458,83 +458,78 @@ func TestEnsureReportedTrips_ConcurrentFirstInsert(t *testing.T) {
 	})
 
 	const concurrency = 10
-	const tripCount = 50
-	agencyIDs := make([]int64, tripCount)
-	tripIDs := make([]string, tripCount)
-	for i := 0; i < tripCount; i++ {
-		agencyIDs[i] = agencyID
-		tripIDs[i] = fmt.Sprintf("trip_%d", i)
+	const tripsPerWorker = 30
+	// Use overlapping trip IDs across workers so concurrent transactions race
+	// to insert the same new reported trips under READ COMMITTED (#326, #597).
+	workerAgencyIDs := make([][]int64, concurrency)
+	workerTripIDs := make([][]string, concurrency)
+	allExpectedKeys := make(map[reportedTripKey]bool)
+	for i := 0; i < concurrency; i++ {
+		workerAgencyIDs[i] = make([]int64, tripsPerWorker)
+		workerTripIDs[i] = make([]string, tripsPerWorker)
+		for j := 0; j < tripsPerWorker; j++ {
+			// Offset by 10 so consecutive workers share 20 trip IDs:
+			tripID := fmt.Sprintf("trip_%d", (i*10)+j)
+			workerAgencyIDs[i][j] = agencyID
+			workerTripIDs[i][j] = tripID
+			allExpectedKeys[reportedTripKey{agencyID: agencyID, tripID: tripID}] = true
+		}
 	}
 
 	type result struct {
-		rows []dbgen.EnsureReportedTripsRow
-		err  error
+		m   map[reportedTripKey]int64
+		err error
 	}
 	results := make([]result, concurrency)
 
-	var wg sync.WaitGroup
-	wg.Add(concurrency)
+	// Start barrier so all workers start their transactions and race together.
+	start := make(chan struct{})
+	var readyWg sync.WaitGroup
+	var doneWg sync.WaitGroup
+	readyWg.Add(concurrency)
+	doneWg.Add(concurrency)
 
 	for i := 0; i < concurrency; i++ {
-		go func(idx int) {
-			defer wg.Done()
+		go func(workerID int) {
+			defer doneWg.Done()
+			readyWg.Done()
+			<-start
+
 			err := runInTx(ctx, pool, func(q *dbgen.Queries) error {
-				rows, err := q.EnsureReportedTrips(ctx, dbgen.EnsureReportedTripsParams{
-					AgencyIds:  agencyIDs,
-					ObaTripIds: tripIDs,
-				})
+				m, err := ensureReportedTripIDs(ctx, q, workerAgencyIDs[workerID], workerTripIDs[workerID])
 				if err != nil {
 					return err
 				}
-				reportedMap := make(map[string]int64, len(rows))
-				for _, r := range rows {
-					reportedMap[r.ObaTripID] = r.ReportedTripID
-				}
-				var missingAgencies []int64
-				var missingTrips []string
-				for _, tid := range tripIDs {
-					if _, ok := reportedMap[tid]; !ok {
-						missingAgencies = append(missingAgencies, agencyID)
-						missingTrips = append(missingTrips, tid)
-					}
-				}
-				if len(missingAgencies) > 0 {
-					second, err := q.GetReportedTrips(ctx, dbgen.GetReportedTripsParams{
-						AgencyIds:  missingAgencies,
-						ObaTripIds: missingTrips,
-					})
-					if err != nil {
-						return err
-					}
-					for _, r := range second {
-						rows = append(rows, dbgen.EnsureReportedTripsRow{
-							ReportedTripID: r.ReportedTripID,
-							AgencyID:       r.AgencyID,
-							ObaTripID:      r.ObaTripID,
-						})
-					}
-				}
-				results[idx] = result{rows: rows}
+				results[workerID] = result{m: m}
 				return nil
 			})
 			if err != nil {
-				results[idx] = result{err: err}
+				results[workerID] = result{err: err}
 			}
 		}(i)
 	}
 
-	wg.Wait()
+	readyWg.Wait()
+	close(start)
+	doneWg.Wait()
 
 	for i, res := range results {
 		if res.err != nil {
-			t.Fatalf("goroutine %d failed: %v", i, res.err)
+			t.Fatalf("worker %d failed: %v", i, res.err)
 		}
-		if len(res.rows) != tripCount {
-			t.Fatalf("goroutine %d returned %d rows, want %d", i, len(res.rows), tripCount)
+		if len(res.m) != tripsPerWorker {
+			t.Fatalf("worker %d returned %d IDs, want %d", i, len(res.m), tripsPerWorker)
+		}
+		for j := 0; j < tripsPerWorker; j++ {
+			k := reportedTripKey{agencyID: agencyID, tripID: workerTripIDs[i][j]}
+			id, ok := res.m[k]
+			if !ok || id == 0 {
+				t.Fatalf("worker %d missing or zero ID for key %+v", i, k)
+			}
 		}
 	}
 
-	if got := count(t, pool, "reported_trip"); got != tripCount {
-		t.Fatalf("reported_trip table has %d rows, want %d", got, tripCount)
+	if got := count(t, pool, "reported_trip"); got != len(allExpectedKeys) {
+		t.Fatalf("reported_trip table has %d rows, want %d", got, len(allExpectedKeys))
 	}
 }
