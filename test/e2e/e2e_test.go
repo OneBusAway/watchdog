@@ -56,7 +56,9 @@ type Case struct {
 	Scenario string `yaml:"scenario"`
 	// Pending names the issue that must land before this case can pass. The
 	// case still runs; a failure is reported as a skip, a pass as an error
-	// so the marker is removed.
+	// so the marker is removed. A feedsim control error, such as an unknown
+	// phase name, still fails the case: it is a mistake in the case, not the
+	// missing feature.
 	Pending string `yaml:"pending"`
 	// IndependentSteps keeps the case going after a failing step. It is for
 	// a case whose steps don't build on each other, such as api-basics,
