@@ -53,6 +53,29 @@ func DeleteSeriesForAgency(serverURL, agencyID string) int {
 	return deleteMatching(prometheus.Labels{"server_url": serverURL, "agency_id": agencyID})
 }
 
+// DeleteSeriesForServerAgency retires the series one server-scoped entry wrote
+// for an agency it no longer covers. The server_name match is what keeps the
+// separately configured agency's own series, which carry its own server_name,
+// on /metrics: they share the base URL and agency_id with the series removed.
+//
+// Two vectors are left alone because their series stay true and are written
+// only on a config refresh or a static publication, so a deletion would not be
+// repaired on the next tick: oba_tracked_agencies_info is the inventory of the
+// whole base URL, filed under its first entry's name, and
+// gtfs_static_feed_agency_mapping_info states what the entry's own static feed
+// declares.
+func DeleteSeriesForServerAgency(serverName, serverURL, agencyID string) int {
+	labels := prometheus.Labels{"server_name": serverName, "server_url": serverURL, "agency_id": agencyID}
+	deleted := 0
+	for _, vec := range trackedVectors {
+		if vec == vectorDeleter(AgenciesTrackedInfo) || vec == vectorDeleter(GtfsStaticFeedAgencyMappingInfo) {
+			continue
+		}
+		deleted += vec.DeletePartialMatch(labels)
+	}
+	return deleted
+}
+
 // DeleteSeriesForServerScope retires the series a server-scoped entry emits
 // that belong to no agency: the agency_id="" catch-all that carries vehicles
 // the route index could not attribute, plus the server-scoped

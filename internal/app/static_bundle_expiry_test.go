@@ -14,6 +14,8 @@ import (
 	"testing"
 	"time"
 
+	"watchdog.onebusaway.org/internal/config"
+	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
@@ -271,6 +273,44 @@ func TestBackendStaleAfterExpiry(t *testing.T) {
 	if v, found := gaugeValueFor(metrics.GtfsScheduleAvailable, labels); !found || v != 1 {
 		t.Fatalf("schedule available = %v (found %v), want 1 once the backend caught up", v, found)
 	}
+}
+
+// TestBackendStaleAfterRestart restarts Watchdog, with investigation storage,
+// while the backend still serves the bundle Watchdog replaced (#561). The new
+// process must withhold the static-derived metrics again.
+func TestBackendStaleAfterRestart(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	replaced := currentTestFeed(t)
+	current := staticTestFeed(t, time.Now().UTC().AddDate(2, 0, 0).Format("20060102"))
+	h := newExpiryHarness(t, replaced)
+	h.hash.Store(feedHash(replaced))
+	restart := func() {
+		cfg := config.NewConfig(4000, "testing", []models.ObaServer{h.server})
+		h.app = New(context.Background(), cfg, h.app.Logger, &http.Client{Timeout: 5 * time.Second}, "test", config.NewDroppedServersStore(), pool, nil, nil)
+		h.app.GtfsService.StartStaticRefreshCampaigns(h.ctx, []models.ObaServer{h.server}, gtfs.StaticRefreshStartup, 1)
+		h.waitForStaticCampaign(t)
+	}
+	restart()
+	h.feed.Store(current)
+	h.app.GtfsService.StartStaticRefreshCampaigns(h.ctx, []models.ObaServer{h.server}, gtfs.StaticRefreshFallback, 1)
+	for deadline := time.Now().Add(5 * time.Second); dbtest.ID(t, pool, "SELECT count(*) FROM gtfs_static_version") != 2; {
+		if time.Now().After(deadline) {
+			t.Fatal("the replacement bundle was not recorded")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	restart()
+
+	var elapsed atomic.Int64
+	h.app.GtfsService.SetStaticRefreshClock(func() time.Time {
+		return time.Now().Add(time.Duration(elapsed.Load()))
+	})
+	h.collectUntil(t, "the backend to be reported stale", func() bool {
+		elapsed.Add(int64(30 * time.Second))
+		entry := h.app.BundleExpiry.entry(h.server.ServerKey())
+		return entry.kind == withholdBackendBehind && entry.cause == withholdCauseBackendStale
+	})
+	h.wantScheduleAvailable(t, 0)
 }
 
 // TestExpiryRecoveryWithoutBackendHash checks that when an expired bundle is

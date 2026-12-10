@@ -65,6 +65,12 @@ type vehicleAttribution struct {
 
 func (a vehicleAttribution) resolved() bool { return a.reason == "" }
 
+// separate reports whether the vehicle belongs to an agency that has its own
+// configured entry on this base URL. The server-scoped pass leaves it out.
+func (a vehicleAttribution) separate() bool {
+	return a.reason == gtfs.AttributionSeparatelyConfigured
+}
+
 // VehicleAttributor attributes vehicles to agencies exactly as the vehicle
 // passes do, so investigation history files a vehicle under the same agency
 // as its metrics.
@@ -92,7 +98,11 @@ func NewVehicleAttributor(server models.ObaServer, agencies []models.ObaServer, 
 }
 
 // Attribute returns the agency entry a vehicle belongs to, or the reason it
-// could not be attributed. The reason is empty exactly when it was.
+// was not attributed. The reason is empty exactly when it was attributed.
+//
+// gtfs.AttributionSeparatelyConfigured is not a failure: the vehicle belongs to
+// the returned agency, which has its own configured entry that collects it. The
+// vehicle passes skip such a vehicle. The returned agency has no name.
 func (a VehicleAttributor) Attribute(vehicle remoteGtfs.Vehicle) (models.ObaServer, gtfs.AttributionFailureReason) {
 	attribution := attributeVehicle(a.server, a.agencyByID, a.resolver, vehicle)
 	return attribution.agency, attribution.reason
@@ -110,6 +120,13 @@ func attributeVehicle(server models.ObaServer, agencyByID map[string]models.ObaS
 	resolution := gtfs.AttributionResult{Reason: gtfs.AttributionMissingRouteID}
 	if routeAgencyIndex != nil {
 		resolution = routeAgencyIndex.ResolveVehicleAttribution(server.ServerKey(), routeID, tripID)
+	}
+	// Before the vehicle ID check: a separate entry also collects its agency's
+	// vehicles that carry no ID.
+	if resolution.Reason == gtfs.AttributionSeparatelyConfigured {
+		agency := server
+		agency.AgencyID, agency.AgencyName = resolution.AgencyID, ""
+		return vehicleAttribution{agency: agency, reason: resolution.Reason}
 	}
 	if vehicle.ID == nil || vehicle.ID.ID == "" {
 		return vehicleAttribution{candidates: resolution.Candidates, reason: gtfs.AttributionMissingVehicleID}
@@ -320,6 +337,16 @@ func trackVehicleTelemetry(server models.ObaServer, agencies []models.ObaServer,
 		vehicle := realtimeVehicle.Vehicle
 		feedID := realtimeVehicle.FeedID
 		attribution := attributeVehicle(server, agencyByID, routeAgencyIndex, vehicle)
+		if attribution.separate() {
+			// Its own entry on this URL collects it, so it is neither
+			// unattributed nor tracked here. A vehicle that just moved there
+			// must still leave the agency it had: a differential feed has no
+			// absence cleanup. The separate entry's own key is preserved.
+			if vehicle.ID != nil && vehicle.ID.ID != "" {
+				vehicleLastSeen.RemoveVehicleFromOtherAgencies(server, feedID, vehicle.ID.ID, "")
+			}
+			continue
+		}
 		if !attribution.resolved() {
 			if agencyByID != nil && vehicle.ID != nil && vehicle.ID.ID != "" {
 				vehicleLastSeen.RemoveVehicleFromOtherAgencies(server, feedID, vehicle.ID.ID, "")
@@ -592,13 +619,16 @@ func trackInvalidVehiclesAndStoppedOutOfBounds(server models.ObaServer, agencies
 		return err
 	}
 
-	serverBox, ok := boundingBoxStore.Get(server.ServerKey())
-	if !ok {
-		err := fmt.Errorf("no bounding box found for server key %s", server.ServerKey())
-		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
+	// A missing bounding box only disables the stopped-out-of-bounds check.
+	// The coordinate and timestamp checks do not use it, so they still run.
+	// The missing box is still reported once and returned at the end.
+	var boxErr error
+	serverBox, haveServerBox := boundingBoxStore.Get(server.ServerKey())
+	if !haveServerBox {
+		boxErr = fmt.Errorf("no bounding box found for server key %s", server.ServerKey())
+		report.ReportErrorWithSentryOptions(boxErr, report.SentryReportOptions{
 			Tags: map[string]string{"agency_id": server.AgencyID, "agency_name": server.AgencyName, "server_name": server.ServerName},
 		})
-		return err
 	}
 
 	serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
@@ -635,12 +665,15 @@ func trackInvalidVehiclesAndStoppedOutOfBounds(server models.ObaServer, agencies
 		// server-scoped entry, whose agency labels are empty in server-mode.
 		// That keeps sum by (server_url) equal to the server-wide count.
 		bucket := server.AgencyID
-		boundingBox := serverBox
+		boundingBox, haveBox := serverBox, haveServerBox
 		attribution := attributeVehicle(server, agencyByID, routeAgencyIndex, v)
+		if attribution.separate() {
+			continue
+		}
 		if attribution.resolved() {
 			bucket = attribution.agency.AgencyID
 			if agencyBox, ok := agencyBoxes[attribution.agency.AgencyID]; ok {
-				boundingBox = agencyBox
+				boundingBox, haveBox = agencyBox, true
 			}
 		}
 
@@ -654,7 +687,7 @@ func trackInvalidVehiclesAndStoppedOutOfBounds(server models.ObaServer, agencies
 		}
 
 		// Check bounding box only if vehicle is stopped at the stop
-		if v.CurrentStatus != nil && *v.CurrentStatus == VehicleStatusStoppedAtStop {
+		if haveBox && v.CurrentStatus != nil && *v.CurrentStatus == VehicleStatusStoppedAtStop {
 			if !boundingBox.Contains(lat, lon) {
 				outOfBounds[bucket]++
 			}
@@ -663,13 +696,20 @@ func trackInvalidVehiclesAndStoppedOutOfBounds(server models.ObaServer, agencies
 
 	emit := func(entry models.ObaServer) {
 		InvalidVehicleCoordinatesGauge.WithLabelValues(entry.AgencyID, entry.AgencyName, entry.ServerName, serverURL).Set(float64(invalid[entry.AgencyID]))
-		StoppedOutOfBoundsVehiclesGauge.WithLabelValues(entry.AgencyID, entry.AgencyName, entry.ServerName, serverURL).Set(float64(outOfBounds[entry.AgencyID]))
+		// Without a bounding box the check was not run, so a 0 would claim
+		// "nothing out of bounds". Drop the series instead of leaving a stale
+		// value or a false zero.
+		if _, hasAgencyBox := agencyBoxes[entry.AgencyID]; haveServerBox || hasAgencyBox {
+			StoppedOutOfBoundsVehiclesGauge.WithLabelValues(entry.AgencyID, entry.AgencyName, entry.ServerName, serverURL).Set(float64(outOfBounds[entry.AgencyID]))
+		} else {
+			StoppedOutOfBoundsVehiclesGauge.DeleteLabelValues(entry.AgencyID, entry.AgencyName, entry.ServerName, serverURL)
+		}
 		InvalidVehicleTimestampsGauge.WithLabelValues(entry.AgencyID, entry.AgencyName, entry.ServerName, serverURL).Set(float64(invalidTimestamps[entry.AgencyID]))
 	}
 
 	if agencyByID == nil {
 		emit(server)
-		return nil
+		return boxErr
 	}
 	for _, agency := range agencies {
 		emit(agency)
@@ -679,7 +719,7 @@ func trackInvalidVehiclesAndStoppedOutOfBounds(server models.ObaServer, agencies
 	// leave the feed.
 	emit(server)
 
-	return nil
+	return boxErr
 }
 
 // vehicleLatLon returns a vehicle's position and whether it is usable: a

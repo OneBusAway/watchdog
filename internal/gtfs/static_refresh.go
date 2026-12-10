@@ -264,7 +264,10 @@ func (c *staticRefreshCoordinator) unchanged(server models.ObaServer, hash strin
 }
 
 // recordPublished records the zip hash of a successful publication unless its context was canceled.
-func (c *staticRefreshCoordinator) recordPublished(ctx context.Context, server models.ObaServer, hash string) bool {
+// replacedHash is the bundle that hash replaced according to
+// replacedStaticHash, or "". It applies only when the coordinator remembers no
+// snapshot for the configuration.
+func (c *staticRefreshCoordinator) recordPublished(ctx context.Context, server models.ObaServer, hash, replacedHash string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if ctx.Err() != nil {
@@ -286,6 +289,9 @@ func (c *staticRefreshCoordinator) recordPublished(ctx context.Context, server m
 	} else if !ok || previous.fingerprint != content.fingerprint {
 		delete(c.superseded, key)
 		delete(c.relations, key)
+		if replacedHash != "" {
+			c.superseded[key] = publishedStaticContent{fingerprint: content.fingerprint, hash: replacedHash}
+		}
 	}
 	c.published[key] = content
 	// Retain the identity of the snapshot still in use if a later refresh
@@ -487,7 +493,7 @@ func (gs *GtfsService) runStaticRefreshCampaign(ctx context.Context, server mode
 		maxRetryAfter := time.Duration(0)
 		if pending {
 			data, downloadErr := fetchGTFSBundleData(ctx, gs.Client, feedURL, server.AgencyID, maxRetries)
-			if downloadErr == nil {
+			if downloadErr == nil && !gs.refreshCoordinator.unchanged(server, contentSHA256(data)) {
 				admitted := gs.withStaticParseSlot(ctx, func() {
 					_, downloadErr = parseDownloadedGTFSBundle(gs.parseStatic, data, feedURL, server.AgencyID)
 				})
@@ -499,14 +505,12 @@ func (gs *GtfsService) runStaticRefreshCampaign(ctx context.Context, server mode
 				return
 			}
 			if downloadErr == nil {
-				artifact, cacheErr := cache.Put(feedURL, data)
+				_, cacheErr := cache.Put(feedURL, data)
 				if cacheErr != nil {
 					downloadErr = &StaticFeedError{Stage: StaticFailureDownload, Reason: StaticReasonResponseTooLarge, Err: cacheErr}
 				} else {
 					pending = false
 					lastFailure = nil
-					history, _ := gs.refreshCoordinator.history(server, feedURL)
-					gs.reportStaticFeedRefresh(server, feedURL, StaticFeedRefreshObservation{AttemptedAt: attemptedAt, Success: true, Conservative: history.conservative, ContentHash: artifact.hash})
 				}
 			}
 			if downloadErr != nil {
@@ -560,7 +564,7 @@ func (gs *GtfsService) runStaticRefreshCampaign(ctx context.Context, server mode
 				// superseded campaign cannot overwrite a newer publish.
 				// Recording waits on the investigation database for up to
 				// its write timeout, so it runs once the parse slot is free.
-				recorded := gs.refreshCoordinator.recordPublished(ctx, server, hash)
+				recorded := gs.refreshCoordinator.recordPublished(ctx, server, hash, gs.replacedStaticHash(ctx, server, hash))
 				gs.reportStaticVersion(publication)
 				if recorded {
 					reportSuccess()

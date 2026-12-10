@@ -232,7 +232,8 @@ func TestGetEpisodeCounts_AllTypesPresent(t *testing.T) {
 			t.Errorf("item[%d].OpenAtTo = %d, want 0", i, item.OpenAtTo)
 		}
 
-		if i == 0 {
+		// Unmatched stops and trips close with the same reasons.
+		if i == 0 || i == 1 {
 			if len(item.Closed) != 3 {
 				t.Errorf("item[%d].Closed = %+v, want not_reported, agency_unlisted and agency_removed at 0", i, item.Closed)
 			}
@@ -243,11 +244,6 @@ func TestGetEpisodeCounts_AllTypesPresent(t *testing.T) {
 				} else if val != 0 {
 					t.Errorf("item[%d].Closed[%q] = %d, want 0", i, r, val)
 				}
-			}
-		} else if i == 1 {
-			val, ok := item.Closed["not_reported"]
-			if len(item.Closed) != 1 || !ok || val != 0 {
-				t.Errorf("item[%d].Closed = %+v, want not_reported: 0", i, item.Closed)
 			}
 		} else {
 			if len(item.Closed) != len(vehicleCloseReasons) {

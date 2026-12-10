@@ -105,7 +105,7 @@ func TestCollectVehicleMetricsIsStandalone(t *testing.T) {
 	testServer := app.ConfigService.Config.Servers[0]
 
 	// No panic, no error path requiring GTFS-RT data we haven't fetched.
-	app.collectVehicleMetrics(context.Background(), testServer, nil)
+	app.collectVehicleMetrics(context.Background(), testServer, nil, app.MetricsService.RouteAgencyIndex)
 }
 
 // Agency-scoped entries must fetch their own GTFS-RT feed as part of the
@@ -592,6 +592,17 @@ func TestServerScopeRetiresVehicleStateWhenNoAgencyIsReported(t *testing.T) {
 	app.GtfsService.RouteAgencyIndex.Replace(server.ServerKey(), map[string]string{"route-a": agency.AgencyID}, nil, map[string]string{agency.AgencyID: agency.AgencyName})
 
 	serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
+	// The metric vectors are process-global and httptest ports can be reused,
+	// so an earlier test may have left series under this server_url. Clear
+	// them first so the assertions below only see what this test seeded.
+	for _, vec := range []*prometheus.GaugeVec{
+		metrics.RealtimeVehiclePositions, metrics.TrackedVehiclesGauge,
+		metrics.AgencyActiveVehiclesGauge, metrics.ObaVehiclesLastSuccessfulFetch,
+		metrics.GtfsRtUnattributedVehicles, metrics.GtfsRtUnattributedVehiclesByReason,
+		metrics.GtfsRtUnattributedVehicleCandidateAssociations,
+	} {
+		vec.DeletePartialMatch(prometheus.Labels{"server_url": serverURL})
+	}
 	metrics.RealtimeVehiclePositions.WithLabelValues(agency.AgencyID, agency.AgencyName, server.ServerName, serverURL).Set(4)
 	metrics.TrackedVehiclesGauge.WithLabelValues(agency.AgencyID, agency.AgencyName, server.ServerName, serverURL).Set(4)
 	metrics.AgencyActiveVehiclesGauge.WithLabelValues(agency.AgencyID, agency.AgencyName, server.ServerName, serverURL).Set(4)

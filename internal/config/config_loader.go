@@ -173,7 +173,7 @@ func loadConfigFromURL(ctx context.Context, client *http.Client, url, authUser, 
 	safeURL := utils.SanitizeServerURL(url)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		err = utils.SanitizeErrorURL(err, url)
+		err = utils.SanitizeErrorURL(err, url, authPass)
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
 			Tags:  utils.MakeMap("config_url", safeURL),
 			Level: sentry.LevelError,
@@ -187,7 +187,7 @@ func loadConfigFromURL(ctx context.Context, client *http.Client, url, authUser, 
 
 	resp, err := utils.DoWithBackoff(ctx, client, req, maxRetries)
 	if err != nil {
-		err = utils.SanitizeErrorURL(err, url)
+		err = utils.SanitizeErrorURL(err, url, authPass)
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
 			Tags:  utils.MakeMap("config_url", safeURL),
 			Level: sentry.LevelError,
@@ -208,6 +208,7 @@ func loadConfigFromURL(ctx context.Context, client *http.Client, url, authUser, 
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxRemoteConfigSize+1))
 	if err != nil {
+		err = utils.SanitizeErrorURL(err, url, authPass)
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
 			Tags:  utils.MakeMap("config_url", safeURL),
 			Level: sentry.LevelError,

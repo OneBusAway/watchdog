@@ -85,21 +85,61 @@ func TestRoute_DatabaseDisabled(t *testing.T) {
 
 func TestRoute_NotAcceptable(t *testing.T) {
 	cases := []struct {
+		name   string
 		accept string // "" means no Accept header
 		want   int
 	}{
-		{"", http.StatusOK},
-		{"*/*", http.StatusOK},
-		{"application/json", http.StatusOK},
-		{"application/*", http.StatusOK},
-		{"text/html, application/json;q=0.5", http.StatusOK},
-		{"text/html", http.StatusNotAcceptable},
-		{"application/json;q=0", http.StatusNotAcceptable},
-		{"application/json;q=0, text/html", http.StatusNotAcceptable},
-		{"not a media type", http.StatusNotAcceptable},
+		{name: "no header", accept: "", want: http.StatusOK},
+		{name: "any media type", accept: "*/*", want: http.StatusOK},
+		{name: "exact JSON", accept: "application/json", want: http.StatusOK},
+		{name: "application wildcard", accept: "application/*", want: http.StatusOK},
+		{
+			name:   "JSON alongside HTML",
+			accept: "text/html, application/json;q=0.5",
+			want:   http.StatusOK,
+		},
+		{name: "only HTML", accept: "text/html", want: http.StatusNotAcceptable},
+		{name: "JSON explicitly refused", accept: "application/json;q=0", want: http.StatusNotAcceptable},
+		{
+			name:   "JSON refused and HTML accepted",
+			accept: "application/json;q=0, text/html",
+			want:   http.StatusNotAcceptable,
+		},
+		{name: "malformed media type", accept: "not a media type", want: http.StatusNotAcceptable},
+		{
+			name:   "exact JSON refusal overrides wildcard first",
+			accept: "*/*;q=1, application/json;q=0",
+			want:   http.StatusNotAcceptable,
+		},
+		{
+			name:   "exact JSON refusal overrides wildcard last",
+			accept: "application/json;q=0, */*;q=1",
+			want:   http.StatusNotAcceptable,
+		},
+		{
+			name:   "exact JSON refusal overrides application wildcard",
+			accept: "application/*;q=1, application/json;q=0",
+			want:   http.StatusNotAcceptable,
+		},
+		{
+			name:   "application wildcard refusal overrides global wildcard",
+			accept: "application/*;q=0, */*;q=1",
+			want:   http.StatusNotAcceptable,
+		},
+		{
+			name:   "exact JSON acceptance overrides wildcard refusal",
+			accept: "application/json;q=0.5, */*;q=0",
+			want:   http.StatusOK,
+		},
+		{name: "q value above one is invalid", accept: "application/json;q=1.1", want: http.StatusNotAcceptable},
+		{
+			name:   "q value with excess precision is invalid",
+			accept: "application/json;q=0.0001",
+			want:   http.StatusNotAcceptable,
+		},
 	}
 	for _, tc := range cases {
-		t.Run(tc.accept, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			called := false
 			var headers map[string]string
 			if tc.accept != "" {

@@ -139,4 +139,28 @@ func TestServerScopedCleanupPreservesConfiguredAgencyEntries(t *testing.T) {
 	if _, ok := store.ScheduleStore().data[discoveredKey]; ok {
 		t.Fatal("server-scoped schedule replacement kept a retired discovered agency")
 	}
+
+	// Even when the server-scoped feed itself includes the configured agency's ID,
+	// server-scoped publications must not overwrite its snapshot or schedule.
+	agencyStatic := &models.StaticData{}
+	serverStatic := &models.StaticData{}
+	store.ReplaceServerSnapshot(agencyScoped, map[string]*models.StaticData{agencyKey: agencyStatic}, now)
+	store.ReplaceServerSnapshot(serverScoped, map[string]*models.StaticData{agencyKey: serverStatic, discoveredKey: serverStatic}, now)
+	if got, ok := store.Get(agencyKey); !ok || got != agencyStatic {
+		t.Fatal("server-scoped snapshot overwrote a separately configured agency snapshot")
+	}
+
+	agencySchedule := &ScheduleSnapshot{complete: true}
+	serverSchedule := &ScheduleSnapshot{complete: false}
+	store.ScheduleStore().Replace(agencyScoped, map[string]*ScheduleSnapshot{agencyKey: agencySchedule})
+	store.ScheduleStore().Replace(serverScoped, map[string]*ScheduleSnapshot{agencyKey: serverSchedule})
+	if got := store.ScheduleStore().data[agencyKey].snapshot; got != agencySchedule {
+		t.Fatal("server-scoped schedule replacement overwrote a separately configured agency schedule")
+	}
+	if !store.IsConfiguredAgencyEntry(agencyKey) || store.IsConfiguredAgencyEntry(discoveredKey) {
+		t.Fatal("IsConfiguredAgencyEntry did not distinguish configured agency entry")
+	}
+	if !store.HasConfiguredAgencyEntryForServer(serverScoped.ObaBaseURL) || store.HasConfiguredAgencyEntryForServer("https://other.example") {
+		t.Fatal("HasConfiguredAgencyEntryForServer returned unexpected result")
+	}
 }

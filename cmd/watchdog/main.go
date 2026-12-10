@@ -190,7 +190,7 @@ func main() {
 	// reported (by variable name, never value) and leaves it disabled.
 	backupCfg := sidecarBackupConfig(logger)
 
-	app := app.New(&cfg, logger, client, version, droppedStore, investigationDB, investigationTokens, backupCfg)
+	app := app.New(ctx, &cfg, logger, client, version, droppedStore, investigationDB, investigationTokens, backupCfg)
 
 	// Insert the stop cluster scheme investigation history assigns stops
 	// under, if it is missing. A no-op without the investigation store.
@@ -280,7 +280,7 @@ func main() {
 			logger.Error("HTTP server shutdown failed", "error", err)
 		}
 		// Collection stops with ctx; save the last-reported times of open
-		// unmatched-stop episodes before the database pool closes.
+		// unmatched episodes before the database pool closes.
 		app.FlushHistory()
 	case err := <-serverErr:
 		if err == nil || errors.Is(err, http.ErrServerClosed) {

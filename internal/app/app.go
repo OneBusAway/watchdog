@@ -74,8 +74,12 @@ type Application struct {
 	// is unavailable. The first valid refresh handles it under collectMu.
 	historyStartupPending bool
 	// reconcileVehicleEpisodesHook overrides HistoryService.ReconcileOpenVehicleEpisodes
-	// in tests to isolate vehicle-reconciliation failures from unmatched-stop ones.
+	// in tests to isolate vehicle-reconciliation failures from unmatched-episode ones.
 	reconcileVehicleEpisodesHook func(context.Context, []models.ObaServer) bool
+	// agencyScopedBaseURLs tracks base URLs that have (or had) an agency-scoped
+	// entry configured, so flushRemovedServerHistory only flushes removed
+	// agency-scoped entries on shared base URLs and skips pure server-scoped URLs.
+	agencyScopedBaseURLs map[string]bool
 	// collectStart is the round-robin start offset into the collection
 	// targets. Each cycle admits targets starting from this offset and then
 	// advances it, so a shared cycle deadline cannot persistently starve
@@ -105,9 +109,11 @@ type Application struct {
 // investigationTokens are the bearer tokens the Investigation API accepts,
 // from investigation.AcceptedTokens. When empty, the API is disabled.
 //
+// ctx is canceled at shutdown.
+//
 // backupCfg configures the sidecar backup freshness check, from
 // backup.ConfigFromEnv. nil disables it.
-func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version string, droppedStore *config.DroppedServersStore, investigationDB *pgxpool.Pool, investigationTokens []string, backupCfg *backup.Config) *Application {
+func New(ctx context.Context, cfg *config.Config, logger *slog.Logger, client *http.Client, version string, droppedStore *config.DroppedServersStore, investigationDB *pgxpool.Pool, investigationTokens []string, backupCfg *backup.Config) *Application {
 
 	staticStore := gtfs.NewStaticStore()
 	staticStore.SetConfiguredServers(cfg.GetServers())
@@ -150,8 +156,8 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 	// investigation storage is disabled.
 	historyService := history.NewHistoryService(investigationDB, logger, version, cfg.GetServers())
 	historyService.SetStaticStore(staticStore)
+	historyService.SetShutdownContext(ctx)
 	historyService.SetFetchInterval(time.Duration(cfg.FetchInterval) * time.Second)
-	gtfsService.SetStaticVersionObserver(historyService.StaticVersionObserver())
 	var obaMetricsHistory obaMetricsRecorder
 	var vehicleHistory vehiclePositionRecorder
 	if investigationDB != nil {
@@ -164,7 +170,7 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 		backupService = backup.NewService(*backupCfg, logger, client)
 	}
 
-	return &Application{
+	app := &Application{
 		ConfigService:  configService,
 		GtfsService:    gtfsService,
 		MetricsService: metricsService,
@@ -183,5 +189,29 @@ func New(cfg *config.Config, logger *slog.Logger, client *http.Client, version s
 		vehicleHistory:       vehicleHistory,
 		Logger:               logger,
 		Version:              version,
+		agencyScopedBaseURLs: agencyScopedBaseURLsFrom(cfg.GetServers()),
 	}
+
+	gtfsService.SetReplacedStaticHashLookup(historyService.ReplacedStaticHash)
+	historyObserver := historyService.StaticVersionObserver()
+	gtfsService.SetStaticVersionObserver(func(publication gtfs.StaticVersionPublication) {
+		historyObserver(publication)
+		if publication.Server.IsServerScoped() {
+			app.onStaticPublicationReconcileHistory(publication.Server)
+		}
+	})
+
+	return app
+}
+
+func agencyScopedBaseURLsFrom(servers []models.ObaServer) map[string]bool {
+	urls := make(map[string]bool)
+	for _, s := range servers {
+		if !s.IsServerScoped() {
+			if baseURL := utils.SanitizeServerURL(s.ObaBaseURL); baseURL != "" {
+				urls[baseURL] = true
+			}
+		}
+	}
+	return urls
 }

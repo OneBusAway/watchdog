@@ -33,13 +33,26 @@ type HistoryService struct {
 	version  string
 	resolver *ServerNameResolver
 	static   *currentStatic
-	// stops holds each server's open unmatched-stop episodes, so a poll
-	// that opens or closes nothing does not touch the database.
-	stops *openStopEpisodes
-	// staticStore is Watchdog's static GTFS, read for stop metadata and trip
-	// schedules. It is nil until SetStaticStore is called; stops then
-	// resolve as not found and trips are not classified.
+	// pendingStatic holds publications whose write failed, retried each
+	// tick by RetryStaticVersion.
+	pendingStatic *pendingStatic
+	// failPollWrite, when set in tests, fails the write of the poll observed
+	// at the given time with the error it returns.
+	failPollWrite func(observedAt time.Time) error
+	// unmatched holds each server's open unmatched-stop and unmatched-trip
+	// episodes, so a poll that opens or closes nothing does not touch the
+	// database.
+	unmatched *openEpisodes
+	// staticStore is Watchdog's static GTFS, read for stop and trip
+	// metadata and trip schedules. It is nil until SetStaticStore is called;
+	// stops then resolve as not found, unmatched trips get no metadata and
+	// trips are not classified.
 	staticStore *gtfs.StaticStore
+	// lookupTrip looks a trip up in the compiled schedule for unmatched-trip
+	// metadata. Nil uses the static store's ScheduleStore.LookupTrip. Tests
+	// substitute a fake, since compiled schedules are built only from a
+	// downloaded feed.
+	lookupTrip func(serverKey, tripID string) gtfs.TripLookup
 	// vehicles holds each server's open vehicle anomaly episodes, so a
 	// snapshot that changes nothing does not touch the database.
 	vehicles *openVehicleEpisodes
@@ -55,6 +68,8 @@ type HistoryService struct {
 	// startedAt is when this process started applying the vehicle anomaly
 	// rules: the effective_at of any rule version it records.
 	startedAt time.Time
+	// shutdownCtx stops trigger 2 on the publication path.
+	shutdownCtx context.Context
 }
 
 // NewHistoryService builds the service from the investigation pool (which may
@@ -63,15 +78,17 @@ type HistoryService struct {
 // depends on how Watchdog parsed its input.
 func NewHistoryService(pool *pgxpool.Pool, logger *slog.Logger, version string, servers []models.ObaServer) *HistoryService {
 	return &HistoryService{
-		pool:      pool,
-		logger:    logger,
-		version:   version,
-		resolver:  NewServerNameResolver(servers),
-		static:    newCurrentStatic(),
-		stops:     newOpenStopEpisodes(),
-		vehicles:  newOpenVehicleEpisodes(),
-		rules:     &vehicleRuleVersions{},
-		startedAt: time.Now().UTC(),
+		pool:          pool,
+		shutdownCtx:   context.Background(),
+		logger:        logger,
+		version:       version,
+		resolver:      NewServerNameResolver(servers),
+		static:        newCurrentStatic(),
+		pendingStatic: newPendingStatic(),
+		unmatched:     newOpenEpisodes(),
+		vehicles:      newOpenVehicleEpisodes(),
+		rules:         &vehicleRuleVersions{},
+		startedAt:     time.Now().UTC(),
 	}
 }
 
@@ -79,6 +96,11 @@ func NewHistoryService(pool *pgxpool.Pool, logger *slog.Logger, version string, 
 // app.New calls it once, before collection starts.
 func (h *HistoryService) SetStaticStore(store *gtfs.StaticStore) {
 	h.staticStore = store
+}
+
+// SetShutdownContext sets the context that is canceled at shutdown.
+func (h *HistoryService) SetShutdownContext(ctx context.Context) {
+	h.shutdownCtx = ctx
 }
 
 // SetServers updates the configured servers for canonical name resolution.

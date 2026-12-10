@@ -99,12 +99,12 @@ func newCountedHistory(t *testing.T) (*HistoryService, *pgxpool.Pool, *queryCoun
 	return NewHistoryService(pool, discardLogger(), "test-build", nil), pool, counter
 }
 
-func memoryEpisode(t *testing.T, h *HistoryService, agencyID, stopID string) *openStopEpisode {
+func memoryEpisode(t *testing.T, h *HistoryService, agencyID, stopID string) *openEpisode {
 	t.Helper()
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
-	return entry.open[unmatchedStopKey{agencyID: agencyID, stopID: stopID}]
+	return entry.open[stopKey(agencyID, stopID)]
 }
 
 type storedEpisode struct {
@@ -153,6 +153,21 @@ func onlyEpisode(t *testing.T, pool *pgxpool.Pool) storedEpisode {
 	return episodes[0]
 }
 
+// episodeFor returns the only stored episode of a stop.
+func episodeFor(t *testing.T, pool *pgxpool.Pool, stopID string) storedEpisode {
+	t.Helper()
+	var found []storedEpisode
+	for _, episode := range storedEpisodes(t, pool) {
+		if episode.stopID == stopID {
+			found = append(found, episode)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("got %d episodes of stop %q, want 1: %+v", len(found), stopID, found)
+	}
+	return found[0]
+}
+
 // withStaticVersion records a static version for stopServer, makes it current
 // and publishes stops as agency "a"'s snapshot.
 func withStaticVersion(t *testing.T, h *HistoryService, pool *pgxpool.Pool, store *gtfs.StaticStore, publishedAt time.Time, stops ...remoteGtfs.Stop) int64 {
@@ -183,14 +198,14 @@ func testStop(id, name string, parent *remoteGtfs.Stop) remoteGtfs.Stop {
 }
 
 func TestPlanStopEpisodes(t *testing.T) {
-	open := map[unmatchedStopKey]*openStopEpisode{
-		{agencyID: "a", stopID: "1"}: {},
-		{agencyID: "a", stopID: "2"}: {},
-		{agencyID: "b", stopID: "9"}: {},
+	open := map[unmatchedKey]*openEpisode{
+		stopKey("a", "1"): {},
+		stopKey("a", "2"): {},
+		stopKey("b", "9"): {},
 	}
 	response := stopsResponse([]string{"a"}, map[string][]string{"a": {"1", "3", "3", ""}, "b": {"8"}})
 
-	plan := planStopEpisodes(open, stopAgencies("a", "b", "a"), response)
+	plan := planUnmatchedEpisodes(open, stopAgencies("a", "b", "a"), response)
 
 	if len(plan.agencies) != 2 {
 		t.Errorf("agencies = %d, want 2 without duplicates", len(plan.agencies))
@@ -198,18 +213,18 @@ func TestPlanStopEpisodes(t *testing.T) {
 	if !plan.complete["a"] || plan.complete["b"] {
 		t.Errorf("complete = %v, want only a", plan.complete)
 	}
-	if want := []unmatchedStopKey{{"a", "3"}}; !equalKeys(plan.opens, want) {
+	if want := []unmatchedKey{stopKey("a", "3")}; !equalKeys(plan.opens, want) {
 		t.Errorf("opens = %v, want %v", plan.opens, want)
 	}
-	if want := []unmatchedStopKey{{"a", "2"}}; !equalKeys(plan.closes, want) {
+	if want := []unmatchedKey{stopKey("a", "2")}; !equalKeys(plan.closes, want) {
 		t.Errorf("closes = %v, want %v", plan.closes, want)
 	}
-	if want := []unmatchedStopKey{{"a", "1"}}; !equalKeys(plan.still, want) {
+	if want := []unmatchedKey{stopKey("a", "1")}; !equalKeys(plan.still, want) {
 		t.Errorf("still = %v, want %v", plan.still, want)
 	}
 }
 
-func equalKeys(a, b []unmatchedStopKey) bool {
+func equalKeys(a, b []unmatchedKey) bool {
 	if len(a) != len(b) {
 		return false
 	}
@@ -323,7 +338,10 @@ func TestRecordOBAMetrics_LoadsOpenEpisodesOnce(t *testing.T) {
 	}
 }
 
-func TestRecordOBAMetrics_FailedWriteRecordedNextPoll(t *testing.T) {
+// TestRecordOBAMetrics_FailedWriteReplayedWithOwnTime: a poll whose write
+// fails is replayed by the next poll, so the open and the close keep the time
+// and response of the poll that saw them (#590).
+func TestRecordOBAMetrics_FailedWriteReplayedWithOwnTime(t *testing.T) {
 	h, pool, _ := newCountedHistory(t)
 	agencies := stopAgencies("a")
 	reported := stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}})
@@ -332,24 +350,32 @@ func TestRecordOBAMetrics_FailedWriteRecordedNextPoll(t *testing.T) {
 	cancel()
 
 	h.RecordOBAMetrics(ctx, stopServer, agencies, quiet, stopT0)
-	h.RecordOBAMetrics(canceled, stopServer, agencies, reported, stopT0.Add(1*time.Minute))
+	openedAt := stopT0.Add(1 * time.Minute)
+	h.RecordOBAMetrics(canceled, stopServer, agencies, reported, openedAt)
 	if n := count(t, pool, "unmatched_stop_episode"); n != 0 {
 		t.Fatalf("failed write left %d episodes", n)
 	}
-	openedAt := stopT0.Add(2 * time.Minute)
-	h.RecordOBAMetrics(ctx, stopServer, agencies, reported, openedAt)
+	lastSeen := stopT0.Add(2 * time.Minute)
+	h.RecordOBAMetrics(ctx, stopServer, agencies, reported, lastSeen)
 	if got := onlyEpisode(t, pool).openedAt; !got.Equal(openedAt) {
-		t.Fatalf("opened at %v, want the next poll's time %v", got, openedAt)
+		t.Fatalf("opened at %v, want the failed poll's time %v", got, openedAt)
 	}
 
-	h.RecordOBAMetrics(canceled, stopServer, agencies, quiet, stopT0.Add(3*time.Minute))
+	closedAt := stopT0.Add(3 * time.Minute)
+	h.RecordOBAMetrics(canceled, stopServer, agencies, quiet, closedAt)
 	if onlyEpisode(t, pool).closeReason != nil {
 		t.Fatal("failed write closed the episode")
 	}
-	closedAt := stopT0.Add(4 * time.Minute)
-	h.RecordOBAMetrics(ctx, stopServer, agencies, quiet, closedAt)
-	if got := onlyEpisode(t, pool).closedAt; got == nil || !got.Equal(closedAt) {
-		t.Fatalf("closed at %v, want the next poll's time %v", got, closedAt)
+	h.RecordOBAMetrics(ctx, stopServer, agencies, quiet, stopT0.Add(4*time.Minute))
+	episode := onlyEpisode(t, pool)
+	if episode.closedAt == nil || !episode.closedAt.Equal(closedAt) {
+		t.Fatalf("closed at %v, want the failed poll's time %v", episode.closedAt, closedAt)
+	}
+	if !episode.lastReportedAt.Equal(lastSeen) {
+		t.Errorf("last_reported_at = %v, want %v", episode.lastReportedAt, lastSeen)
+	}
+	if n := count(t, pool, "onebusaway_metrics_response"); n != 2 {
+		t.Errorf("got %d responses, want the opening and the closing poll's", n)
 	}
 }
 
@@ -446,7 +472,7 @@ func TestCloseServer_RetriesAfterFailedWrite(t *testing.T) {
 		t.Fatalf("tracked servers after a failed close = %v, want the removed server", urls)
 	}
 	// The close may have committed anyway, so memory must reload first.
-	entry, _ := h.stops.lookup(utils.SanitizeServerURL(stopServer.ObaBaseURL))
+	entry, _ := h.unmatched.lookup(utils.SanitizeServerURL(stopServer.ObaBaseURL))
 	entry.mu.Lock()
 	loaded := entry.loaded
 	entry.mu.Unlock()
@@ -698,9 +724,9 @@ func TestRecordOBAMetrics_ReloadsAfterCommitReportedAsFailed(t *testing.T) {
 	h.RecordOBAMetrics(ctx, stopServer, agencies, reported, stopT0)
 
 	// The commit succeeded but memory never learned of it.
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
-	delete(entry.open, unmatchedStopKey{agencyID: "a", stopID: "1"})
+	delete(entry.open, stopKey("a", "1"))
 	entry.mu.Unlock()
 
 	// Plans an open the database already has: the write fails.
@@ -735,13 +761,13 @@ func TestRecordOBAMetrics_ReloadsAfterCloseReportedAsFailed(t *testing.T) {
 	h, pool, _ := newCountedHistory(t)
 	agencies := stopAgencies("a")
 	reported := stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}})
-	key := unmatchedStopKey{agencyID: "a", stopID: "1"}
+	key := stopKey("a", "1")
 	h.RecordOBAMetrics(ctx, stopServer, agencies, reported, stopT0)
 	closed := memoryEpisode(t, h, "a", "1")
 
 	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"a"}, map[string][]string{}), stopT0.Add(time.Minute))
 
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
 	entry.open[key] = closed
 	entry.loaded = false
@@ -785,10 +811,13 @@ func TestRecordOBAMetrics_ReloadKeepsNewerLastReported(t *testing.T) {
 		t.Fatalf("stored last_reported_at = %v before the reload, want %v", got, stopT0)
 	}
 
-	// The next poll reloads, then closes the episode.
+	// The next poll reloads, replays the failed one, then closes both.
 	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"a"}, map[string][]string{}), stopT0.Add(3*time.Minute))
 
-	episode := onlyEpisode(t, pool)
+	if got := episodeFor(t, pool, "2").openedAt; !got.Equal(lastSeen) {
+		t.Errorf("stop 2 opened at %v, want the failed poll's time %v", got, lastSeen)
+	}
+	episode := episodeFor(t, pool, "1")
 	if episode.closeReason == nil {
 		t.Fatal("episode is open, want closed")
 	}
@@ -812,11 +841,11 @@ func TestRecordOBAMetrics_ReloadIgnoresOtherEpisodeTime(t *testing.T) {
 	reopened := memoryEpisode(t, h, "a", "1")
 
 	// Memory holds a stale copy of a different episode with a later time.
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
-	entry.open[unmatchedStopKey{agencyID: "a", stopID: "1"}] = &openStopEpisode{
+	entry.open[stopKey("a", "1")] = &openEpisode{
 		episodeID:      reopened.episodeID - 1,
-		reportedStopID: reopened.reportedStopID,
+		reportedID:     reopened.reportedID,
 		agencyID:       reopened.agencyID,
 		lastReportedAt: stopT0.Add(time.Hour),
 	}
@@ -857,7 +886,10 @@ func TestLastReported_FlushAfterFailedWrite(t *testing.T) {
 
 	h.Flush(ctx)
 
-	if got := onlyEpisode(t, pool).lastReportedAt; !got.Equal(lastSeen) {
+	if got := episodeFor(t, pool, "2").openedAt; !got.Equal(lastSeen) {
+		t.Errorf("stop 2 opened at %v, want the failed poll's time %v", got, lastSeen)
+	}
+	if got := episodeFor(t, pool, "1").lastReportedAt; !got.Equal(lastSeen) {
 		t.Errorf("stored last_reported_at = %v, want %v", got, lastSeen)
 	}
 }
@@ -870,7 +902,10 @@ func TestLastReported_CloseServerAfterFailedWrite(t *testing.T) {
 		t.Fatal("CloseServer reported a failure")
 	}
 
-	episode := onlyEpisode(t, pool)
+	if got := episodeFor(t, pool, "2").openedAt; !got.Equal(lastSeen) {
+		t.Errorf("stop 2 opened at %v, want the failed poll's time %v", got, lastSeen)
+	}
+	episode := episodeFor(t, pool, "1")
 	if !episode.lastReportedAt.Equal(lastSeen) {
 		t.Errorf("stored last_reported_at = %v, want %v", episode.lastReportedAt, lastSeen)
 	}
@@ -889,11 +924,11 @@ func TestLastReported_FlushAfterFailedWriteLeavesClosedEpisode(t *testing.T) {
 
 	// A close that committed but was reported as failed: memory still holds
 	// the episode, with a later time than the database.
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
-	entry.open[unmatchedStopKey{agencyID: "a", stopID: "1"}] = &openStopEpisode{
+	entry.open[stopKey("a", "1")] = &openEpisode{
 		episodeID:      stale.episodeID,
-		reportedStopID: stale.reportedStopID,
+		reportedID:     stale.reportedID,
 		agencyID:       stale.agencyID,
 		lastReportedAt: stopT0.Add(time.Hour),
 	}
@@ -1081,8 +1116,8 @@ func TestFlushAgencies_Batching(t *testing.T) {
 	h, pool, counter := newCountedHistory(t)
 	agencies := stopAgencies("a")
 
-	// Create unmatchedStopCloseBatchSize + 2 episodes (e.g. 52 stops) to cross a batch boundary.
-	totalStops := unmatchedStopCloseBatchSize + 2
+	// Create unmatchedCloseBatchSize + 2 episodes (e.g. 52 stops) to cross a batch boundary.
+	totalStops := unmatchedCloseBatchSize + 2
 	stopIDs := make([]string, totalStops)
 	for i := 0; i < totalStops; i++ {
 		stopIDs[i] = fmt.Sprintf("stop-%03d", i)
@@ -1130,7 +1165,7 @@ func TestFlushAgencies_ReloadsWhenNotLoaded(t *testing.T) {
 	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}}), stopT0)
 
 	// Simulate an entry marked unloaded from a prior failure.
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
 	entry.loaded = false
 	entry.mu.Unlock()
@@ -1163,7 +1198,7 @@ func TestFlushAgencies_BatchingSharesClosingResponse(t *testing.T) {
 	h, pool, counter := newCountedHistory(t)
 	agencies := stopAgencies("a")
 
-	totalStops := unmatchedStopCloseBatchSize + 2 // 52 stops across 2 batches
+	totalStops := unmatchedCloseBatchSize + 2 // 52 stops across 2 batches
 	stopIDs := make([]string, totalStops)
 	for i := 0; i < totalStops; i++ {
 		stopIDs[i] = fmt.Sprintf("stop-%03d", i)
@@ -1178,8 +1213,8 @@ func TestFlushAgencies_BatchingSharesClosingResponse(t *testing.T) {
 
 	// Advance last_reported_at on stop-051 (which falls into the second batch).
 	newestTime := stopT0.Add(10 * time.Minute)
-	lastStopKey := unmatchedStopKey{agencyID: "a", stopID: "stop-051"}
-	entry := h.stops.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
+	lastStopKey := stopKey("a", "stop-051")
+	entry := h.unmatched.forServer(utils.SanitizeServerURL(stopServer.ObaBaseURL), stopServer)
 	entry.mu.Lock()
 	ep, ok := entry.open[lastStopKey]
 	if !ok {
@@ -1243,7 +1278,7 @@ func TestReconcileConfiguredAgencies_BatchingSharesClosingResponse(t *testing.T)
 	h, pool, counter := newCountedHistory(t)
 	agencies := stopAgencies("a")
 
-	totalStops := unmatchedStopCloseBatchSize + 2 // 52 stops
+	totalStops := unmatchedCloseBatchSize + 2 // 52 stops
 	stopIDs := make([]string, totalStops)
 	for i := 0; i < totalStops; i++ {
 		stopIDs[i] = fmt.Sprintf("stop-%03d", i)
@@ -1332,7 +1367,7 @@ func TestRecordOBAMetrics_ReloadsCacheWhenSaveLastReportedMissesRows(t *testing.
 	t1 := t0.Add(lastReportedSaveInterval + time.Minute)
 	h.RecordOBAMetrics(ctx, stopServer, agencies, stopsResponse([]string{"1"}, map[string][]string{"1": {"s1"}}), t1)
 
-	entry := h.stops.forServer(stopServer.ObaBaseURL, stopServer)
+	entry := h.unmatched.forServer(stopServer.ObaBaseURL, stopServer)
 	entry.mu.Lock()
 	loaded := entry.loaded
 	entry.mu.Unlock()
@@ -1364,11 +1399,150 @@ func TestRecordOBAMetrics_SaveWithoutTimeMovementKeepsCacheLoaded(t *testing.T) 
 	h.Flush(ctx)
 	h.Flush(ctx)
 
-	entry := h.stops.forServer(stopServer.ObaBaseURL, stopServer)
+	entry := h.unmatched.forServer(stopServer.ObaBaseURL, stopServer)
 	entry.mu.Lock()
 	loaded := entry.loaded
 	entry.mu.Unlock()
 	if !loaded {
 		t.Fatal("entry.loaded = false after SaveUnmatchedStopLastReported with no time movement; want true")
+	}
+}
+
+func TestRecordStaticVersion_BatchesLargeOpenEpisodeBacklog(t *testing.T) {
+	h, pool, counter := newCountedHistory(t)
+	const stopCount = unmatchedMetadataBatchSize + 10
+	const tripCount = 5
+
+	stopIDs := make([]string, 0, stopCount)
+	staticStops := make([]remoteGtfs.Stop, 0, stopCount)
+	for i := 1; i <= stopCount; i++ {
+		id := fmt.Sprintf("s%02d", i)
+		stopIDs = append(stopIDs, id)
+		staticStops = append(staticStops, testStop(id, "Stop "+id, nil))
+	}
+	tripIDs := make([]string, 0, tripCount)
+	trips := make(map[string]gtfs.TripInfo, tripCount)
+	for i := 1; i <= tripCount; i++ {
+		id := fmt.Sprintf("t%02d", i)
+		tripIDs = append(tripIDs, id)
+		trips[id] = gtfs.TripInfo{RouteID: "r1", ServiceID: "svc", BlockID: "blk"}
+	}
+
+	response := stopsResponse([]string{"a"}, map[string][]string{"a": stopIDs})
+	response.Data.Entry.RealtimeTripIDsUnmatched = map[string][]string{"a": tripIDs}
+	response.Data.Entry.RealtimeTripCountsUnmatched = map[string]int{"a": len(tripIDs)}
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), response, stopT0)
+
+	store := gtfs.NewStaticStore()
+	v1 := withStaticVersion(t, h, pool, store, stopT0.Add(time.Minute), staticStops...)
+	withTrips(h, agencyATrips(trips))
+	counter.reset()
+
+	h.recordMetadataForVersion(ctx, stopServer, v1)
+
+	if got := counter.count("begin"); got != 2 {
+		t.Errorf("begin count = %d, want 2 batches for %d episodes", got, stopCount+tripCount)
+	}
+	if got := counter.count("INSERT INTO cluster_scheme"); got != 2 {
+		t.Errorf("cluster_scheme inserts = %d, want 1 per batch tx", got)
+	}
+	if got := count(t, pool, "unmatched_stop_episode_metadata"); got != stopCount {
+		t.Errorf("unmatched_stop_episode_metadata rows = %d, want %d", got, stopCount)
+	}
+	if got := count(t, pool, "unmatched_trip_episode_metadata"); got != tripCount {
+		t.Errorf("unmatched_trip_episode_metadata rows = %d, want %d", got, tripCount)
+	}
+	if got := count(t, pool, "stop_cluster_assignment"); got != stopCount {
+		t.Errorf("stop_cluster_assignment rows = %d, want %d", got, stopCount)
+	}
+
+	// Changing the stored snapshot without updating the recorded version's
+	// snapshot pointer makes every lookup mismatch and skips opening a tx.
+	store.Set(models.ServerKey(stopServer.ObaBaseURL, "a"), &models.StaticData{})
+	counter.reset()
+	h.recordMetadataForVersion(ctx, stopServer, v1)
+	if got := counter.count("begin"); got != 0 {
+		t.Errorf("begin count after snapshot mismatch = %d, want 0", got)
+	}
+}
+
+func TestRootStationName_CycleGuard(t *testing.T) {
+	a := remoteGtfs.Stop{Id: "a", Name: "A"}
+	b := remoteGtfs.Stop{Id: "b", Name: "B", Parent: &a}
+	a.Parent = &b
+	if got := rootStationName(a, "missing-station"); got != nil {
+		t.Fatalf("rootStationName on cycle = %v, want nil", *got)
+	}
+}
+
+func TestRecordOBAMetrics_ClustersStationPlatformAndBoardingArea(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	station := remoteGtfs.Stop{Id: "S1", Name: "Central Station", Type: remoteGtfs.StopType_Station}
+	platform := remoteGtfs.Stop{
+		Id:        "P1",
+		Name:      "Platform 1",
+		Type:      remoteGtfs.StopType_Platform,
+		Latitude:  floatPtr(47.6),
+		Longitude: floatPtr(-122.3),
+		Parent:    &station,
+	}
+	boarding := remoteGtfs.Stop{
+		Id:        "B1",
+		Name:      "Boarding Area 1",
+		Type:      remoteGtfs.StopType_BoardingArea,
+		Latitude:  floatPtr(47.6),
+		Longitude: floatPtr(-122.3),
+		Parent:    &platform,
+	}
+	withStaticVersion(t, h, pool, gtfs.NewStaticStore(), stopT0.Add(-time.Hour), station, platform, boarding)
+
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), stopsResponse([]string{"a"}, map[string][]string{"a": {"P1", "B1"}}), stopT0)
+
+	if got := count(t, pool, "stop_cluster_assignment"); got != 2 {
+		t.Fatalf("stop_cluster_assignment rows = %d, want 2 (platform + boarding area)", got)
+	}
+	rows, err := pool.Query(ctx, `SELECT root_station_id, root_station_name FROM stop_cluster_assignment`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var stationID, stationName *string
+		if err := rows.Scan(&stationID, &stationName); err != nil {
+			t.Fatal(err)
+		}
+		if stationID == nil || *stationID != "S1" || stationName == nil || *stationName != "Central Station" {
+			t.Errorf("root station = (%v, %v), want (S1, Central Station)", stationID, stationName)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Shutdown stops trigger 2 on the publication path, not the version write.
+func TestStaticVersionObserver_Shutdown(t *testing.T) {
+	h, pool, _ := newCountedHistory(t)
+	// With no static version yet, only trigger 2 can write this metadata.
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), stopsResponse([]string{"a"}, map[string][]string{"a": {"1"}}), stopT0)
+	store := gtfs.NewStaticStore()
+	store.Set(models.ServerKey(stopServer.ObaBaseURL, "a"), &models.StaticData{Stops: []remoteGtfs.Stop{testStop("1", "Main St", nil)}})
+	h.SetStaticStore(store)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	h.SetShutdownContext(canceled)
+
+	h.StaticVersionObserver()(gtfs.StaticVersionPublication{
+		Server:      stopServer,
+		PublishedAt: stopT0.Add(time.Hour),
+		Feeds:       []gtfs.StaticFeedContent{{URL: testFeedURL, ContentSHA256: hashOf("feed")}},
+		Agencies:    []gtfs.StaticPublishedAgency{{AgencyID: "a", AgencyName: "Agency a"}},
+	})
+
+	if _, ok := h.CurrentStaticVersion(stopServer.ServerKey()); !ok {
+		t.Error("static version was not recorded")
+	}
+	if n := count(t, pool, "stop_metadata_version"); n != 0 {
+		t.Errorf("got %d metadata rows, want 0", n)
 	}
 }

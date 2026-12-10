@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -23,7 +25,7 @@ func obaEnvelope(now time.Time, data any) map[string]any {
 // serveOBA fakes the parts of the OBA REST API that feed consumers call:
 // current-time, metrics, vehicles-for-agency and v2 metadata.
 // It returns what serveResource returns.
-func (sim *Simulator) serveOBA(w http.ResponseWriter, r *http.Request, s *Scenario, phase *Phase, p string, now time.Time) error {
+func (sim *Simulator) serveOBA(w http.ResponseWriter, r *http.Request, s *Scenario, phase *Phase, gen int, p string, now time.Time) error {
 	if written, err := applyFault(r.Context(), w, phase.Faults.OBA); written {
 		return err
 	}
@@ -43,9 +45,16 @@ func (sim *Simulator) serveOBA(w http.ResponseWriter, r *http.Request, s *Scenar
 			"references":    emptyReferences,
 		})
 	case p == "/api/v2/metadata.json":
-		// Answer like a backend without static-hash metadata.
-		http.NotFound(w, r)
-		return nil
+		// The hash of the static bundle the phase serves, so a consumer
+		// that compares it with its own copy notices a change on its next
+		// collection, as it would with a backend that loaded a new bundle.
+		zip, err := sim.staticZip(s, phase, gen)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return err
+		}
+		sum := sha256.Sum256(zip)
+		body = map[string]any{"staticGtfsHash": hex.EncodeToString(sum[:])}
 	default:
 		http.NotFound(w, r)
 		return nil

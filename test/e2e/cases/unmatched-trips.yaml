@@ -1,8 +1,5 @@
 name: Unmatched-trip episodes follow what OBA reports
 scenario: unmatched
-# Watchdog does not record unmatched trips yet, so these endpoints only
-# return empty lists. Remove this line when #157 lands.
-pending: "OneBusAway/watchdog#157"
 steps:
   - name: reporting
     phase: reporting

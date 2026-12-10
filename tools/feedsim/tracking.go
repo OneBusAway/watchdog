@@ -32,6 +32,10 @@ const (
 	resOBAMetrics       = "oba_metrics"
 	resOBAVehicles      = "oba_vehicles"
 	resOBAMetadata      = "oba_metadata"
+	// resConsumerConfig is the consumer configuration feedsim serves. It is
+	// one file for every scenario, so a request for it counts for each
+	// scenario's current activation; see serveConsumerConfig.
+	resConsumerConfig = "consumer_config"
 )
 
 // knownResources lists every resource name, so a typo in requires fails at
@@ -39,6 +43,7 @@ const (
 var knownResources = map[string]bool{
 	resVehiclePositions: true, resTripUpdates: true, resStatic: true,
 	resOBACurrentTime: true, resOBAMetrics: true, resOBAVehicles: true, resOBAMetadata: true,
+	resConsumerConfig: true,
 }
 
 // requirable are the resources a phase may list in requires: the ones a
@@ -46,9 +51,12 @@ var knownResources = map[string]bool{
 // until they're served, so they have to be fetched again after a switch. The
 // static feed and the v2 metadata are fetched only at startup and on
 // refreshes, and Watchdog doesn't fetch trip updates at all, so a test waiting
-// for them would always time out.
+// for them would always time out. A consumer that reads its configuration
+// from feedsim re-reads it on its own schedule, so the configuration can be
+// required too.
 var requirable = map[string]bool{
 	resVehiclePositions: true, resOBACurrentTime: true, resOBAMetrics: true, resOBAVehicles: true,
+	resConsumerConfig: true,
 }
 
 // States of a resource within one activation. A test needs more than "was it
@@ -75,6 +83,10 @@ type activation struct {
 	phase     int
 	since     time.Time
 	resources map[string]*resourceOutcome
+	// staticGen is the scenario's bundle generation while this activation is
+	// current, so a request is served the bundle of the activation it was
+	// recorded for.
+	staticGen int
 }
 
 // resourceOutcome is what happened to one resource's requests in an

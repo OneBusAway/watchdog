@@ -10,13 +10,21 @@ import (
 	"time"
 )
 
-// buildStaticGTFS writes a GTFS zip for the scenario. The service runs every
-// day from 30 days before today to a year after, so the bundle never expires
-// during a test. Files carry a fixed modification time so the same scenario on
-// the same day yields the same bytes.
-func buildStaticGTFS(s *Scenario, today time.Time) ([]byte, error) {
+// buildStaticGTFS writes a GTFS zip for the scenario, with the stops a phase
+// adds. The service runs every day from 30 days before today to a year after,
+// so the bundle never expires during a test. Files carry a fixed modification
+// time so the same scenario on the same day yields the same bytes.
+//
+// gen is the scenario's bundle generation; see Simulator.noteStatic. It is
+// written into feed_version once it is past 0, so a scenario whose bundle
+// never changes serves the bytes it always has.
+func buildStaticGTFS(s *Scenario, today time.Time, extra []Stop, gen int) ([]byte, error) {
 	start := today.AddDate(0, 0, -30).Format("20060102")
 	end := today.AddDate(1, 0, 0).Format("20060102")
+	version := s.Name + "-" + today.Format("20060102")
+	if gen > 0 {
+		version += "-" + strconv.Itoa(gen)
+	}
 
 	files := []struct {
 		name string
@@ -28,13 +36,13 @@ func buildStaticGTFS(s *Scenario, today time.Time) ([]byte, error) {
 		}},
 		{"feed_info.txt", [][]string{
 			{"feed_publisher_name", "feed_publisher_url", "feed_lang", "feed_start_date", "feed_end_date", "feed_version"},
-			{"feedsim", "https://github.com/OneBusAway/watchdog", "en", start, end, s.Name + "-" + today.Format("20060102")},
+			{"feedsim", "https://github.com/OneBusAway/watchdog", "en", start, end, version},
 		}},
 		{"calendar.txt", [][]string{
 			{"service_id", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday", "start_date", "end_date"},
 			{"ALL", "1", "1", "1", "1", "1", "1", "1", start, end},
 		}},
-		{"stops.txt", stopRows(s)},
+		{"stops.txt", stopRows(s, extra)},
 		{"routes.txt", routeRows(s)},
 		{"trips.txt", tripRows(s)},
 		{"stop_times.txt", stopTimeRows(s)},
@@ -59,9 +67,9 @@ func buildStaticGTFS(s *Scenario, today time.Time) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func stopRows(s *Scenario) [][]string {
+func stopRows(s *Scenario, extra []Stop) [][]string {
 	rows := [][]string{{"stop_id", "stop_name", "stop_lat", "stop_lon"}}
-	for _, st := range s.Stops {
+	for _, st := range append(append([]Stop{}, s.Stops...), extra...) {
 		rows = append(rows, []string{st.ID, st.Name, ftoa(st.Lat), ftoa(st.Lon)})
 	}
 	return rows

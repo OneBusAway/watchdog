@@ -122,6 +122,26 @@ type Phase struct {
 	Vehicles map[string]VehicleState `yaml:"vehicles"`
 	OBA      OBAState                `yaml:"oba"`
 	Faults   Faults                  `yaml:"faults"`
+	// Configured false leaves the scenario out of the consumer configuration
+	// feedsim serves, as if it had been removed from the consumer's list of
+	// servers; see consumerConfig. Nil means configured.
+	Configured *bool `yaml:"configured"`
+	// StaticStops are stops the phase adds to the scenario's static GTFS, so
+	// switching to the phase changes the bundle and the hash metadata.json
+	// reports for it; see Simulator.staticZip.
+	StaticStops []Stop `yaml:"static_stops"`
+}
+
+// configured reports whether the consumer configuration lists the scenario
+// while this phase is active.
+func (p *Phase) configured() bool {
+	return p.Configured == nil || *p.Configured
+}
+
+// staticKey identifies what the phase adds to the static GTFS. Two phases
+// with the same key serve the same bundle.
+func (p *Phase) staticKey() string {
+	return fmt.Sprint(p.StaticStops)
 }
 
 // OBAState is what the fake OBA server reports in metrics.json.
@@ -273,6 +293,16 @@ func (s *Scenario) validate() error {
 		if err := s.checkVehicleStops(p); err != nil {
 			return err
 		}
+		added := map[string]bool{}
+		for _, st := range p.StaticStops {
+			switch {
+			case st.ID == "":
+				return fmt.Errorf("phase %s: static_stops: every stop needs an id", p.Name)
+			case stops[st.ID] || added[st.ID]:
+				return fmt.Errorf("phase %s: static_stops: stop %q is already in the static GTFS", p.Name, st.ID)
+			}
+			added[st.ID] = true
+		}
 		if p.Requires == nil {
 			p.Requires = s.Requires
 		}
@@ -285,6 +315,16 @@ func (s *Scenario) validate() error {
 		}
 		if err := checkRequires("phase "+p.Name+": requires", p.Requires); err != nil {
 			return err
+		}
+		// A consumer stops fetching a scenario it no longer has in its
+		// configuration, so the configuration is the only thing it can still
+		// be waited for.
+		if !p.configured() {
+			for _, r := range p.Requires {
+				if r != resConsumerConfig {
+					return fmt.Errorf("phase %s: requires %q, but the phase sets configured: false, so a consumer stops fetching it; require only %s", p.Name, r, resConsumerConfig)
+				}
+			}
 		}
 	}
 	return nil

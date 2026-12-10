@@ -39,9 +39,15 @@ func (AgencyScope) isScope() {}
 // candidate for the per-agency pipeline; the metrics-collector cross-references
 // them against /api/where/metrics.json at scrape time and runs the pipeline
 // only for agencies OBA reports as live.
+//
+// SeparateAgencies holds the agencies on the same oba_base_url that have their
+// own configured entry, as agency_id → that entry's server_name. They are left
+// out of StaticAgencies. Both come from one view of the configuration, so a
+// config refresh in the middle of a tick cannot make them disagree.
 type ServerScope struct {
-	ServerMeta     ServerMeta
-	StaticAgencies []AgencyIdentity
+	ServerMeta       ServerMeta
+	StaticAgencies   []AgencyIdentity
+	SeparateAgencies map[string]string
 }
 
 func (ServerScope) isScope() {}
@@ -103,36 +109,37 @@ func ResolveScope(server models.ObaServer, staticStore *gtfs.StaticStore, routeA
 		return ServerScope{ServerMeta: meta}
 	}
 
-	agencies := discoverAgenciesForServer(server.ObaBaseURL, staticStore, routeAgencyIndex)
+	separate := separateAgencies(server.ObaBaseURL, staticStore)
+	agencies := discoverAgenciesForServer(server.ObaBaseURL, separate, staticStore, routeAgencyIndex)
 	return ServerScope{
-		ServerMeta:     meta,
-		StaticAgencies: agencies,
+		ServerMeta:       meta,
+		StaticAgencies:   agencies,
+		SeparateAgencies: separate,
 	}
 }
 
-// discoverAgenciesForServer inspects the static store for entries belonging to
-// this server (oba_base_url prefix), and for each unique agency_id returns an
-// AgencyIdentity carrying its id and (recovered from the route → agency index)
-// agency name.
+// separateAgencies returns the agencies on obaBaseURL that have their own
+// configured entry, as agency_id → server_name.
+func separateAgencies(obaBaseURL string, staticStore *gtfs.StaticStore) map[string]string {
+	prefix := models.ServerKeyPrefix(obaBaseURL)
+	separate := make(map[string]string)
+	for _, entry := range staticStore.ConfiguredServers() {
+		if key := entry.ServerKey(); !entry.IsServerScoped() && strings.HasPrefix(key, prefix) {
+			separate[strings.TrimPrefix(key, prefix)] = entry.ServerName
+		}
+	}
+	return separate
+}
+
+// discoverAgenciesForServer returns the agencies covered by a server-scoped
+// entry on obaBaseURL, excluding any agency in separate.
 //
-// Multi-agency static feeds are accepted: a single feed whose agency.txt
-// declares agencies A and B contributes one serverKey per agency, so both
-// A and B end up in the StaticAgencies list.
-//
-// routeAgencyIndex is consulted to recover the human-readable agency_name when
-// the static store doesn't carry it directly (the bundle does, but going via
-// the index keeps the look-up cheap). It may be nil during early startup.
-//
-// Every agency on a server resolves to the SAME merged *StaticData pointer in
-// staticStore. Runtime stop lookup deliberately scans that one flattened bundle,
-// where duplicate stop IDs are first-occurrence-wins. Agency-mode instead stores
-// an owned stop slice selected through trips, including each selected stop's
-// parent chain.
-//
-// Vehicle attribution is not part of scope discovery: server-mode resolves
-// route_id/trip_id through gtfs.RouteAgencyIndex, while agency-mode filtering
-// happens before the realtime snapshot is published.
-func discoverAgenciesForServer(obaBaseURL string, staticStore *gtfs.StaticStore, routeAgencyIndex *gtfs.RouteAgencyIndex) []AgencyIdentity {
+// When routeAgencyIndex has declared agency names for ServerKey(obaBaseURL, ""),
+// those declarations are used directly so leftover static-store keys from
+// removed agency-scoped entries are not rediscovered. Otherwise it falls back
+// to scanning StaticStore keys under obaBaseURL's prefix (for early startup or
+// tests that populate StaticStore without RouteAgencyIndex).
+func discoverAgenciesForServer(obaBaseURL string, separate map[string]string, staticStore *gtfs.StaticStore, routeAgencyIndex *gtfs.RouteAgencyIndex) []AgencyIdentity {
 	prefix := models.ServerKeyPrefix(obaBaseURL)
 	// agenciesByID indexes the agencies discovered under this server's
 	// oba_base_url prefix by their agency_id. We use *AgencyIdentity values
@@ -141,32 +148,43 @@ func discoverAgenciesForServer(obaBaseURL string, staticStore *gtfs.StaticStore,
 	// store, then the name is recovered from routeAgencyIndex if not
 	// already populated.
 	agenciesByID := make(map[string]*AgencyIdentity)
+	serverKey := models.ServerKey(obaBaseURL, "")
+	var declared map[string]string
+	if routeAgencyIndex != nil {
+		declared = routeAgencyIndex.AgencyNames(serverKey)
+	}
+	if len(declared) > 0 {
+		for agencyID, name := range declared {
+			if agencyID == "" {
+				continue
+			}
+			if _, ok := separate[agencyID]; ok {
+				continue
+			}
+			agenciesByID[agencyID] = &AgencyIdentity{AgencyID: agencyID, AgencyName: name}
+		}
+	} else {
+		var matchingKeys []string
+		staticStore.Range(func(key string, _ *models.StaticData) bool {
+			if strings.HasPrefix(key, prefix) {
+				matchingKeys = append(matchingKeys, key)
+			}
+			return true
+		})
 
-	staticStore.Range(func(serverKey string, _ *models.StaticData) bool {
-		if !strings.HasPrefix(serverKey, prefix) {
-			return true
-		}
-		agencyID := strings.TrimPrefix(serverKey, prefix)
-		if agencyID == "" {
-			return true
-		}
-		identity, ok := agenciesByID[agencyID]
-		if !ok {
-			identity = &AgencyIdentity{AgencyID: agencyID}
-			agenciesByID[agencyID] = identity
-		}
-		// Recover agency_name from the route → agency index (the same map that
-		// the static-download path populated). If the index is empty (e.g.,
-		// the bundle hadn't been parsed yet), we leave agency_name blank; the
-		// per-agency pipeline falls back to "" which is acceptable for label
-		// cardinality.
-		if identity.AgencyName == "" && routeAgencyIndex != nil {
-			if name, ok := routeAgencyIndex.AgencyNameFor(models.ServerKey(obaBaseURL, ""), agencyID); ok {
-				identity.AgencyName = name
+		for _, key := range matchingKeys {
+			agencyID := strings.TrimPrefix(key, prefix)
+			if agencyID == "" {
+				continue
+			}
+			if _, ok := separate[agencyID]; ok {
+				continue
+			}
+			if _, ok := agenciesByID[agencyID]; !ok {
+				agenciesByID[agencyID] = &AgencyIdentity{AgencyID: agencyID}
 			}
 		}
-		return true
-	})
+	}
 
 	out := make([]AgencyIdentity, 0, len(agenciesByID))
 	for _, id := range agenciesByID {

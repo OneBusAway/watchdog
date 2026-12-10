@@ -19,6 +19,12 @@ type runState struct {
 	requests map[string]int // per endpoint, for the control API
 	act      *activation    // the current activation of phase; see activation
 
+	// staticKey and staticGen identify the static bundle the scenario serves:
+	// what the current phase adds to it, and a number that moves on whenever
+	// that changes; see noteStatic.
+	staticKey string
+	staticGen int
+
 	// version and changed let a status request wait for the tracking to
 	// change instead of asking again and again; see serveRequests.
 	version int
@@ -43,11 +49,14 @@ type Simulator struct {
 	scenarios map[string]*Scenario
 	now       func() time.Time
 	logger    *slog.Logger
+	// consumer is the consumer configuration served at
+	// /_sim/consumer-config.json, or nil when feedsim serves none.
+	consumer *consumerConfig
 
 	mu     sync.Mutex
 	seq    int // numbers activations, for generated IDs
 	state  map[string]*runState
-	static map[string][]byte // zip per scenario, rebuilt when the day changes
+	static map[string][]byte // zip per scenario and bundle generation, rebuilt when the day changes
 	day    string
 }
 
@@ -60,7 +69,8 @@ func NewSimulator(scenarios map[string]*Scenario, logger *slog.Logger) *Simulato
 	}
 	for _, name := range sortedNames(scenarios) {
 		now := sim.now()
-		sim.state[name] = &runState{since: now, requests: map[string]int{}, act: sim.newActivation(0, "", now), changed: make(chan struct{})}
+		s := scenarios[name]
+		sim.state[name] = &runState{since: now, requests: map[string]int{}, act: sim.newActivation(0, "", now), changed: make(chan struct{}), staticKey: s.Phases[0].staticKey()}
 	}
 	return sim
 }
@@ -128,6 +138,7 @@ func (sim *Simulator) begin(s *Scenario, endpoint string) (*Phase, *activation) 
 		st.since = st.since.Add(hold)
 		st.phase++
 		st.act = sim.newActivation(st.phase, "", st.since)
+		sim.noteStatic(s, st)
 		st.bump()
 	}
 	if endpoint != "" {
@@ -136,7 +147,28 @@ func (sim *Simulator) begin(s *Scenario, endpoint string) (*Phase, *activation) 
 	return &s.Phases[st.phase], st.act
 }
 
-func (sim *Simulator) staticZip(s *Scenario) ([]byte, error) {
+// noteStatic moves the scenario's bundle generation on when the phase that
+// just became current serves a different bundle from the one before, and
+// stamps the new activation with it. The caller holds sim.mu.
+//
+// A bundle that changes back has to look new too. A consumer such as
+// Watchdog treats a backend that goes back to a hash it has replaced as
+// behind, not as changed, and keeps its newer bundle. So the generation is
+// written into the bundle, and every change, in either direction, gives a
+// hash the consumer hasn't seen.
+func (sim *Simulator) noteStatic(s *Scenario, st *runState) {
+	if key := s.Phases[st.phase].staticKey(); key != st.staticKey {
+		st.staticKey = key
+		st.staticGen++
+	}
+	st.act.staticGen = st.staticGen
+}
+
+// staticZip returns the static GTFS zip the scenario serves in phase, at
+// bundle generation gen, which the caller took from the request's activation.
+// The same scenario, phase, generation and day always give the same bytes, so
+// the hash in metadata.json matches the zip a consumer downloads.
+func (sim *Simulator) staticZip(s *Scenario, phase *Phase, gen int) ([]byte, error) {
 	sim.mu.Lock()
 	defer sim.mu.Unlock()
 	now := sim.now().UTC()
@@ -145,14 +177,15 @@ func (sim *Simulator) staticZip(s *Scenario) ([]byte, error) {
 		sim.static = make(map[string][]byte)
 		sim.day = day
 	}
-	if b, ok := sim.static[s.Name]; ok {
+	key := fmt.Sprintf("%s/%d", s.Name, gen)
+	if b, ok := sim.static[key]; ok {
 		return b, nil
 	}
-	b, err := buildStaticGTFS(s, now)
+	b, err := buildStaticGTFS(s, now, phase.StaticStops, gen)
 	if err != nil {
 		return nil, err
 	}
-	sim.static[s.Name] = b
+	sim.static[key] = b
 	return b, nil
 }
 
@@ -196,14 +229,14 @@ func (sim *Simulator) serveFeed(w http.ResponseWriter, r *http.Request, s *Scena
 	}
 	phase, act := sim.begin(s, endpoint)
 	tw := &trackingWriter{ResponseWriter: w}
-	err := sim.serveResource(tw, r, s, phase, p)
+	err := sim.serveResource(tw, r, s, phase, act.staticGen, p)
 	sim.record(s, act, resource, tw.outcome(err))
 }
 
 // serveResource writes the response for p from phase. It returns errGaveUp
 // when the client left during an injected delay, and feedsim's own error
 // after answering 500 with it.
-func (sim *Simulator) serveResource(w http.ResponseWriter, r *http.Request, s *Scenario, phase *Phase, p string) error {
+func (sim *Simulator) serveResource(w http.ResponseWriter, r *http.Request, s *Scenario, phase *Phase, gen int, p string) error {
 	now := sim.now()
 	var (
 		fault       Fault
@@ -213,7 +246,7 @@ func (sim *Simulator) serveResource(w http.ResponseWriter, r *http.Request, s *S
 	switch p {
 	case "/gtfs.zip":
 		fault, contentType = phase.Faults.Static, "application/zip"
-		build = func() ([]byte, error) { return sim.staticZip(s) }
+		build = func() ([]byte, error) { return sim.staticZip(s, phase, gen) }
 	case "/vehicle-positions.pb":
 		fault, contentType = phase.Faults.VehiclePositions, "application/x-protobuf"
 		build = func() ([]byte, error) { return buildVehiclePositions(s, phase, now) }
@@ -221,7 +254,7 @@ func (sim *Simulator) serveResource(w http.ResponseWriter, r *http.Request, s *S
 		fault, contentType = phase.Faults.TripUpdates, "application/x-protobuf"
 		build = func() ([]byte, error) { return buildTripUpdates(s, phase, now) }
 	default:
-		return sim.serveOBA(w, r, s, phase, p, now)
+		return sim.serveOBA(w, r, s, phase, gen, p, now)
 	}
 	if written, err := applyFault(r.Context(), w, fault); written {
 		return err

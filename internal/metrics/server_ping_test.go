@@ -93,6 +93,36 @@ func TestCheckServer(t *testing.T) {
 			t.Errorf("Expected metric value to be 0 (request failure), got %v", metricValue)
 		}
 	})
+
+	t.Run("Null JSON response", func(t *testing.T) {
+		rec := report.CaptureSentry(t)
+		ts := setupObaServer(t, "null", http.StatusOK)
+		defer ts.Close()
+
+		testServer := models.ObaServer{ServerName: "Test Server Null", AgencyName: "Test Server Null", AgencyID: "4", ObaBaseURL: ts.URL, ObaApiKey: "test-key"}
+
+		client := onebusaway.NewClient(
+			option.WithAPIKey(testServer.ObaApiKey),
+			option.WithBaseURL(testServer.ObaBaseURL),
+		)
+		if ok := serverPing(context.Background(), client, testServer); ok {
+			t.Fatal("expected serverPing to return false on null JSON response")
+		}
+
+		metricValue, err := getMetricValue(ObaApiStatus, map[string]string{
+			"server_name": testServer.ServerName,
+			"server_url":  utils.SanitizeServerURL(testServer.ObaBaseURL),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if metricValue != 0 {
+			t.Errorf("Expected metric value to be 0 (null response), got %v", metricValue)
+		}
+		if events := rec.Events(); len(events) != 1 {
+			t.Errorf("expected 1 Sentry report, got %d", len(events))
+		}
+	})
 }
 
 func TestServerPingSentryContextSanitizesObaBaseURL(t *testing.T) {

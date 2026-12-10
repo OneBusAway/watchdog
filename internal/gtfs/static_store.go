@@ -2,6 +2,7 @@ package gtfs
 
 import (
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -63,7 +64,7 @@ func NewStaticStore() *StaticStore {
 // not re-entrant. Callers read the flag under whichever lock they already hold.
 func (s *StaticStore) newScheduleStore(tripIndexEnabled bool) *ScheduleStore {
 	schedules := NewScheduleStore()
-	schedules.preserve = s.isConfiguredAgencyEntry
+	schedules.preserve = s.IsConfiguredAgencyEntry
 	schedules.SetTripIndexEnabled(tripIndexEnabled)
 	return schedules
 }
@@ -145,10 +146,34 @@ func (s *StaticStore) configuredAgencyEntryLocked(key string) bool {
 	return ok && !configured.IsServerScoped()
 }
 
-func (s *StaticStore) isConfiguredAgencyEntry(key string) bool {
+// IsConfiguredAgencyEntry reports whether serverKey belongs to a separately
+// configured agency-scoped entry. A server-scoped entry may share its
+// oba_base_url with such entries, so server-scoped discovery, cleanup, and
+// metric reconciliation must leave their keys alone.
+func (s *StaticStore) IsConfiguredAgencyEntry(serverKey string) bool {
+	if s == nil {
+		return false
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.configuredAgencyEntryLocked(key)
+	return s.configuredAgencyEntryLocked(serverKey)
+}
+
+// HasConfiguredAgencyEntryForServer reports whether any separately configured
+// agency-scoped entry shares baseURL.
+func (s *StaticStore) HasConfiguredAgencyEntryForServer(baseURL string) bool {
+	if s == nil {
+		return false
+	}
+	prefix := models.ServerKeyPrefix(baseURL)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for key, server := range s.configured {
+		if !server.IsServerScoped() && strings.HasPrefix(key, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // ConfiguredServers returns a copy of the currently configured server entries.
@@ -189,6 +214,9 @@ func (s *StaticStore) ReplaceServerSnapshot(server models.ObaServer, snapshots m
 		}
 	}
 	for key, snapshot := range snapshots {
+		if server.IsServerScoped() && s.configuredAgencyEntryLocked(key) {
+			continue
+		}
 		s.data[key] = snapshot
 		s.lastFetched[key] = fetchedAt
 	}

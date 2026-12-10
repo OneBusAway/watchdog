@@ -1,0 +1,43 @@
+name: config-removal
+description: An open incident, then the scenario leaves the consumer's configuration and comes back, for consumers that must close what a removed server left open.
+agency:
+  id: sim
+  name: Sim Transit
+  timezone: America/Los_Angeles
+stops:
+  - {id: S1, name: First Ave, lat: 47.6000, lon: -122.3300}
+  - {id: S2, name: Second Ave, lat: 47.6050, lon: -122.3350}
+  - {id: S3, name: Third Ave, lat: 47.6100, lon: -122.3400}
+routes:
+  - {id: R1, short_name: "1", long_name: Downtown Loop, type: 3}
+trips:
+  - {id: T1, route: R1, stops: [S1, S2, S3]}
+  - {id: T2, route: R1, stops: [S3, S2, S1], start: "06:00"}
+vehicles:
+  - {id: V1, trip: T1, lat: 47.6020, lon: -122.3320, status: IN_TRANSIT_TO, stop: S2}
+  - {id: V2, trip: T2, lat: 47.6080, lon: -122.3380, status: IN_TRANSIT_TO, stop: S2}
+requires: [vehicle_positions, oba_metrics]
+# The incident is V1 at 0,0 (invalid_coordinate) and stop S2 reported as
+# unmatched. removed keeps it, so the only way its episodes can close there is
+# the scenario leaving the configuration, not the data recovering.
+phases:
+  - name: healthy
+  - name: incident
+    description: V1 is at 0,0 and OBA reports stop S2 as unmatched.
+    vehicles:
+      V1: {lat: 0, lon: 0}
+    oba:
+      unmatched_stops: [S2]
+  - name: removed
+    description: The incident continues, and the scenario leaves the consumer configuration.
+    # A consumer doesn't fetch a server it no longer has, so the only thing
+    # to wait for is the configuration without it.
+    configured: false
+    requires: [consumer_config]
+    vehicles:
+      V1: {lat: 0, lon: 0}
+    oba:
+      unmatched_stops: [S2]
+  - name: restored
+    description: The scenario is back in the consumer configuration, with healthy data.
+    requires: [consumer_config, vehicle_positions, oba_metrics]

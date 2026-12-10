@@ -8,10 +8,14 @@ services:
     build:
       context: ../..
       dockerfile: tools/feedsim/Dockerfile
+    # feedsim serves Watchdog's configuration, so a scenario can leave it
+    # and come back during a run; see the config-removal scenario.
+    command: ["-consumer-config", "/watchdog-config.json"]
     ports:
       - "127.0.0.1:8090:8080"
     volumes:
       - ../../tools/feedsim/scenarios:/scenarios:ro
+      - ./watchdog-config.json:/watchdog-config.json:ro
     networks:
       e2e:
         # Each scenario is its own OBA server to Watchdog, chosen by hostname.
@@ -22,6 +26,8 @@ services:
           - unmatched.sim
           - feed-outage.sim
           - vehicle-departures.sim
+          - config-removal.sim
+          - static-change.sim
 
   postgres:
     image: postgres:17
@@ -45,9 +51,10 @@ services:
     environment:
       DATABASE_URL: postgres://watchdog:watchdog@postgres:5432/watchdog?sslmode=disable
       INVESTIGATION_API_TOKEN: e2e-test-token
-    command: ["--config-file", "/app/config.json", "--port", "4000", "--fetch-interval", "5"]
-    volumes:
-      - ./watchdog-config.json:/app/config.json:ro
+    # --config-url rather than --config-file: Watchdog re-reads it every
+    # minute, which is the only path where it handles a server leaving the
+    # configuration.
+    command: ["--config-url", "http://feedsim:8080/_sim/consumer-config.json", "--port", "4000", "--fetch-interval", "5"]
     ports:
       - "127.0.0.1:4100:4000"
     depends_on:
@@ -56,8 +63,7 @@ services:
       feedsim:
         condition: service_started
     healthcheck:
-      # GET, not --spider: /v1/healthcheck answers HEAD with 405.
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:4000/v1/healthcheck"]
+      # The Dockerfile's check, run more often so the suite starts sooner.
       interval: 3s
       timeout: 3s
       retries: 20

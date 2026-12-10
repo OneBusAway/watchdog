@@ -35,6 +35,7 @@ type retentionWindow struct {
 	batchSize         int32
 	logger            *slog.Logger
 	onDeleteStops     func([]int64)
+	onDeleteTrips     func([]int64)
 	onDeleteVehicles  func([]int64)
 }
 
@@ -104,7 +105,7 @@ func deleteExpiredEpisodes(ctx context.Context, db txBeginner, window retentionW
 	if err := inBatches(ctx, db, window, counts, deleteExpiredStopEpisodes, window.onDeleteStops); err != nil {
 		return err
 	}
-	return inBatches(ctx, db, window, counts, deleteExpiredTripEpisodes, nil)
+	return inBatches(ctx, db, window, counts, deleteExpiredTripEpisodes, window.onDeleteTrips)
 }
 
 // inBatches runs batch, one transaction each, until a batch deletes fewer
@@ -313,8 +314,9 @@ func deleteUnlinkedMetadata(ctx context.Context, q *dbgen.Queries, _ retentionWi
 }
 
 // deleteUnreferencedStatic keeps the current static versions of configured
-// servers and their bounding boxes, which recording references from cache,
-// as well as any static version published after the retention run started (#505).
+// servers and their bounding boxes, which recording references from cache, the
+// versions they replaced, which ReplacedStaticHash reads after a restart, and
+// any static version published after the retention run started (#505).
 func deleteUnreferencedStatic(ctx context.Context, q *dbgen.Queries, window retentionWindow, counts *retentionCounts) error {
 	serverScoped, err := q.ListNewestServerScopedGTFSStaticVersions(ctx, window.configured)
 	if err != nil {
@@ -413,8 +415,9 @@ func (h *HistoryService) retainWith(ctx context.Context, servers []models.ObaSer
 	window := newRetentionWindow(time.Now().UTC(), servers, retentionBatchSize)
 	window.refreshConfigured = refreshConfigured
 	window.logger = h.logger
-	if h.stops != nil {
-		window.onDeleteStops = h.stops.dropEpisodes
+	if h.unmatched != nil {
+		window.onDeleteStops = h.unmatched.dropStopEpisodes
+		window.onDeleteTrips = h.unmatched.dropTripEpisodes
 	}
 	if h.vehicles != nil {
 		window.onDeleteVehicles = h.vehicles.dropEpisodes

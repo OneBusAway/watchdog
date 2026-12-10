@@ -40,6 +40,7 @@ type scenarioInfo struct {
 //	POST /_sim/scenarios/{name}/phase    {"phase": "faulty"} switches phase
 //	POST /_sim/scenarios/{name}/reset    back to the first phase, counters cleared
 //	GET  /_sim/scenarios/{name}/requests what the current activation has served
+//	GET  /_sim/consumer-config.json      the consumer configuration; see consumerConfig
 //
 // Both POSTs take their fields in a JSON body, in the query string, or both,
 // with the query string winning for a field set in both places. The optional
@@ -53,6 +54,10 @@ func (sim *Simulator) serveControl(w http.ResponseWriter, r *http.Request, p str
 	}
 	if p == "/healthz" {
 		w.Write([]byte("ok\n"))
+		return
+	}
+	if p == "/consumer-config.json" && r.Method == http.MethodGet {
+		sim.serveConsumerConfig(w, r)
 		return
 	}
 	parts := strings.Split(strings.Trim(p, "/"), "/")
@@ -152,6 +157,7 @@ func (sim *Simulator) setPhase(s *Scenario, i int, clearCounts bool, id string) 
 	st.phase = i
 	st.since = sim.now()
 	st.act = sim.newActivation(i, id, st.since)
+	sim.noteStatic(s, st)
 	st.bump()
 	if clearCounts {
 		st.requests = map[string]int{}

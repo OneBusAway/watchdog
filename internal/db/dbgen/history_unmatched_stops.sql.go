@@ -44,6 +44,41 @@ func (q *Queries) CloseUnmatchedStopEpisode(ctx context.Context, arg CloseUnmatc
 	return result.RowsAffected(), nil
 }
 
+const closeUnmatchedStopEpisodes = `-- name: CloseUnmatchedStopEpisodes :execrows
+UPDATE unmatched_stop_episode e
+SET closing_response_agency_id = v.closing_response_agency_id,
+    close_reason = v.close_reason,
+    last_reported_at = v.last_reported_at
+FROM (
+    SELECT unnest($1::bigint[]) AS episode_id,
+           unnest($2::bigint[]) AS closing_response_agency_id,
+           unnest($3::text[]) AS close_reason,
+           unnest($4::timestamptz[]) AS last_reported_at
+) v
+WHERE e.unmatched_stop_episode_id = v.episode_id
+  AND e.closing_response_agency_id IS NULL
+`
+
+type CloseUnmatchedStopEpisodesParams struct {
+	EpisodeIds               []int64
+	ClosingResponseAgencyIds []int64
+	CloseReasons             []string
+	LastReportedAts          []time.Time
+}
+
+func (q *Queries) CloseUnmatchedStopEpisodes(ctx context.Context, arg CloseUnmatchedStopEpisodesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, closeUnmatchedStopEpisodes,
+		arg.EpisodeIds,
+		arg.ClosingResponseAgencyIds,
+		arg.CloseReasons,
+		arg.LastReportedAts,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const ensureClusterScheme = `-- name: EnsureClusterScheme :exec
 INSERT INTO cluster_scheme (scheme_version, s2_level, station_grouping, description)
 VALUES ($1, $2, $3, $4)
@@ -173,6 +208,7 @@ type InsertOBAMetricsResponseParams struct {
 
 // Writes used by internal/history to record OBA metrics responses,
 // unmatched-stop episodes, their stop metadata and cluster assignments.
+// The unmatched-trip counterparts are in history_unmatched_trips.sql.
 // They run only inside a write that opens or closes an episode, saves
 // last_reported_at, or records a new static version (D31).
 func (q *Queries) InsertOBAMetricsResponse(ctx context.Context, arg InsertOBAMetricsResponseParams) (int64, error) {
@@ -419,30 +455,35 @@ func (q *Queries) ListOpenUnmatchedStopEpisodesForServer(ctx context.Context, no
 	return items, nil
 }
 
-const listRemovedServersWithOpenUnmatchedStops = `-- name: ListRemovedServersWithOpenUnmatchedStops :many
+const listRemovedServersWithOpenUnmatchedEpisodes = `-- name: ListRemovedServersWithOpenUnmatchedEpisodes :many
 SELECT DISTINCT srv.normalized_base_url, srv.display_name
-FROM unmatched_stop_episode e
+FROM (
+    SELECT agency_id FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL
+    UNION
+    SELECT agency_id FROM unmatched_trip_episode WHERE closing_response_agency_id IS NULL
+) e
 JOIN agency a ON a.agency_id = e.agency_id
 JOIN onebusaway_server srv ON srv.server_id = a.server_id
-WHERE e.closing_response_agency_id IS NULL
-  AND srv.normalized_base_url <> ALL($1::text[])
+WHERE srv.normalized_base_url <> ALL($1::text[])
 ORDER BY srv.normalized_base_url
 `
 
-type ListRemovedServersWithOpenUnmatchedStopsRow struct {
+type ListRemovedServersWithOpenUnmatchedEpisodesRow struct {
 	NormalizedBaseUrl string
 	DisplayName       string
 }
 
-func (q *Queries) ListRemovedServersWithOpenUnmatchedStops(ctx context.Context, configuredUrls []string) ([]ListRemovedServersWithOpenUnmatchedStopsRow, error) {
-	rows, err := q.db.Query(ctx, listRemovedServersWithOpenUnmatchedStops, configuredUrls)
+// Servers that left the configuration with an open unmatched-stop or
+// unmatched-trip episode.
+func (q *Queries) ListRemovedServersWithOpenUnmatchedEpisodes(ctx context.Context, configuredUrls []string) ([]ListRemovedServersWithOpenUnmatchedEpisodesRow, error) {
+	rows, err := q.db.Query(ctx, listRemovedServersWithOpenUnmatchedEpisodes, configuredUrls)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []ListRemovedServersWithOpenUnmatchedStopsRow
+	var items []ListRemovedServersWithOpenUnmatchedEpisodesRow
 	for rows.Next() {
-		var i ListRemovedServersWithOpenUnmatchedStopsRow
+		var i ListRemovedServersWithOpenUnmatchedEpisodesRow
 		if err := rows.Scan(&i.NormalizedBaseUrl, &i.DisplayName); err != nil {
 			return nil, err
 		}
