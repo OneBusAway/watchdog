@@ -919,3 +919,37 @@ func TestFetchObaAPIMetrics_RedirectDoesNotForwardAPIKey(t *testing.T) {
 		t.Fatalf("cross-origin URL query %q contains the API key", gotRawQuery)
 	}
 }
+
+func TestFetchObaAPIMetricsRejectsOversizedResponse(t *testing.T) {
+	const (
+		agencyID   = "oversized-metrics-agency"
+		agencyName = "Oversized Metrics Agency"
+		serverName = "oversized-metrics-server"
+	)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", fmt.Sprint(MaxOBAMetricsResponseSize+1))
+		_, _ = io.WriteString(w, `{"code":200,"data":{"entry":{"agencyIDs":["oversized-metrics-agency"]}}}`)
+	}))
+	defer server.Close()
+
+	labels := map[string]string{
+		"agency_id": agencyID, "agency_name": agencyName,
+		"server_name": serverName, "server_url": utils.SanitizeServerURL(server.URL),
+	}
+	_, _, err := fetchObaAPIMetrics(
+		context.Background(), agencyID, agencyName, serverName, server.URL, "test-key",
+		&http.Client{Timeout: 5 * time.Second}, gtfs.NewStaticStore(),
+		slog.New(slog.NewTextHandler(io.Discard, nil)), NewUnmatchedStopTracker(), nil, time.Time{}, false,
+	)
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("fetch error = %v, want oversized-response error", err)
+	}
+	if got := seriesMatching(ObaMetricsLastSuccessfulFetch, labels); len(got) != 0 {
+		t.Errorf("oversized response emitted %d metrics freshness series", len(got))
+	}
+	if got := seriesMatching(ObaRealtimeRecords, labels); len(got) != 0 {
+		t.Errorf("oversized response emitted %d realtime-record series", len(got))
+	}
+}

@@ -1,10 +1,12 @@
 package app
 
 import (
+	"compress/gzip"
 	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -645,6 +647,85 @@ func TestServerScopeRetiresVehicleStateWhenNoAgencyIsReported(t *testing.T) {
 	}
 }
 
+type repeatingMetricsByte byte
+
+func (b repeatingMetricsByte) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = byte(b)
+	}
+	return len(p), nil
+}
+
+func TestServerScopePreservesVehicleStateWhenCoverageProbeIsOversized(t *testing.T) {
+	var rtCalls atomic.Int32
+	const currentTimeResponse = `{"code":200,"currentTime":1234567890000,"text":"OK","version":2,"data":{"entry":{"readableTime":"Test Time"}}}`
+	const metricsPrefix = `{"code":200,"data":{"entry":{"agencyIDs":["agency-a"]}}}`
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/vehicles.pb":
+			rtCalls.Add(1)
+		case "/api/where/current-time.json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, currentTimeResponse)
+		case "/api/where/metrics.json":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			compressed := gzip.NewWriter(w)
+			if _, err := io.WriteString(compressed, metricsPrefix); err != nil {
+				return
+			}
+			paddingBytes := metrics.MaxOBAMetricsResponseSize - int64(len(metricsPrefix)) + 1
+			if _, err := io.CopyN(compressed, repeatingMetricsByte(' '), paddingBytes); err != nil {
+				return
+			}
+			_ = compressed.Close()
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"code":200,"data":{"list":[],"entry":{"readableTime":"now"}}}`)
+		}
+	}))
+	defer ts.Close()
+
+	app := newTestApplication(t)
+	server := models.ObaServer{
+		ServerName: "oversized-multi", ObaBaseURL: ts.URL,
+		GtfsRTFeeds: []models.GtfsRTFeed{{VehiclePositionURL: ts.URL + "/vehicles.pb"}},
+	}
+	agency := serverForAgency(server, "agency-a", "Agency A")
+	app.GtfsService.StaticStore.Set(agency.ServerKey(), &models.StaticData{})
+	app.GtfsService.RouteAgencyIndex.Replace(server.ServerKey(), map[string]string{"route-a": agency.AgencyID}, nil, map[string]string{agency.AgencyID: agency.AgencyName})
+
+	serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
+	metrics.RealtimeVehiclePositions.WithLabelValues(agency.AgencyID, agency.AgencyName, server.ServerName, serverURL).Set(4)
+	app.MetricsService.VehicleLastSeen.Set(agency.ServerKey(), "0", "vehicle-a", metrics.LastSeen{
+		VehicleID: "vehicle-a", FeedID: "0", AgencyID: agency.AgencyID,
+		AgencyName: agency.AgencyName, ServerName: server.ServerName, ServerURL: serverURL,
+	})
+
+	// The HTTP transport transparently decompresses gzip responses. Assert
+	// that the shared reader rejects the expanded body, not merely that JSON
+	// decoding fails on a compressed representation.
+	if _, _, _, err := app.probeReportedAgencies(context.Background(), server); err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("gzip coverage probe error = %v, want decompressed-size error", err)
+	}
+
+	scope := config.ResolveScope(server, app.GtfsService.StaticStore, app.GtfsService.RouteAgencyIndex)
+	app.collectForScope(context.Background(), context.Background(), server, scope)
+
+	if got := rtCalls.Load(); got != 0 {
+		t.Fatalf("GTFS-RT fetched after oversized coverage response: %d calls", got)
+	}
+	if got := app.MetricsService.VehicleLastSeen.Count(agency.ServerKey()); got != 1 {
+		t.Fatalf("oversized coverage response retired vehicle state: %d vehicles remain, want 1", got)
+	}
+	if value, found := gaugeValueFor(metrics.RealtimeVehiclePositions, map[string]string{
+		"agency_id": agency.AgencyID, "server_url": serverURL,
+	}); !found || value != 4 {
+		t.Fatalf("oversized coverage response changed vehicle gauge: value=%v found=%t, want 4", value, found)
+	}
+}
+
 func TestServerScopePreservesVehicleStateWhenCoverageProbeFails(t *testing.T) {
 	var rtCalls atomic.Int32
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -819,6 +900,25 @@ func TestServerScopeMismatchRefreshOutlivesCycle(t *testing.T) {
 			t.Fatalf("mismatch refresh did not succeed after the cycle ended: state=%+v attempted=%v", state, ok)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestProbeReportedAgenciesRejectsOversizedResponse(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.FormatInt(metrics.MaxOBAMetricsResponseSize+1, 10))
+		_, _ = w.Write([]byte(`{"code":200,"data":{"entry":{"agencyIDs":["test-agency"]}}}`))
+	}))
+	defer ts.Close()
+
+	app := newTestApplication(t)
+	server := models.ObaServer{ServerName: "oversized-probe", ObaBaseURL: ts.URL, ObaApiKey: "test-key"}
+	reported, decoded, receivedAt, err := app.probeReportedAgencies(context.Background(), server)
+	if err == nil || !strings.Contains(err.Error(), "exceeds maximum size") {
+		t.Fatalf("probe error = %v, want oversized-response error", err)
+	}
+	if reported != nil || decoded != nil || !receivedAt.IsZero() {
+		t.Errorf("oversized response returned partial result: reported=%v decoded=%v receivedAt=%v", reported, decoded, receivedAt)
 	}
 }
 
