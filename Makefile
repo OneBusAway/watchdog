@@ -88,16 +88,35 @@ vet:
 # test/e2e/README.md.
 E2E_COMPOSE = docker compose -f test/e2e/docker-compose.yml
 
+# Takes down the stack from the last run first, so every run gets new
+# containers and an empty database (PostgreSQL keeps its data on tmpfs).
+# `up` alone keeps a running container whose image and configuration haven't
+# changed, with the history and in-memory state of the runs before. The stack
+# stays up afterwards, for running one case with go test and inspecting it.
 e2e-up:
+	$(E2E_COMPOSE) down --remove-orphans
 	$(E2E_COMPOSE) up -d --build --wait
 
+# Runs the suite between two downs: the first is the guard above, the second
+# cleans up, so nothing keeps running once the suite is done. The containers'
+# logs are saved to test/e2e/out/stack.log before the cleanup, since they go
+# with the containers. Starting the stack, the tests, the logs and the cleanup
+# share one shell, so a stack that never gets healthy or a failing suite is
+# still logged and taken down, and make still exits with its status.
 # No package argument: in local directory mode go test shows the list of slow
 # checks the suite prints, even when every case passes.
-e2e: e2e-up
-	cd test/e2e && go test -tags=e2e -count=1
+e2e:
+	$(E2E_COMPOSE) down --remove-orphans
+	@status=0; \
+	$(E2E_COMPOSE) up -d --build --wait && (cd test/e2e && go test -tags=e2e -count=1) || status=$$?; \
+	echo "Saving the containers' logs to test/e2e/out/stack.log"; \
+	mkdir -p test/e2e/out; \
+	$(E2E_COMPOSE) logs --no-color --timestamps > test/e2e/out/stack.log 2>&1; \
+	$(E2E_COMPOSE) down --remove-orphans; \
+	exit $$status
 
 e2e-logs:
 	$(E2E_COMPOSE) logs -f watchdog feedsim
 
 e2e-down:
-	$(E2E_COMPOSE) down
+	$(E2E_COMPOSE) down --remove-orphans
