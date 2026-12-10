@@ -474,6 +474,17 @@ func TestEnsureReportedTrips_ConcurrentFirstInsert(t *testing.T) {
 			workerTripIDs[i][j] = tripID
 			allExpectedKeys[reportedTripKey{agencyID: agencyID, tripID: tripID}] = true
 		}
+		// Reverse every other worker's complete input batch.
+		// Keep agency IDs and trip IDs paired at the same indexes.
+		if i%2 == 1 {
+			for left, right := 0, tripsPerWorker-1; left < right; left, right = left+1, right-1 {
+				workerAgencyIDs[i][left], workerAgencyIDs[i][right] =
+					workerAgencyIDs[i][right], workerAgencyIDs[i][left]
+
+				workerTripIDs[i][left], workerTripIDs[i][right] =
+					workerTripIDs[i][right], workerTripIDs[i][left]
+			}
+		}
 	}
 
 	type result struct {
