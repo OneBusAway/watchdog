@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"watchdog.onebusaway.org/internal/db/dbtest"
+	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/models"
 	"watchdog.onebusaway.org/internal/utils"
 )
@@ -823,5 +824,67 @@ func TestRetention_KeepsNewestDistinctHashVersionForReplacedLookup(t *testing.T)
 		GtfsStaticFeeds: []string{src2URL},
 	}, strings.Repeat("d", 64)); got != strings.Repeat("c", 64) {
 		t.Errorf("src2 ReplacedStaticHash = %q, want %q", got, strings.Repeat("c", 64))
+	}
+}
+
+// A feed URL change with unchanged content reuses the static version and adds
+// the new source URL to it. Retention must preserve that reused version and
+// both source links.
+func TestRetention_PreservesReusedVersionAfterFeedURLChange(t *testing.T) {
+	f := newRetentionFixture(t)
+	f.server(configuredBaseURL)
+	h := NewHistoryService(f.pool, discardLogger(), "test-build", configuredServers)
+
+	feedURLA := "https://configured.example.com/gtfs-a.zip"
+	feedURLB := "https://configured.example.com/gtfs-b.zip"
+	publish := func(feedURL, content string, publishedAt time.Time, agencyIDs ...string) int64 {
+		server := models.ObaServer{
+			ServerName:      "configured",
+			ObaBaseURL:      configuredBaseURL,
+			GtfsStaticFeeds: []string{feedURL},
+		}
+		agencies := make([]gtfs.StaticPublishedAgency, 0, len(agencyIDs))
+		for _, id := range agencyIDs {
+			agencies = append(agencies, gtfs.StaticPublishedAgency{
+				AgencyID:   id,
+				AgencyName: "Agency " + id,
+			})
+		}
+		h.StaticVersionObserver()(gtfs.StaticVersionPublication{
+			Server:      server,
+			PublishedAt: publishedAt,
+			Feeds:       []gtfs.StaticFeedContent{{URL: feedURL, ContentSHA256: hashOf(content)}},
+			Agencies:    agencies,
+		})
+		versionID, ok := h.CurrentStaticVersion(server.ServerKey())
+		if !ok {
+			t.Fatalf("publication for %s did not produce a current static version", feedURL)
+		}
+		return versionID
+	}
+
+	original := publish(feedURLA, "feed-v0", daysAgo(90), "A")
+	reused := publish(feedURLB, "feed-v0", daysAgo(80), "A")
+	if reused != original {
+		t.Fatalf("same content from a new feed URL created version %d; want reused version %d", reused, original)
+	}
+
+	f.run(configuredServers, retentionBatchSize)
+
+	if !f.exists("gtfs_static_version", "gtfs_static_version_id", original) {
+		t.Fatalf("reused static version %d was deleted", original)
+	}
+	var linkedSources int
+	if err := f.pool.QueryRow(context.Background(), `
+		SELECT count(*)
+		FROM gtfs_static_version_source vs
+		JOIN static_gtfs_source s ON s.source_id = vs.source_id
+		WHERE vs.gtfs_static_version_id = $1
+		  AND s.normalized_source_url = ANY($2::text[])`,
+		original, []string{feedURLA, feedURLB}).Scan(&linkedSources); err != nil {
+		t.Fatalf("count retained source links: %v", err)
+	}
+	if linkedSources != 2 {
+		t.Errorf("reused version has %d source links after retention, want both feed URLs", linkedSources)
 	}
 }
