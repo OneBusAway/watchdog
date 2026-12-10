@@ -17,6 +17,7 @@ import (
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
+	"watchdog.onebusaway.org/internal/report"
 	"watchdog.onebusaway.org/internal/utils"
 )
 
@@ -1463,6 +1464,90 @@ func TestRecordStaticVersion_BatchesLargeOpenEpisodeBacklog(t *testing.T) {
 	h.recordMetadataForVersion(ctx, stopServer, v1)
 	if got := counter.count("begin"); got != 0 {
 		t.Errorf("begin count after snapshot mismatch = %d, want 0", got)
+	}
+}
+
+// cancelingBeginner cancels the caller's context just before beginning the
+// transaction, as a shutdown landing during a trigger 2 batch does.
+type cancelingBeginner struct {
+	cancel context.CancelFunc
+	db     txBeginner
+}
+
+func (b cancelingBeginner) Begin(ctx context.Context) (pgx.Tx, error) {
+	b.cancel()
+	return b.db.Begin(ctx)
+}
+
+// pendingTriggerTwo returns a history with an open episode and a newer
+// recorded version, so trigger 2 has a metadata row to write.
+func pendingTriggerTwo(t *testing.T) (*HistoryService, *pgxpool.Pool, int64) {
+	t.Helper()
+	h, pool, _ := newCountedHistory(t)
+	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), stopsResponse([]string{"a"}, map[string][]string{"a": {"s1"}}), stopT0)
+	version := withStaticVersion(t, h, pool, gtfs.NewStaticStore(), stopT0.Add(time.Minute), testStop("s1", "Stop s1", nil))
+	return h, pool, version
+}
+
+func TestTriggerTwo_ShutdownDuringWriteIsNotReported(t *testing.T) {
+	h, pool, version := pendingTriggerTwo(t)
+	rec := report.CaptureSentry(t)
+	tags := publicationTags(stopServer)
+	before := failureCount(t, unmatchedMetadataStep, tags)
+	cancelCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	h.recordMetadataWithDB(cancelCtx, cancelingBeginner{cancel: cancel, db: pool}, stopServer, version)
+
+	if events := rec.Events(); len(events) != 0 {
+		t.Errorf("Sentry events = %d, want none for a canceled context", len(events))
+	}
+	if got := failureCount(t, unmatchedMetadataStep, tags) - before; got != 0 {
+		t.Errorf("write failures counted = %v, want 0", got)
+	}
+}
+
+func TestTriggerTwo_WriteFailureWithLiveContextIsReported(t *testing.T) {
+	h, _, version := pendingTriggerTwo(t)
+	rec := report.CaptureSentry(t)
+	tags := publicationTags(stopServer)
+	before := failureCount(t, unmatchedMetadataStep, tags)
+
+	h.recordMetadataWithDB(ctx, failingBeginner{}, stopServer, version)
+
+	events := rec.Events()
+	if len(events) != 1 {
+		t.Fatalf("Sentry events = %d, want 1", len(events))
+	}
+	if got := events[0].Tags["server_name"]; got != stopServer.ServerName {
+		t.Errorf("server_name tag = %q, want %q", got, stopServer.ServerName)
+	}
+	if got := failureCount(t, unmatchedMetadataStep, tags) - before; got != 1 {
+		t.Errorf("write failures counted = %v, want 1", got)
+	}
+}
+
+func TestLoadOpenEpisodes_CanceledContextIsNotReported(t *testing.T) {
+	h, _, _ := newCountedHistory(t)
+	rec := report.CaptureSentry(t)
+	tags := publicationTags(stopServer)
+	before := failureCount(t, unmatchedLoadStep, tags)
+	baseURL := utils.SanitizeServerURL(stopServer.ObaBaseURL)
+	entry := h.unmatched.forServer(baseURL, stopServer)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if h.loadOpenEpisodes(canceled, stopServer, baseURL, entry, stopT0) {
+		t.Fatal("load succeeded with a canceled context")
+	}
+
+	if events := rec.Events(); len(events) != 0 {
+		t.Errorf("Sentry events = %d, want none for a canceled context", len(events))
+	}
+	if got := failureCount(t, unmatchedLoadStep, tags) - before; got != 0 {
+		t.Errorf("load failures counted = %v, want 0", got)
 	}
 }
 

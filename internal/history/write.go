@@ -223,6 +223,21 @@ func reportWriteFailure(logger *slog.Logger, step string, tags writeTags, err er
 	metrics.InvestigationHistoryWriteFailures.WithLabelValues(step, tags.serverName, tags.serverURL).Inc()
 }
 
+// reportWriteFailureUnlessCanceled is reportWriteFailure for work that is
+// redone after a restart, such as trigger 2. A failure caused by the caller
+// canceling ctx (shutdown) is only logged at debug level. Pass the caller's
+// context, not one bounded by a write timeout, so that timeouts are reported.
+func reportWriteFailureUnlessCanceled(ctx context.Context, logger *slog.Logger, step string, tags writeTags, err error) {
+	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		logger.Debug("Investigation history work canceled",
+			"step", step,
+			"server_name", tags.serverName,
+			"error", err)
+		return
+	}
+	reportWriteFailure(logger, step, tags, err)
+}
+
 func reportReadFailure(logger *slog.Logger, step string, tags writeTags, err error) {
 	if logger != nil {
 		logger.Error("Failed to read investigation history",
