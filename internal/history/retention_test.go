@@ -828,9 +828,10 @@ func TestRetention_KeepsNewestDistinctHashVersionForReplacedLookup(t *testing.T)
 }
 
 // A feed URL change with unchanged content reuses the static version and adds
-// the new source URL to it. Retention must preserve that reused version and
-// both source links.
-func TestRetention_PreservesReusedVersionAfterFeedURLChange(t *testing.T) {
+// the new source URL to it. Later publications can have the same source hash
+// but different agency coverage; retention must still preserve the version
+// with the distinct hash so ReplacedStaticHash can find it after a restart.
+func TestRetention_PreservesReplacedHashAfterFeedURLAndCoverageChanges(t *testing.T) {
 	f := newRetentionFixture(t)
 	f.server(configuredBaseURL)
 	h := NewHistoryService(f.pool, discardLogger(), "test-build", configuredServers)
@@ -869,10 +870,25 @@ func TestRetention_PreservesReusedVersionAfterFeedURLChange(t *testing.T) {
 		t.Fatalf("same content from a new feed URL created version %d; want reused version %d", reused, original)
 	}
 
+	// The content changes, then agency coverage changes without another
+	// content change. The newest version therefore has the same hash as the
+	// immediately preceding version, while the replaced bundle is original.
+	duplicateHash := publish(feedURLB, "feed-v1", daysAgo(60), "A")
+	current := publish(feedURLB, "feed-v1", daysAgo(30), "A", "B")
+	if duplicateHash == original || current == duplicateHash || current == original {
+		t.Fatalf("publications did not create three distinct versions: original=%d duplicateHash=%d current=%d", original, duplicateHash, current)
+	}
+
 	f.run(configuredServers, retentionBatchSize)
 
 	if !f.exists("gtfs_static_version", "gtfs_static_version_id", original) {
-		t.Fatalf("reused static version %d was deleted", original)
+		t.Errorf("replaced static version %d was deleted", original)
+	}
+	if f.exists("gtfs_static_version", "gtfs_static_version_id", duplicateHash) {
+		t.Errorf("intermediate duplicate-hash version %d was retained; want deleted", duplicateHash)
+	}
+	if !f.exists("gtfs_static_version", "gtfs_static_version_id", current) {
+		t.Errorf("current static version %d was deleted", current)
 	}
 	var linkedSources int
 	if err := f.pool.QueryRow(context.Background(), `
@@ -886,5 +902,14 @@ func TestRetention_PreservesReusedVersionAfterFeedURLChange(t *testing.T) {
 	}
 	if linkedSources != 2 {
 		t.Errorf("reused version has %d source links after retention, want both feed URLs", linkedSources)
+	}
+
+	server := models.ObaServer{
+		ServerName:      "configured",
+		ObaBaseURL:      configuredBaseURL,
+		GtfsStaticFeeds: []string{feedURLB},
+	}
+	if got, want := h.ReplacedStaticHash(context.Background(), server, hashOf("feed-v1")), hashOf("feed-v0"); got != want {
+		t.Errorf("ReplacedStaticHash after retention = %q, want %q", got, want)
 	}
 }
