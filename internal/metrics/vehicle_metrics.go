@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	remoteGtfs "github.com/OneBusAway/go-gtfs"
@@ -445,11 +446,13 @@ func trackVehicleTelemetry(server models.ObaServer, agencies []models.ObaServer,
 				VehicleSpeedDiscrepancyRatioGauge.DeleteLabelValues(labels...)
 				next.ComputedSpeedMps = &computedSpeed
 				next.SpeedDiscrepancyRatio = nil
-				if vehicle.Position.Speed != nil && *vehicle.Position.Speed > 0 {
+				if vehicle.Position.Speed != nil && *vehicle.Position.Speed > 0 && isFinite(float64(*vehicle.Position.Speed)) {
 					reportedSpeed := float64(*vehicle.Position.Speed)
 					ratio := math.Abs(computedSpeed-reportedSpeed) / reportedSpeed
-					VehicleSpeedDiscrepancyRatioGauge.WithLabelValues(labels...).Set(ratio)
-					next.SpeedDiscrepancyRatio = &ratio
+					if isFinite(ratio) {
+						VehicleSpeedDiscrepancyRatioGauge.WithLabelValues(labels...).Set(ratio)
+						next.SpeedDiscrepancyRatio = &ratio
+					}
 				}
 				next.SourceInterval = timeDelta
 				next.SpeedLastComputed = observedAt
@@ -493,9 +496,40 @@ func deleteVehicleSpeedSeries(labels []string) {
 	GtfsRtVehicleSpeedLastComputedTimestamp.DeleteLabelValues(labels...)
 }
 
+func isFinite(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+// semanticVehicleHash hashes the vehicle without its timestamp. encoding/json
+// cannot encode NaN or Inf, so non-finite position fields are cleared on a copy
+// (the caller's Position is untouched) and named in a suffix with their value,
+// which keeps distinct non-finite states from sharing a hash. A vehicle with
+// only finite fields hashes the same bytes as before.
 func semanticVehicleHash(vehicle remoteGtfs.Vehicle) string {
 	vehicle.Timestamp = nil
+	var nonFinite []string
+	if vehicle.Position != nil {
+		pos := *vehicle.Position
+		clear32 := func(name string, field **float32) {
+			if *field != nil && !isFinite(float64(**field)) {
+				nonFinite = append(nonFinite, fmt.Sprintf("%s=%v", name, **field))
+				*field = nil
+			}
+		}
+		clear32("latitude", &pos.Latitude)
+		clear32("longitude", &pos.Longitude)
+		clear32("bearing", &pos.Bearing)
+		clear32("speed", &pos.Speed)
+		if pos.Odometer != nil && !isFinite(*pos.Odometer) {
+			nonFinite = append(nonFinite, fmt.Sprintf("odometer=%v", *pos.Odometer))
+			pos.Odometer = nil
+		}
+		vehicle.Position = &pos
+	}
 	data, _ := json.Marshal(vehicle)
+	if len(nonFinite) > 0 {
+		data = append(data, []byte("|nonfinite:"+strings.Join(nonFinite, ","))...)
+	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
 }
