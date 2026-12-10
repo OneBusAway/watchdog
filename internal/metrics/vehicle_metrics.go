@@ -441,15 +441,24 @@ func trackVehicleTelemetry(server models.ObaServer, agencies []models.ObaServer,
 			case timeDelta > 0:
 				distance := geo.HaversineDistance(prev.Lat, prev.Lon, lat, lon)
 				computedSpeed := distance / timeDelta.Seconds()
-				VehicleSpeedGauge.WithLabelValues(labels...).Set(computedSpeed)
+				if isFiniteFloat(computedSpeed) {
+					VehicleSpeedGauge.WithLabelValues(labels...).Set(computedSpeed)
+					next.ComputedSpeedMps = &computedSpeed
+				} else {
+					VehicleSpeedGauge.DeleteLabelValues(labels...)
+					next.ComputedSpeedMps = nil
+				}
 				VehicleSpeedDiscrepancyRatioGauge.DeleteLabelValues(labels...)
-				next.ComputedSpeedMps = &computedSpeed
 				next.SpeedDiscrepancyRatio = nil
-				if vehicle.Position.Speed != nil && *vehicle.Position.Speed > 0 {
+				if isFiniteFloat(computedSpeed) && vehicle.Position.Speed != nil {
 					reportedSpeed := float64(*vehicle.Position.Speed)
-					ratio := math.Abs(computedSpeed-reportedSpeed) / reportedSpeed
-					VehicleSpeedDiscrepancyRatioGauge.WithLabelValues(labels...).Set(ratio)
-					next.SpeedDiscrepancyRatio = &ratio
+					if isFiniteFloat(reportedSpeed) && reportedSpeed > 0 {
+						ratio := math.Abs(computedSpeed-reportedSpeed) / reportedSpeed
+						if isFiniteFloat(ratio) {
+							VehicleSpeedDiscrepancyRatioGauge.WithLabelValues(labels...).Set(ratio)
+							next.SpeedDiscrepancyRatio = &ratio
+						}
+					}
 				}
 				next.SourceInterval = timeDelta
 				next.SpeedLastComputed = observedAt
@@ -493,11 +502,64 @@ func deleteVehicleSpeedSeries(labels []string) {
 	GtfsRtVehicleSpeedLastComputedTimestamp.DeleteLabelValues(labels...)
 }
 
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+type nonFiniteSemanticVehicle struct {
+	Vehicle           remoteGtfs.Vehicle `json:"vehicle"`
+	NonFinitePosition map[string]string  `json:"non_finite_position,omitempty"`
+}
+
 func semanticVehicleHash(vehicle remoteGtfs.Vehicle) string {
 	vehicle.Timestamp = nil
-	data, _ := json.Marshal(vehicle)
+	data, err := json.Marshal(vehicle)
+	if err != nil {
+		// json.Marshal rejects NaN/Inf floats; preserve the rest of the vehicle
+		// and distinguish non-finite values instead of hashing empty bytes.
+		data = marshalNonFiniteSemanticVehicle(vehicle)
+	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
+}
+
+func marshalNonFiniteSemanticVehicle(vehicle remoteGtfs.Vehicle) []byte {
+	markers := make(map[string]string)
+	if vehicle.Position != nil {
+		pos := *vehicle.Position
+		extractNonFiniteFloat(&pos.Latitude, markers, "latitude")
+		extractNonFiniteFloat(&pos.Longitude, markers, "longitude")
+		extractNonFiniteFloat(&pos.Bearing, markers, "bearing")
+		extractNonFiniteFloat(&pos.Odometer, markers, "odometer")
+		extractNonFiniteFloat(&pos.Speed, markers, "speed")
+		vehicle.Position = &pos
+	}
+	data, err := json.Marshal(nonFiniteSemanticVehicle{
+		Vehicle:           vehicle,
+		NonFinitePosition: markers,
+	})
+	if err != nil {
+		return []byte(fmt.Sprintf("%#v", vehicle))
+	}
+	return data
+}
+
+func extractNonFiniteFloat[T ~float32 | ~float64](ptr **T, markers map[string]string, field string) {
+	if *ptr == nil {
+		return
+	}
+	v := float64(**ptr)
+	switch {
+	case math.IsNaN(v):
+		markers[field] = "NaN"
+		*ptr = nil
+	case math.IsInf(v, 1):
+		markers[field] = "+Inf"
+		*ptr = nil
+	case math.IsInf(v, -1):
+		markers[field] = "-Inf"
+		*ptr = nil
+	}
 }
 
 func cleanupFullDatasetVehicles(server models.ObaServer, agencies []models.ObaServer, store *VehicleLastSeen, data *models.RealtimeData, seen map[string]map[string]bool) {

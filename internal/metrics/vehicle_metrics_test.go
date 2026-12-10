@@ -2,6 +2,7 @@ package metrics
 
 import (
 	"context"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -596,5 +597,197 @@ func TestTrackVehicleTelemetryRetiresSeriesOnRename(t *testing.T) {
 	all := map[string]string{"vehicle_id": "v-1", "server_url": server.ObaBaseURL}
 	if got := seriesMatching(GtfsRtVehicleStateLastChangedTimestamp, all); len(got) != 0 {
 		t.Fatalf("expected no vehicle series after RemoveAgency, got %d", len(got))
+	}
+}
+
+func TestTrackVehicleTelemetrySkipsNonFiniteReportedSpeedDiscrepancy(t *testing.T) {
+	server := models.ObaServer{
+		AgencyID:   "agency-inf-speed",
+		AgencyName: "Inf Speed Agency",
+		ServerName: "inf-speed-server",
+		ObaBaseURL: "https://inf-speed.example.com",
+	}
+	store := gtfs.NewRealtimeStore()
+	lastSeen := NewVehicleLastSeen()
+	t.Cleanup(func() { lastSeen.RemoveAgency(server.ServerKey()) })
+
+	t0 := time.Now().UTC().Add(-2 * time.Minute)
+	t1 := t0.Add(time.Minute)
+	t2 := t1.Add(time.Minute)
+
+	trackAt := func(obs time.Time, src time.Time, lat, lon, speed float32) {
+		store.Set(server.ServerKey(), &models.RealtimeData{
+			ObservationAt: obs,
+			Vehicles: []models.RealtimeVehicle{{
+				FeedID:    "0",
+				StateHash: "h-" + src.Format(time.RFC3339),
+				Vehicle: remoteGtfs.Vehicle{
+					ID: &remoteGtfs.VehicleID{ID: "v-1"},
+					Position: &remoteGtfs.Position{
+						Latitude:  float32Ptr(lat),
+						Longitude: float32Ptr(lon),
+						Speed:     float32Ptr(speed),
+					},
+					Timestamp: &src,
+				},
+			}},
+		})
+		if err := trackVehicleTelemetry(server, nil, lastSeen, store, gtfs.NewRouteAgencyIndex()); err != nil {
+			t.Fatalf("track at %v: %v", obs, err)
+		}
+	}
+
+	// First finite observation establishes prev position; second computes speed & valid discrepancy ratio.
+	trackAt(t0, t0, 47.6000, -122.3000, 10)
+	trackAt(t1, t1, 47.6050, -122.3000, 10)
+
+	ratioLabels := map[string]string{"vehicle_id": "v-1", "server_url": server.ObaBaseURL}
+	if got := seriesMatching(VehicleSpeedDiscrepancyRatioGauge, ratioLabels); len(got) != 1 {
+		t.Fatalf("expected initial finite discrepancy ratio series, got %d", len(got))
+	}
+
+	// +Inf passes *speed > 0 unless guarded against non-finite values, which would compute +Inf/+Inf = NaN.
+	trackAt(t2, t2, 47.6100, -122.3000, float32(math.Inf(1)))
+
+	if got := seriesMatching(VehicleSpeedGauge, ratioLabels); len(got) != 1 {
+		t.Fatalf("expected computed speed series to remain emitted, got %d", len(got))
+	}
+	if got := seriesMatching(VehicleSpeedDiscrepancyRatioGauge, ratioLabels); len(got) != 0 {
+		t.Fatalf("expected discrepancy ratio series to be deleted for +Inf reported speed, got %d", len(got))
+	}
+	seen, ok := lastSeen.Get(server.ServerKey(), "0", "v-1")
+	if !ok {
+		t.Fatal("expected vehicle to remain in LastSeen")
+	}
+	if seen.ComputedSpeedMps == nil || !isFiniteFloat(*seen.ComputedSpeedMps) {
+		t.Fatalf("expected finite ComputedSpeedMps, got %v", seen.ComputedSpeedMps)
+	}
+	if seen.SpeedDiscrepancyRatio != nil {
+		t.Fatalf("expected nil SpeedDiscrepancyRatio for +Inf reported speed, got %v", *seen.SpeedDiscrepancyRatio)
+	}
+}
+
+func TestSemanticVehicleHashHandlesNonFinitePositionFloats(t *testing.T) {
+	posWithSpeed := func(lat, lon, speed float32) *remoteGtfs.Position {
+		return &remoteGtfs.Position{
+			Latitude:  float32Ptr(lat),
+			Longitude: float32Ptr(lon),
+			Speed:     float32Ptr(speed),
+		}
+	}
+
+	vNaN := remoteGtfs.Vehicle{
+		ID:       &remoteGtfs.VehicleID{ID: "v-1"},
+		Trip:     &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: "trip-a"}},
+		Position: posWithSpeed(47.6, -122.3, float32(math.NaN())),
+	}
+	vNaNSame := remoteGtfs.Vehicle{
+		ID:       &remoteGtfs.VehicleID{ID: "v-1"},
+		Trip:     &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: "trip-a"}},
+		Position: posWithSpeed(47.6, -122.3, float32(math.NaN())),
+	}
+	vNaNTripB := remoteGtfs.Vehicle{
+		ID:       &remoteGtfs.VehicleID{ID: "v-1"},
+		Trip:     &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: "trip-b"}},
+		Position: posWithSpeed(47.6, -122.3, float32(math.NaN())),
+	}
+	vInf := remoteGtfs.Vehicle{
+		ID:       &remoteGtfs.VehicleID{ID: "v-1"},
+		Trip:     &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: "trip-a"}},
+		Position: posWithSpeed(47.6, -122.3, float32(math.Inf(1))),
+	}
+	vNegInf := remoteGtfs.Vehicle{
+		ID:       &remoteGtfs.VehicleID{ID: "v-1"},
+		Trip:     &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: "trip-a"}},
+		Position: posWithSpeed(47.6, -122.3, float32(math.Inf(-1))),
+	}
+	vNilSpeed := remoteGtfs.Vehicle{
+		ID:   &remoteGtfs.VehicleID{ID: "v-1"},
+		Trip: &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: "trip-a"}},
+		Position: &remoteGtfs.Position{
+			Latitude:  float32Ptr(47.6),
+			Longitude: float32Ptr(-122.3),
+		},
+	}
+
+	hNaN := semanticVehicleHash(vNaN)
+	if !math.IsNaN(float64(*vNaN.Position.Speed)) {
+		t.Fatal("semanticVehicleHash mutated caller Position.Speed")
+	}
+	if hNaN != semanticVehicleHash(vNaNSame) {
+		t.Fatalf("identical NaN payloads produced different hashes: %s vs %s", hNaN, semanticVehicleHash(vNaNSame))
+	}
+	odometer := math.Inf(1)
+	bearing := float32(math.NaN())
+	latNaN := float32(math.NaN())
+	lonInf := float32(math.Inf(-1))
+	for name, other := range map[string]remoteGtfs.Vehicle{
+		"trip-b":    vNaNTripB,
+		"+Inf":      vInf,
+		"-Inf":      vNegInf,
+		"nil-speed": vNilSpeed,
+		"odometer": {
+			ID:       &remoteGtfs.VehicleID{ID: "v-1"},
+			Trip:     &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: "trip-a"}},
+			Position: &remoteGtfs.Position{Latitude: float32Ptr(47.6), Longitude: float32Ptr(-122.3), Odometer: &odometer},
+		},
+		"bearing": {
+			ID:       &remoteGtfs.VehicleID{ID: "v-1"},
+			Trip:     &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: "trip-a"}},
+			Position: &remoteGtfs.Position{Latitude: float32Ptr(47.6), Longitude: float32Ptr(-122.3), Bearing: &bearing},
+		},
+		"lat-lon": {
+			ID:       &remoteGtfs.VehicleID{ID: "v-1"},
+			Trip:     &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: "trip-a"}},
+			Position: &remoteGtfs.Position{Latitude: &latNaN, Longitude: &lonInf},
+		},
+	} {
+		if got := semanticVehicleHash(other); got == hNaN {
+			t.Errorf("%s collided with NaN vehicle hash (%s)", name, hNaN)
+		}
+	}
+
+	// Verify state change tracking fires when fallback hashing runs with non-finite floats.
+	server := models.ObaServer{
+		AgencyID:   "agency-nan-hash",
+		AgencyName: "NaN Hash Agency",
+		ServerName: "nan-hash-server",
+		ObaBaseURL: "https://nan-hash.example.com",
+	}
+	store := gtfs.NewRealtimeStore()
+	lastSeen := NewVehicleLastSeen()
+	t.Cleanup(func() {
+		lastSeen.RemoveAgency(server.ServerKey())
+		GtfsRtVehicleStateChanges.DeleteLabelValues(server.AgencyID, server.AgencyName, server.ServerName, server.ObaBaseURL, "0")
+	})
+
+	t0 := time.Now().UTC().Add(-time.Minute)
+	t1 := t0.Add(30 * time.Second)
+	store.Set(server.ServerKey(), &models.RealtimeData{
+		ObservationAt: t0,
+		Vehicles:      []models.RealtimeVehicle{{FeedID: "0", Vehicle: vNaN}},
+	})
+	if err := trackVehicleTelemetry(server, nil, lastSeen, store, gtfs.NewRouteAgencyIndex()); err != nil {
+		t.Fatalf("first track: %v", err)
+	}
+	store.Set(server.ServerKey(), &models.RealtimeData{
+		ObservationAt: t1,
+		Vehicles:      []models.RealtimeVehicle{{FeedID: "0", Vehicle: vNaNTripB}},
+	})
+	if err := trackVehicleTelemetry(server, nil, lastSeen, store, gtfs.NewRouteAgencyIndex()); err != nil {
+		t.Fatalf("second track: %v", err)
+	}
+	changes, err := getCounterValue(GtfsRtVehicleStateChanges, map[string]string{
+		"agency_id":   server.AgencyID,
+		"agency_name": server.AgencyName,
+		"server_name": server.ServerName,
+		"server_url":  server.ObaBaseURL,
+		"feed":        "0",
+	})
+	if err != nil {
+		t.Fatalf("read state changes metric: %v", err)
+	}
+	if changes != 1 {
+		t.Fatalf("gtfs_rt_vehicle_state_changes_total = %v, want 1 after trip changed while speed stayed NaN", changes)
 	}
 }
