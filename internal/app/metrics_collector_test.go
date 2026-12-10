@@ -650,7 +650,11 @@ func TestServerScopePreservesVehicleStateWhenCoverageProbeFails(t *testing.T) {
 	t.Cleanup(ts.Close)
 
 	app := newTestApplication(t)
-	server := models.ObaServer{ServerName: "multi", ObaBaseURL: ts.URL, GtfsRTFeeds: []models.GtfsRTFeed{{VehiclePositionURL: ts.URL + "/vehicles.pb"}}}
+	server := models.ObaServer{
+		ServerName:  "multi",
+		ObaBaseURL:  ts.URL,
+		GtfsRTFeeds: []models.GtfsRTFeed{{VehiclePositionURL: ts.URL + "/vehicles.pb"}},
+	}
 	agency := serverForAgency(server, "agency-a", "Agency A")
 	app.GtfsService.StaticStore.Set(agency.ServerKey(), &models.StaticData{})
 	app.GtfsService.RouteAgencyIndex.Replace(server.ServerKey(), map[string]string{"route-a": agency.AgencyID}, nil, map[string]string{agency.AgencyID: agency.AgencyName})
@@ -669,6 +673,54 @@ func TestServerScopePreservesVehicleStateWhenCoverageProbeFails(t *testing.T) {
 	}
 	if value, found := gaugeValueFor(metrics.RealtimeVehiclePositions, map[string]string{"agency_id": agency.AgencyID, "server_url": serverURL}); !found || value != 4 {
 		t.Fatalf("failed coverage probe changed vehicle gauge: %v, found=%t", value, found)
+	}
+}
+
+func TestServerScopePreservesVehicleStateWhenCoverageResponseIsIncomplete(t *testing.T) {
+	var rtCalls atomic.Int32
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/vehicles.pb":
+			rtCalls.Add(1)
+		case "/api/where/metrics.json":
+			// HTTP and application status are successful, but the agency list
+			// is absent. This must not be interpreted as an empty agency set.
+			_, _ = w.Write([]byte(`{"code":200,"data":{"entry":{}}}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":200,"data":{"list":[],"entry":{"readableTime":"now"}}}`))
+		}
+	}))
+	t.Cleanup(ts.Close)
+
+	app := newTestApplication(t)
+	server := models.ObaServer{
+		ServerName:  "multi",
+		ObaBaseURL:  ts.URL,
+		GtfsRTFeeds: []models.GtfsRTFeed{{VehiclePositionURL: ts.URL + "/vehicles.pb"}},
+	}
+	agency := serverForAgency(server, "agency-a", "Agency A")
+	app.GtfsService.StaticStore.Set(agency.ServerKey(), &models.StaticData{})
+	app.GtfsService.RouteAgencyIndex.Replace(server.ServerKey(), map[string]string{"route-a": agency.AgencyID}, nil, map[string]string{agency.AgencyID: agency.AgencyName})
+	serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
+	metrics.RealtimeVehiclePositions.WithLabelValues(agency.AgencyID, agency.AgencyName, server.ServerName, serverURL).Set(4)
+	metrics.GtfsStaticAgencyReportedByOBA.WithLabelValues(agency.AgencyID, agency.AgencyName, server.ServerName, serverURL).Set(1)
+	app.MetricsService.VehicleLastSeen.Set(agency.ServerKey(), "0", "vehicle-a", metrics.LastSeen{VehicleID: "vehicle-a", FeedID: "0"})
+
+	scope := config.ResolveScope(server, app.GtfsService.StaticStore, app.GtfsService.RouteAgencyIndex)
+	app.collectForScope(context.Background(), context.Background(), server, scope)
+
+	if rtCalls.Load() != 0 {
+		t.Fatalf("GTFS-RT fetched after incomplete coverage response: %d", rtCalls.Load())
+	}
+	if got := app.MetricsService.VehicleLastSeen.Count(agency.ServerKey()); got != 1 {
+		t.Fatalf("incomplete coverage response retired vehicle state: %d", got)
+	}
+	if value, found := gaugeValueFor(metrics.RealtimeVehiclePositions, map[string]string{"agency_id": agency.AgencyID, "server_url": serverURL}); !found || value != 4 {
+		t.Fatalf("incomplete coverage response changed vehicle gauge: %v, found=%t", value, found)
+	}
+	if value, found := gaugeValueFor(metrics.GtfsStaticAgencyReportedByOBA, map[string]string{"agency_id": agency.AgencyID, "server_url": serverURL}); !found || value != 1 {
+		t.Fatalf("incomplete coverage response changed reported-agency gauge: %v, found=%t", value, found)
 	}
 }
 
@@ -808,6 +860,67 @@ func TestServerScopeMismatchRefreshOutlivesCycle(t *testing.T) {
 			t.Fatalf("mismatch refresh did not succeed after the cycle ended: state=%+v attempted=%v", state, ok)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestProbeReportedAgenciesValidatesAgencyCoverage(t *testing.T) {
+	tests := []struct {
+		name      string
+		body      string
+		wantErr   string
+		wantEmpty bool
+	}{
+		{
+			name:    "missing agencyIDs",
+			body:    `{"code":200,"data":{"entry":{}}}`,
+			wantErr: "missing data.entry.agencyIDs",
+		},
+		{
+			name:    "null agencyIDs",
+			body:    `{"code":200,"data":{"entry":{"agencyIDs":null}}}`,
+			wantErr: "missing data.entry.agencyIDs",
+		},
+		{
+			name:    "non-success application code",
+			body:    `{"code":500,"data":{"entry":{"agencyIDs":[]}}}`,
+			wantErr: "unexpected OBA metrics response code: 500",
+		},
+		{
+			name:      "explicit empty agencyIDs",
+			body:      `{"code":200,"data":{"entry":{"agencyIDs":[]}}}`,
+			wantEmpty: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer stub.Close()
+
+			app := &Application{MetricsService: &metrics.MetricsService{Client: &http.Client{Timeout: 5 * time.Second}}}
+			reported, decoded, _, err := app.probeReportedAgencies(context.Background(), models.ObaServer{
+				ObaBaseURL: stub.URL,
+				ObaApiKey:  "test-key",
+			})
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("probe error = %v, want error containing %q", err, tt.wantErr)
+				}
+				if reported != nil || decoded != nil {
+					t.Fatalf("invalid response returned agency data: reported=%v decoded=%v", reported, decoded)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("probe: %v", err)
+			}
+			if tt.wantEmpty && (reported == nil || len(reported) != 0 || decoded == nil || decoded.Data.Entry.AgencyIDs == nil) {
+				t.Fatalf("explicit empty agency list was not preserved: reported=%v decoded=%#v", reported, decoded)
+			}
+		})
 	}
 }
 

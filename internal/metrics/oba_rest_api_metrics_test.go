@@ -478,6 +478,53 @@ func TestFetchObaAPIMetrics_LabelsWithConfiguredAgencyID(t *testing.T) {
 	}
 }
 
+func TestFetchObaAPIMetricsRejectsIncompleteAgencyCoverage(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{
+			name:    "missing agencyIDs",
+			body:    `{"code":200,"data":{"entry":{}}}`,
+			wantErr: "missing data.entry.agencyIDs",
+		},
+		{
+			name:    "null agencyIDs",
+			body:    `{"code":200,"data":{"entry":{"agencyIDs":null}}}`,
+			wantErr: "missing data.entry.agencyIDs",
+		},
+		{
+			name:    "non-success application code",
+			body:    `{"code":500,"data":{"entry":{"agencyIDs":[]}}}`,
+			wantErr: "unexpected OBA metrics response code: 500",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := setupObaServer(t, tt.body, http.StatusOK)
+			defer server.Close()
+
+			response, receivedAt, err := fetchObaAPIMetrics(
+				context.Background(), "agency-a", "Agency A", "test-server", server.URL, "key",
+				&http.Client{Timeout: 10 * time.Second}, gtfs.NewStaticStore(),
+				slog.New(slog.NewTextHandler(io.Discard, nil)), NewUnmatchedStopTracker(),
+				nil, time.Time{}, false,
+			)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("fetchObaAPIMetrics() error = %v, want error containing %q", err, tt.wantErr)
+			}
+			if response != nil {
+				t.Fatalf("incomplete response was returned for history recording: %#v", response)
+			}
+			if !receivedAt.IsZero() {
+				t.Fatalf("incomplete response receivedAt = %v, want zero", receivedAt)
+			}
+		})
+	}
+}
+
 func TestFetchObaAPIMetrics_AgencyNotListedInResponse(t *testing.T) {
 	// The server reports per-agency stats keyed by the requested agency, but that
 	// agency is absent from the agencyIDs metadata. fetchObaAPIMetrics must report
