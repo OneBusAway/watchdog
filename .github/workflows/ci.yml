@@ -301,3 +301,13 @@ jobs:
 
           echo "Watchdog container did not become healthy within 90 seconds."
           exit 1
+
+      - name: Collect Docker smoke-test diagnostics
+        if: failure()
+        run: |
+          docker logs watchdog-smoke || true
+          docker inspect --format '{{json .State.Health}}' watchdog-smoke || true
+
+      - name: Remove Docker smoke-test container
+        if: always()
+        run: docker rm --force watchdog-smoke || true
