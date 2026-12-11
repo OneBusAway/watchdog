@@ -83,16 +83,34 @@ func (ms *MetricsService) ReportCollectionCompleted(completedAt time.Time) {
 // ReportServerInfo refreshes the optional identity series for the current
 // configuration. Older config documents omit these fields; those servers keep
 // all existing metrics but do not get an incomplete info series.
+//
+// Multiple config entries (such as agency-scoped entries) can share one
+// oba_base_url. Clearing once per normalized server_url and keeping the first
+// complete identity prevents an entry without metadata from deleting a sibling
+// entry's series or flapping across entries.
 func (ms *MetricsService) ReportServerInfo(servers []models.ObaServer) {
+	cleared := make(map[string]struct{}, len(servers))
+	reported := make(map[string]struct{}, len(servers))
+
 	for _, server := range servers {
 		serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
-		WatchdogServerInfo.DeletePartialMatch(prometheus.Labels{"server_url": serverURL})
+		if serverURL == "" {
+			continue
+		}
+		if _, ok := cleared[serverURL]; !ok {
+			WatchdogServerInfo.DeletePartialMatch(prometheus.Labels{"server_url": serverURL})
+			cleared[serverURL] = struct{}{}
+		}
 
-		if serverURL == "" || server.ServiceSlug == "" || server.Environment == "" || server.Organization == "" {
+		if server.ServiceSlug == "" || server.Environment == "" || server.Organization == "" {
+			continue
+		}
+		if _, ok := reported[serverURL]; ok {
 			continue
 		}
 
 		WatchdogServerInfo.WithLabelValues(serverURL, server.ServiceSlug, server.Environment, server.Organization).Set(1)
+		reported[serverURL] = struct{}{}
 	}
 }
 
