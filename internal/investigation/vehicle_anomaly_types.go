@@ -75,6 +75,11 @@ const kindVehicleAnomalyType resourceKind = "vehicle_anomaly_type"
 // getVehicleAnomalyType serves GET /v1/vehicle-anomaly-types/:anomaly_code (E31).
 // It takes no query parameters. An unknown code is a 404 from the no-rows path.
 func (s *InvestigationService) getVehicleAnomalyType(w http.ResponseWriter, r *http.Request, ps httprouter.Params) {
+	code, ok := pathText(ps, "anomaly_code")
+	if !ok {
+		writeNotFound(w)
+		return
+	}
 	var bad invalidParams
 	parseQuery(r, &bad)
 	if len(bad) > 0 {
@@ -84,7 +89,7 @@ func (s *InvestigationService) getVehicleAnomalyType(w http.ResponseWriter, r *h
 
 	var body vehicleAnomalyType
 	err := s.read(r.Context(), func(ctx context.Context, q *dbgen.Queries) error {
-		row, err := q.GetVehicleAnomalyType(ctx, ps.ByName("anomaly_code"))
+		row, err := q.GetVehicleAnomalyType(ctx, code)
 		if err != nil {
 			return err
 		}
@@ -288,7 +293,11 @@ func vehicleAnomalyRuleVersionListFor(code string, rows []dbgen.ListVehicleAnoma
 // /v1/vehicle-anomaly-types/:anomaly_code/rule-versions (E32). An unknown code
 // is a 404 from the no-rows path.
 func (s *InvestigationService) listVehicleAnomalyRuleVersions(w http.ResponseWriter, r *http.Request, ps httprouter.Params) {
-	code := ps.ByName("anomaly_code")
+	code, ok := pathText(ps, "anomaly_code")
+	if !ok {
+		writeNotFound(w)
+		return
+	}
 	var bad invalidParams
 	values := parseQuery(r, &bad, "include")
 	inc := s.parseInclude(values, vehicleAnomalyRuleVersionListIncludable, &bad)
