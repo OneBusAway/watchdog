@@ -9,16 +9,40 @@ import (
 	"watchdog.onebusaway.org/internal/utils"
 )
 
+type staticFeedLabelKey struct {
+	feedURL    string
+	serverName string
+	serverURL  string
+}
+
+func staticFeedLabelKeyFor(server models.ObaServer, feedURL string) staticFeedLabelKey {
+	return staticFeedLabelKey{
+		feedURL:    utils.SanitizeServerURL(feedURL),
+		serverName: server.ServerName,
+		serverURL:  utils.SanitizeServerURL(server.ObaBaseURL),
+	}
+}
+
+func (k staticFeedLabelKey) prometheusLabels() prometheus.Labels {
+	return prometheus.Labels{
+		"feed_url":    k.feedURL,
+		"server_name": k.serverName,
+		"server_url":  k.serverURL,
+	}
+}
+
 type staticFeedHealthRecord struct {
 	server      models.ObaServer
 	feedURL     string
 	observation gtfs.StaticFeedRefreshObservation
 	lastSuccess int64
+	seq         uint64
 }
 
 type StaticFeedHealthStore struct {
 	mu      sync.Mutex
 	records map[string]staticFeedHealthRecord
+	nextSeq uint64
 }
 
 func NewStaticFeedHealthStore() *StaticFeedHealthStore {
@@ -29,16 +53,8 @@ func staticFeedHealthKey(server models.ObaServer, feedURL string) string {
 	return server.ServerKey() + "|" + feedURL
 }
 
-func staticFeedLabels(server models.ObaServer, feedURL string) prometheus.Labels {
-	return prometheus.Labels{
-		"feed_url":    utils.SanitizeServerURL(feedURL),
-		"server_name": server.ServerName,
-		"server_url":  utils.SanitizeServerURL(server.ObaBaseURL),
-	}
-}
-
-func deleteStaticFeedMetrics(server models.ObaServer, feedURL string) {
-	labels := staticFeedLabels(server, feedURL)
+func deleteStaticFeedMetricsByKey(key staticFeedLabelKey) {
+	labels := key.prometheusLabels()
 	GtfsStaticFeedFetchSuccess.DeletePartialMatch(labels)
 	GtfsStaticFeedLastAttempt.DeletePartialMatch(labels)
 	GtfsStaticFeedLastSuccessfulFetch.DeletePartialMatch(labels)
@@ -69,12 +85,29 @@ func reportStaticFeedHealth(record staticFeedHealthRecord) {
 func (s *StaticFeedHealthStore) Observe(server models.ObaServer, feedURL string, observation gtfs.StaticFeedRefreshObservation) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	key := staticFeedHealthKey(server, feedURL)
-	if previous, ok := s.records[key]; ok {
-		deleteStaticFeedMetrics(previous.server, previous.feedURL)
+	if s.records == nil {
+		s.records = make(map[string]staticFeedHealthRecord)
 	}
-	record := staticFeedHealthRecord{server: server, feedURL: feedURL, observation: observation}
-	if previous, ok := s.records[key]; ok {
+	key := staticFeedHealthKey(server, feedURL)
+	currentLabels := staticFeedLabelKeyFor(server, feedURL)
+	previous, hasPrevious := s.records[key]
+	if hasPrevious {
+		if prevLabels := staticFeedLabelKeyFor(previous.server, previous.feedURL); prevLabels != currentLabels {
+			deleteStaticFeedMetricsByKey(prevLabels)
+		}
+	}
+	// Clear any prior series sharing the target labels (from this entry or a
+	// sibling) so old failure classifications cannot linger after state changes.
+	deleteStaticFeedMetricsByKey(currentLabels)
+
+	s.nextSeq++
+	record := staticFeedHealthRecord{
+		server:      server,
+		feedURL:     feedURL,
+		observation: observation,
+		seq:         s.nextSeq,
+	}
+	if hasPrevious {
 		record.lastSuccess = previous.lastSuccess
 	}
 	if observation.Success {
@@ -93,18 +126,47 @@ func (s *StaticFeedHealthStore) Reconcile(servers []models.ObaServer) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	dirtyLabels := make(map[staticFeedLabelKey]struct{})
 	for key, record := range s.records {
+		oldLabels := staticFeedLabelKeyFor(record.server, record.feedURL)
 		server, ok := configured[key]
-		if ok && record.server.ServerName == server.ServerName && record.server.ObaBaseURL == server.ObaBaseURL {
-			continue
-		}
-		deleteStaticFeedMetrics(record.server, record.feedURL)
 		if !ok {
+			dirtyLabels[oldLabels] = struct{}{}
 			delete(s.records, key)
 			continue
 		}
+		newLabels := staticFeedLabelKeyFor(server, record.feedURL)
+		if newLabels != oldLabels {
+			dirtyLabels[oldLabels] = struct{}{}
+			dirtyLabels[newLabels] = struct{}{}
+		}
 		record.server = server
 		s.records[key] = record
+	}
+
+	if len(dirtyLabels) == 0 {
+		return
+	}
+
+	for labels := range dirtyLabels {
+		deleteStaticFeedMetricsByKey(labels)
+	}
+
+	// Re-emit the latest surviving observation for any cleared label set so
+	// removing or renaming one entry never drops a sibling sharing those labels
+	// or depends on Go map iteration order.
+	winners := make(map[staticFeedLabelKey]staticFeedHealthRecord)
+	for _, record := range s.records {
+		labels := staticFeedLabelKeyFor(record.server, record.feedURL)
+		if _, affected := dirtyLabels[labels]; !affected {
+			continue
+		}
+		if current, exists := winners[labels]; !exists || record.seq > current.seq {
+			winners[labels] = record
+		}
+	}
+	for _, record := range winners {
 		reportStaticFeedHealth(record)
 	}
 }
