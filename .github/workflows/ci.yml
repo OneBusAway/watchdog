@@ -238,4 +238,76 @@ jobs:
         with:
           context: .
           push: false
+          load: true
+          tags: watchdog-ci:${{ github.sha }}
           build-args: VERSION=${{ github.sha }}
+
+      # Load the image into the runner and verify that the real container
+      # starts and passes the Dockerfile's health check before this PR merges.
+      - name: Prepare smoke-test configuration
+        run: |
+          cat > config.json <<'EOF'
+          [
+            {
+              "server_name": "CI Docker smoke test",
+              "oba_base_url": "http://127.0.0.1:9",
+              "oba_api_key": "ci-smoke-test",
+              "gtfs_static_feeds": [
+                "http://127.0.0.1:9/gtfs.zip"
+              ],
+              "gtfs_rt_feeds": [
+                {
+                  "vehicle_position_url": "http://127.0.0.1:9/vehicle-positions.pb"
+                }
+              ]
+            }
+          ]
+          EOF
+
+      - name: Run Docker runtime smoke test
+        run: |
+          docker run -d \
+            --name watchdog-smoke \
+            --health-interval=2s \
+            --health-timeout=3s \
+            --health-start-period=5s \
+            --health-retries=10 \
+            --volume "$GITHUB_WORKSPACE/config.json:/app/config.json:ro" \
+            watchdog-ci:${{ github.sha }} \
+            --config-file /app/config.json \
+            --port 4000
+
+          for attempt in $(seq 1 45); do
+            state=$(docker inspect --format '{{.State.Status}}' watchdog-smoke 2>/dev/null || true)
+            health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' watchdog-smoke 2>/dev/null || true)
+
+            if [ "$state" != "running" ]; then
+              echo "Container stopped before becoming healthy (state: ${state:-unknown})."
+              exit 1
+            fi
+
+            if [ "$health" = "healthy" ]; then
+              echo "Watchdog container became healthy."
+              exit 0
+            fi
+
+            if [ "$health" = "unhealthy" ]; then
+              echo "Watchdog container became unhealthy."
+              exit 1
+            fi
+
+            sleep 2
+          done
+
+          echo "Watchdog container did not become healthy within 90 seconds."
+          exit 1
+
+      - name: Collect Docker smoke-test diagnostics
+        if: failure()
+        run: |
+          docker logs watchdog-smoke || true
+          docker inspect --format '{{json .State.Health}}' watchdog-smoke || true
+
+      - name: Remove Docker smoke-test container
+        if: always()
+        run: docker rm --force watchdog-smoke || true
