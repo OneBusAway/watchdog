@@ -103,16 +103,27 @@ e2e-up:
 # with the containers. Starting the stack, the tests, the logs and the cleanup
 # share one shell, so a stack that never gets healthy or a failing suite is
 # still logged and taken down, and make still exits with its status.
+# The logs are written to stack.log.tmp and renamed to stack.log only once the
+# capture succeeds, so a stack.log is always complete: when a run is stopped
+# mid-capture there is none, and CI collects the logs from the stack instead.
+# A capture or cleanup that fails makes the run fail, but a suite failure's
+# status comes first.
 # No package argument: in local directory mode go test shows the list of slow
 # checks the suite prints, even when every case passes.
 e2e:
 	$(E2E_COMPOSE) down --remove-orphans
 	@status=0; \
+	rm -f test/e2e/out/stack.log test/e2e/out/stack.log.tmp; \
 	$(E2E_COMPOSE) up -d --build --wait && (cd test/e2e && go test -tags=e2e -count=1) || status=$$?; \
 	echo "Saving the containers' logs to test/e2e/out/stack.log"; \
 	mkdir -p test/e2e/out; \
-	$(E2E_COMPOSE) logs --no-color --timestamps > test/e2e/out/stack.log 2>&1; \
-	$(E2E_COMPOSE) down --remove-orphans; \
+	if $(E2E_COMPOSE) logs --no-color --timestamps > test/e2e/out/stack.log.tmp 2>&1; then \
+		mv test/e2e/out/stack.log.tmp test/e2e/out/stack.log; \
+	else \
+		echo "Could not save the containers' logs, see test/e2e/out/stack.log.tmp" >&2; \
+		[ $$status -ne 0 ] || status=1; \
+	fi; \
+	$(E2E_COMPOSE) down --remove-orphans || { s=$$?; [ $$status -ne 0 ] || status=$$s; }; \
 	exit $$status
 
 e2e-logs:
