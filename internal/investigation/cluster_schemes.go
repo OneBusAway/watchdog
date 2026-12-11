@@ -72,14 +72,17 @@ func (s *InvestigationService) listClusterSchemes(w http.ResponseWriter, r *http
 // getClusterScheme serves GET /v1/cluster-schemes/:scheme_version: one spatial
 // cluster scheme. It takes no query parameters; there is nothing to include.
 func (s *InvestigationService) getClusterScheme(w http.ResponseWriter, r *http.Request, ps httprouter.Params) {
+	schemeVersion, ok := pathText(ps, "scheme_version")
+	if !ok {
+		writeNotFound(w)
+		return
+	}
 	var bad invalidParams
 	parseQuery(r, &bad)
 	if len(bad) > 0 {
 		writeInvalidParams(w, bad)
 		return
 	}
-
-	schemeVersion := ps.ByName("scheme_version")
 
 	var row dbgen.ClusterScheme
 	err := s.read(r.Context(), func(ctx context.Context, q *dbgen.Queries) error {
