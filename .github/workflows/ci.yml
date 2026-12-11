@@ -282,9 +282,22 @@ jobs:
             health=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' watchdog-smoke 2>/dev/null || true)
 
             if [ "$state" != "running" ]; then
-              echo "Watchdog container stopped before becoming healthy (state: ${state:-unknown})."
+              echo "Container stopped before becoming healthy (state: ${state:-unknown})."
               exit 1
             fi
 
             if [ "$health" = "healthy" ]; then
               echo "Watchdog container became healthy."
+              exit 0
+            fi
+
+            if [ "$health" = "unhealthy" ]; then
+              echo "Watchdog container became unhealthy."
+              exit 1
+            fi
+
+            sleep 2
+          done
+
+          echo "Watchdog container did not become healthy within 90 seconds."
+          exit 1
