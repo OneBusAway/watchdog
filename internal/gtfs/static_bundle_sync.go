@@ -144,14 +144,27 @@ func lookupKeys(server models.ObaServer) []string {
 	return keys
 }
 
+// syncLookupKeys returns the keys whose coordinator state belongs to server.
+// An agency entry synthesized for a server-scoped configuration falls back to
+// the server-scoped key; a separately configured agency-scoped entry owns its
+// own campaign and reads only its own key.
+func (gs *GtfsService) syncLookupKeys(server models.ObaServer) []string {
+	if gs.StaticStore != nil && gs.StaticStore.IsConfiguredAgencyEntry(server.ServerKey()) {
+		return []string{server.ServerKey()}
+	}
+	return lookupKeys(server)
+}
+
 // LastStaticFeedCheck returns the result of the entry's last completed feed
 // attempt, whatever started it.
 func (gs *GtfsService) LastStaticFeedCheck(server models.ObaServer) (StaticFeedCheck, bool) {
+	keys := gs.syncLookupKeys(server)
 	c := gs.refreshCoordinator
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, key := range lookupKeys(server) {
-		if state, ok := c.feedChecks[key]; ok {
+	for _, key := range keys {
+		expectedFP := staticConfigFingerprintForKey(server, key)
+		if state, ok := c.feedChecks[key]; ok && state.fingerprint == expectedFP {
 			return state.check, true
 		}
 	}
@@ -161,11 +174,13 @@ func (gs *GtfsService) LastStaticFeedCheck(server models.ObaServer) (StaticFeedC
 // StaticCampaignActive reports whether a static refresh campaign is currently
 // active for the server.
 func (gs *GtfsService) StaticCampaignActive(server models.ObaServer) bool {
+	keys := gs.syncLookupKeys(server)
 	c := gs.refreshCoordinator
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, key := range lookupKeys(server) {
-		if _, ok := c.active[key]; ok {
+	for _, key := range keys {
+		expectedFP := staticConfigFingerprintForKey(server, key)
+		if active, ok := c.active[key]; ok && active.fingerprint == expectedFP {
 			return true
 		}
 	}
@@ -206,10 +221,11 @@ func staticConfigFingerprintForKey(server models.ObaServer, key string) string {
 // BackendBundleSyncState returns the backend's relation to Watchdog's bundle
 // and whether a debounce run is currently in progress, under a single lock acquisition.
 func (gs *GtfsService) BackendBundleSyncState(server models.ObaServer) (BackendBundleRelation, bool) {
+	keys := gs.syncLookupKeys(server)
 	c := gs.refreshCoordinator
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, key := range lookupKeys(server) {
+	for _, key := range keys {
 		expectedFP := staticConfigFingerprintForKey(server, key)
 		if state, ok := c.relations[key]; ok && state.fingerprint == expectedFP {
 			return state.relation, state.debouncing
@@ -235,11 +251,12 @@ func (gs *GtfsService) BackendBundleDebouncing(server models.ObaServer) bool {
 // ClearBackendDebounce clears pending debounce state and returns the current
 // relation and whether it cleared a pending comparison.
 func (gs *GtfsService) ClearBackendDebounce(server models.ObaServer) (BackendBundleRelation, bool) {
+	keys := gs.syncLookupKeys(server)
 	c := gs.refreshCoordinator
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cleared := false
-	for _, key := range lookupKeys(server) {
+	for _, key := range keys {
 		state, ok := c.relations[key]
 		if !ok || state.fingerprint != staticConfigFingerprintForKey(server, key) {
 			continue
