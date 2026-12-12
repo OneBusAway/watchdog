@@ -28,7 +28,8 @@ var vehiclePositionEvidenceIncludable = map[string]resourceKind{
 }
 
 // vehiclePositionEvidence is the representation of one evidence record (E27).
-// Every value is the stored value; nullable fields encode as null.
+// Every value is the stored value, except that NaN and Infinity encode as null;
+// nullable fields encode as null.
 type vehiclePositionEvidence struct {
 	VehiclePositionEvidenceID int64    `json:"vehicle_position_evidence_id"`
 	ObservedAt                apiTime  `json:"observed_at"`
@@ -109,13 +110,13 @@ func vehiclePositionEvidenceRepresentation(row dbgen.GetVehiclePositionEvidenceR
 		AgencyID:                  row.AgencyID,
 		AttributionReason:         row.AttributionReason,
 		VehicleSourceTime:         newOptionalAPITime(row.VehicleSourceTime),
-		Latitude:                  row.Latitude,
-		Longitude:                 row.Longitude,
+		Latitude:                  finiteOrNil(row.Latitude),
+		Longitude:                 finiteOrNil(row.Longitude),
 		PositionValid:             row.PositionValid,
 		PositionValidationReason:  row.PositionValidationReason,
-		ReportedSpeedMps:          row.ReportedSpeedMps,
-		ComputedSpeedMps:          row.ComputedSpeedMps,
-		SpeedDiscrepancyRatio:     row.SpeedDiscrepancyRatio,
+		ReportedSpeedMps:          finiteOrNil(row.ReportedSpeedMps),
+		ComputedSpeedMps:          finiteOrNil(row.ComputedSpeedMps),
+		SpeedDiscrepancyRatio:     finiteOrNil(row.SpeedDiscrepancyRatio),
 		TripID:                    row.TripID,
 		RouteID:                   row.RouteID,
 		ScheduleRelationship:      row.ScheduleRelationship,
