@@ -793,7 +793,7 @@ func (w *vehicleTickWriter) response(ctx context.Context, source string) (int64,
 	id, err := w.q.InsertVehiclePositionResponse(ctx, dbgen.InsertVehiclePositionResponseParams{
 		EndpointID:       endpointID,
 		ObservedAt:       feed.observedAt,
-		SourceHeaderTime: feed.sourceTimestamp,
+		SourceHeaderTime: storableTime(feed.sourceTimestamp),
 		Incrementality:   incrementality,
 		PayloadSha256:    nonEmpty(feed.payloadHash),
 	})
@@ -900,7 +900,7 @@ func evidenceParams(obs vehicleObservation, observedAt time.Time, schedules *gtf
 	vehicle := obs.facts.vehicle
 	params := dbgen.InsertVehiclePositionEvidenceParams{
 		FeedEntityID:          nonEmpty(obs.facts.feedEntityID),
-		VehicleSourceTime:     vehicle.Timestamp,
+		VehicleSourceTime:     storableTime(vehicle.Timestamp),
 		Latitude:              obs.facts.latitude,
 		Longitude:             obs.facts.longitude,
 		PositionValid:         obs.positionReason == "",
@@ -983,6 +983,26 @@ func float32Ptr(v *float32) *float64 {
 	}
 	f := float64(*v)
 	return &f
+}
+
+// PostgreSQL's timestamptz cannot hold a time outside these limits (it stops
+// at 294276 AD). Nothing in a feed means a time outside them, so year 1 is a
+// safe lower limit.
+var (
+	minStorableTime = time.Date(1, time.January, 1, 0, 0, 0, 0, time.UTC)
+	maxStorableTime = time.Date(294276, time.January, 1, 0, 0, 0, 0, time.UTC)
+)
+
+// storableTime returns t, or nil when PostgreSQL cannot store it. A feed can
+// send any uint64 as a timestamp, for example microseconds instead of
+// seconds, and one such value must not fail the insert and lose the whole
+// poll's history. The rules still see the raw value, so the vehicle's
+// invalid_timestamp episode opens; only the stored time is null.
+func storableTime(t *time.Time) *time.Time {
+	if t == nil || t.Before(minStorableTime) || !t.Before(maxStorableTime) {
+		return nil
+	}
+	return t
 }
 
 func nonEmpty(s string) *string {

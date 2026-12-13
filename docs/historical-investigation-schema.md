@@ -507,7 +507,7 @@ Require `close_reason IS NULL` exactly when `closing_response_agency_id IS NULL`
 
 - `vehicle_position_response_id BIGINT GENERATED ALWAYS AS IDENTITY` primary key;
 - `endpoint_id BIGINT NOT NULL` foreign key;
-- `observed_at TIMESTAMPTZ NOT NULL` and optional GTFS-Realtime `source_header_time TIMESTAMPTZ`;
+- `observed_at TIMESTAMPTZ NOT NULL` and optional GTFS-Realtime `source_header_time TIMESTAMPTZ`, null also when the header time is outside what `TIMESTAMPTZ` can hold (for example a time sent in microseconds);
 - `incrementality TEXT NOT NULL`, checked to `FULL_DATASET` or `DIFFERENTIAL`;
 - optional `payload_sha256 CHAR(64)`, a fingerprint only; it cannot retrieve the response body.
 
@@ -520,7 +520,7 @@ Do not store a row for every ordinary vehicle poll. Insert evidence when an anom
 - nullable `vehicle_entity_id BIGINT` foreign key when `VehicleDescriptor.id` is present;
 - nullable `feed_entity_id TEXT` for the GTFS-Realtime entity ID and nullable `agency_id BIGINT` for agency attribution;
 - nullable `attribution_reason TEXT` when the vehicle could not be assigned to an agency, checked to the `gtfs.AttributionFailureReason` values `missing_vehicle_id`, `missing_route_id`, `unknown_route_id`, `agency_not_reported_by_oba`, `ambiguous_identifier`, `route_trip_conflict`;
-- nullable `vehicle_source_time TIMESTAMPTZ`, `latitude DOUBLE PRECISION`, and `longitude DOUBLE PRECISION`;
+- nullable `vehicle_source_time TIMESTAMPTZ`, `latitude DOUBLE PRECISION`, and `longitude DOUBLE PRECISION`. `vehicle_source_time` is also null when the feed's time is outside what `TIMESTAMPTZ` can hold (for example a time sent in microseconds); the `invalid_timestamp` rule still sees the raw value;
 - `position_valid BOOLEAN NOT NULL` and `position_validation_reason TEXT`, which is null exactly when the position is valid and otherwise one of `missing_position`, `non_finite_coordinate`, `placeholder_zero_coordinate`, `latitude_out_of_range`, `longitude_out_of_range` (mirroring `geo.IsValidLatLon`);
 - nullable `reported_speed_mps DOUBLE PRECISION`, `computed_speed_mps DOUBLE PRECISION`, `speed_discrepancy_ratio DOUBLE PRECISION`, and `current_status SMALLINT`;
 - nullable `trip_id TEXT`, `route_id TEXT`, `trip_start_date DATE`, `trip_start_time_seconds INTEGER` (seconds after local service-day midnight; may exceed 86,400), and `schedule_relationship TEXT` from the realtime descriptor;

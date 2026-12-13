@@ -325,6 +325,96 @@ func TestRecordVehiclePositions_InvalidTimestampLifecycle(t *testing.T) {
 	}
 }
 
+// A vehicle timestamp PostgreSQL cannot store, such as one sent in
+// microseconds, must not fail the insert and lose the other vehicles'
+// evidence. The invalid_timestamp episode still opens, with a null stored time.
+func TestRecordVehiclePositions_OutOfRangeVehicleTimestamp(t *testing.T) {
+	for name, ts := range map[string]time.Time{
+		"microseconds":  time.Unix(1732750000000000, 0),
+		"before year 1": time.Unix(-9000000000000, 0),
+	} {
+		t.Run(name, func(t *testing.T) {
+			logger, logs := bufferLogger()
+			h, pool, _ := newCountedHistory(t)
+			h.logger = logger
+
+			bad := testVehicle("bus-bad", vehicleT0)
+			bad.Timestamp = &ts
+			recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0,
+				zeroCoordinates(testVehicle("bus-1", vehicleT0)), bad))
+
+			if strings.Contains(logs.String(), "Failed to write investigation history") {
+				t.Fatalf("history write failed: %s", logs)
+			}
+			findEpisode(t, pool, anomalyInvalidCoordinate)
+			findEpisode(t, pool, anomalyInvalidTimestamp)
+
+			var sourceTime *time.Time
+			if err := pool.QueryRow(context.Background(),
+				`SELECT e.vehicle_source_time FROM vehicle_position_evidence e
+				 JOIN vehicle_entity v USING (vehicle_entity_id)
+				 WHERE v.external_vehicle_id = 'bus-bad'`).Scan(&sourceTime); err != nil {
+				t.Fatal(err)
+			}
+			if sourceTime != nil {
+				t.Errorf("vehicle_source_time = %v, want null", sourceTime)
+			}
+		})
+	}
+}
+
+// A feed header timestamp PostgreSQL cannot store must not fail the response
+// insert either; it is stored as null.
+func TestRecordVehiclePositions_OutOfRangeHeaderTimestamp(t *testing.T) {
+	logger, logs := bufferLogger()
+	h, pool, _ := newCountedHistory(t)
+	h.logger = logger
+
+	snapshot := vehicleSnapshot(vehicleT0, zeroCoordinates(testVehicle("bus-1", vehicleT0)))
+	ts := time.Unix(1732750000000000, 0)
+	for i := range snapshot.Feeds {
+		snapshot.Feeds[i].SourceTimestamp = &ts
+	}
+	recordVehicles(h, ctx, vehicleServer, snapshot)
+
+	if strings.Contains(logs.String(), "Failed to write investigation history") {
+		t.Fatalf("history write failed: %s", logs)
+	}
+	findEpisode(t, pool, anomalyInvalidCoordinate)
+	var headerTime *time.Time
+	if err := pool.QueryRow(context.Background(),
+		`SELECT source_header_time FROM vehicle_position_response`).Scan(&headerTime); err != nil {
+		t.Fatal(err)
+	}
+	if headerTime != nil {
+		t.Errorf("source_header_time = %v, want null", headerTime)
+	}
+}
+
+func TestStorableTime(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   time.Time
+		want bool
+	}{
+		{"now", vehicleT0, true},
+		{"year 1", minStorableTime, true},
+		{"before year 1", minStorableTime.Add(-time.Nanosecond), false},
+		{"last moment before the limit", maxStorableTime.Add(-time.Nanosecond), true},
+		{"at the limit", maxStorableTime, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in := tc.in
+			if got := storableTime(&in) != nil; got != tc.want {
+				t.Errorf("storableTime(%v) kept = %t, want %t", in, got, tc.want)
+			}
+		})
+	}
+	if storableTime(nil) != nil {
+		t.Error("storableTime(nil) != nil")
+	}
+}
+
 // One evidence row per vehicle per response is shared by every episode the
 // tick opens for it.
 func TestRecordVehiclePositions_SharesEvidenceAcrossEpisodes(t *testing.T) {
