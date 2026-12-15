@@ -5,7 +5,7 @@
 1. In the Render dashboard, find the production Watchdog service and check its workspace and region. Run a single Watchdog instance as described in [ADR 0001](adr/0001-durable-historical-investigation-storage.md#deployment-decision).
 2. In the same workspace and region, create a managed PostgreSQL 17 database on a paid compute plan that includes point-in-time recovery. Wait for the database to become available.
 3. In the database's **Connect** menu, copy the **Internal Database URL**. Set `sslmode=require` by adding `?sslmode=require` to a URL with no query string or `&sslmode=require` to an existing query string. Replace any existing `sslmode` value with `require`.
-4. Save the URL as the `DATABASE_URL` secret in the Watchdog service's **Environment** settings. Set the API token before deploying. Watchdog connects and runs pending migrations at startup.
+4. Save the URL as the `DATABASE_URL` secret in the Watchdog service's **Environment** settings. Set the API token before deploying. Watchdog connects and runs pending migrations in the background after it starts.
 
 [Render Postgres setup](https://render.com/docs/postgresql-creating-connecting) · [Render environment settings](https://render.com/docs/configure-environment-variables)
 
@@ -38,9 +38,9 @@ Any data lost from PostgreSQL is investigation history. Feed collection and Prom
 
 ## Recover from a database outage
 
-If PostgreSQL is unavailable at startup, Watchdog logs `Investigation database unavailable; continuing without investigation storage` and continues collecting feeds and serving `/metrics`. Database-backed investigation API requests made with a valid token return `503` while storage is disabled.
+If PostgreSQL is unavailable, Watchdog logs `Investigation database unavailable; will retry` and continues collecting feeds and serving `/metrics`. Database-backed investigation API requests made with a valid token return `503` until it connects. Watchdog retries for 24 hours, waiting 5 seconds at first and at most 5 minutes, and turns recording and API reads on by itself. These retries are not reported to Sentry.
 
-Check the database status and the `DATABASE_URL` setting. Once PostgreSQL is reachable, restart Watchdog to re-enable recording and database-backed API reads. Run the [verification checks](#verify-a-deploy) after the restart.
+Watchdog logs `Investigation database unavailable; investigation history is off until restart`, and reports it to Sentry, after 24 hours or at once on an error retrying cannot fix, such as a refused login, an unknown database or a failed migration. Check the database status and the `DATABASE_URL` setting, restart Watchdog, and run the [verification checks](#verify-a-deploy).
 
 ## Use the backend's static GTFS
 
