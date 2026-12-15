@@ -2,7 +2,18 @@ groups:
   - name: feed-staleness
     rules:
       - alert: FeedStale
-        expr: oba_time_since_last_update_seconds > 900
+        expr: |
+          (oba_time_since_last_update_seconds > 900)
+          and on (agency_id, agency_name, server_name, server_url)
+          (
+            (time() - oba_metrics_last_successful_fetch_timestamp_seconds)
+            < on() group_left watchdog:collection_freshness_window_seconds
+          )
+          and on()
+          (
+            (time() - watchdog_collection_last_completed_timestamp_seconds)
+            < on() group_left watchdog:collection_freshness_window_seconds
+          )
         for: 5m
         labels:
           severity: critical

@@ -1,0 +1,121 @@
+rule_files:
+  - ../rules/watchdog_meta.yml
+  - ../rules/prediction_quality.yml
+  - ../rules/feed_staleness.yml
+  - ../rules/operational.yml
+evaluation_interval: 1m
+tests:
+  # metrics.json succeeds on every tick: LowTripMatchRatio, LowStopMatchRatio
+  # and FeedStale fire, and ObaMetricsStale stays quiet.
+  - interval: 1m
+    input_series:
+      - series: 'oba_realtime_trip_match_ratio{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0.5+0x30'
+      - series: 'oba_stop_match_ratio{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0.5+0x30'
+      - series: 'oba_time_since_last_update_seconds{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '1000+0x30'
+      - series: 'oba_metrics_last_successful_fetch_timestamp_seconds{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0+60x30'
+      - series: 'watchdog_collection_interval_seconds'
+        values: '30+0x30'
+      - series: 'watchdog_collection_last_completed_timestamp_seconds'
+        values: '0+60x30'
+    alert_rule_test:
+      - alertname: LowTripMatchRatio
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              agency_id: A
+              agency_name: Agency A
+              server_name: s1
+              server_url: http://s1
+            exp_annotations:
+              summary: "Low realtime trip match ratio for Agency A (A)"
+              description: "Trip match ratio for Agency A (A) at http://s1 is 0.5, below the 0.8 floor for 10m+."
+      - alertname: LowStopMatchRatio
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              agency_id: A
+              agency_name: Agency A
+              server_name: s1
+              server_url: http://s1
+            exp_annotations:
+              summary: "Low stop match ratio for Agency A (A)"
+              description: "Stop match ratio for Agency A (A) at http://s1 is 0.5, below the 0.8 floor for 10m+."
+      - alertname: FeedStale
+        eval_time: 11m
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              agency_id: A
+              agency_name: Agency A
+              server_name: s1
+              server_url: http://s1
+            exp_annotations:
+              summary: "GTFS-RT feed stale for Agency A (A)"
+              description: "The realtime feed for Agency A (A) at http://s1 has had no update for 1000 seconds, exceeding the 900s staleness threshold for 5m+."
+      - alertname: ObaMetricsStale
+        eval_time: 11m
+        exp_alerts: []
+
+  # metrics.json stopped succeeding at 0s while collection keeps completing.
+  # The last values stay on /metrics, but the alerts that read them go quiet
+  # and ObaMetricsStale fires instead.
+  - interval: 1m
+    input_series:
+      - series: 'oba_realtime_trip_match_ratio{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0.5+0x30'
+      - series: 'oba_stop_match_ratio{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0.5+0x30'
+      - series: 'oba_time_since_last_update_seconds{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '1000+0x30'
+      - series: 'oba_metrics_last_successful_fetch_timestamp_seconds{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0+0x30'
+      - series: 'watchdog_collection_interval_seconds'
+        values: '30+0x30'
+      - series: 'watchdog_collection_last_completed_timestamp_seconds'
+        values: '0+60x30'
+    alert_rule_test:
+      - alertname: LowTripMatchRatio
+        eval_time: 20m
+        exp_alerts: []
+      - alertname: LowStopMatchRatio
+        eval_time: 20m
+        exp_alerts: []
+      - alertname: FeedStale
+        eval_time: 20m
+        exp_alerts: []
+      - alertname: ObaMetricsStale
+        eval_time: 5m
+        exp_alerts: []
+      - alertname: ObaMetricsStale
+        eval_time: 20m
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              agency_id: A
+              agency_name: Agency A
+              server_name: s1
+              server_url: http://s1
+            exp_annotations:
+              summary: "No current OBA metrics.json data for Agency A (A)"
+              description: "http://s1 has not returned a metrics.json response listing A for 20m 0s: the request is failing, or OBA no longer lists the agency. LowTripMatchRatio, LowStopMatchRatio and FeedStale stay silent for it until the data is current again."
+
+  # Collection itself has stalled. WatchdogCollectionStalled covers that, so
+  # ObaMetricsStale stays quiet.
+  - interval: 1m
+    input_series:
+      - series: 'oba_metrics_last_successful_fetch_timestamp_seconds{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0+0x30'
+      - series: 'watchdog_collection_interval_seconds'
+        values: '30+0x30'
+      - series: 'watchdog_collection_last_completed_timestamp_seconds'
+        values: '0+0x30'
+    alert_rule_test:
+      - alertname: ObaMetricsStale
+        eval_time: 20m
+        exp_alerts: []
