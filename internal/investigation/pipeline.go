@@ -87,12 +87,12 @@ func withMetrics(route string, next httprouter.Handle) httprouter.Handle {
 }
 
 // requireDatabase returns 503 when investigation storage is disabled or was
-// unavailable at startup.
+// not connected.
 func (s *InvestigationService) requireDatabase(next httprouter.Handle) httprouter.Handle {
 	return func(w http.ResponseWriter, r *http.Request, ps httprouter.Params) {
-		if s.Pool == nil {
+		if s.pool() == nil {
 			writeProblem(w, http.StatusServiceUnavailable, "Investigation storage disabled",
-				"The investigation database is disabled or was unavailable at startup.", nil)
+				"The investigation database is disabled or not connected.", nil)
 			return
 		}
 		next(w, r, ps)

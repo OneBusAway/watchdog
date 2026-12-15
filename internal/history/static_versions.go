@@ -156,7 +156,14 @@ func (c *currentStatic) prune(configuredKeys map[string]bool) {
 // publication. app.New registers it with GtfsService.SetStaticVersionObserver.
 func (h *HistoryService) StaticVersionObserver() gtfs.StaticVersionObserver {
 	return func(publication gtfs.StaticVersionPublication) {
-		if h == nil || h.pool == nil {
+		if h == nil {
+			return
+		}
+		if h.db() == nil {
+			// RetryStaticVersion records it once the database connects.
+			if h.awaitingPool.Load() {
+				h.pendingStatic.keep(publication, h.publishedSnapshots(publication))
+			}
 			return
 		}
 		// Shutdown cancels trigger 2 but not the version write.
@@ -200,7 +207,7 @@ func (h *HistoryService) PruneStaticVersions(servers []models.ObaServer) {
 }
 
 // pendingStatic holds, per server key, the newest publication whose write
-// failed, with the snapshots it installed. Only the newest is kept: a newer
+// failed or that was made before the database connected, with the snapshots it installed. Only the newest is kept: a newer
 // publication supersedes an older one, recorded or not. It lives in memory
 // only, so a restart loses it until the next publication.
 type pendingStatic struct {
@@ -330,7 +337,7 @@ func (h *HistoryService) onStaticVersion(ctx context.Context, server models.ObaS
 // recordStaticVersion records one publication in a single transaction and,
 // once it commits, makes the version and its boxes current.
 func (h *HistoryService) recordStaticVersion(ctx context.Context, publication gtfs.StaticVersionPublication) {
-	if h == nil || h.pool == nil {
+	if h == nil || h.db() == nil {
 		return
 	}
 	// Read before the write: this is the snapshot the publication installed.
@@ -342,7 +349,7 @@ func (h *HistoryService) recordStaticVersion(ctx context.Context, publication gt
 // tick for each configured entry. Until it commits, history points at no
 // static version for the server, as after the failure.
 func (h *HistoryService) RetryStaticVersion(ctx context.Context, server models.ObaServer) {
-	if h == nil || h.pool == nil || h.pendingStatic == nil {
+	if h == nil || h.db() == nil || h.pendingStatic == nil {
 		return
 	}
 	pending, ok := h.pendingStatic.get(server.ServerKey())
@@ -402,12 +409,12 @@ func (h *HistoryService) recordPublication(ctx, triggerCtx context.Context, publ
 // with the given hash replaced for server, or "" when none is recorded.
 // app.New registers it with GtfsService.SetReplacedStaticHashLookup.
 func (h *HistoryService) ReplacedStaticHash(ctx context.Context, server models.ObaServer, hash string) string {
-	if h == nil || h.pool == nil || len(server.GtfsStaticFeeds) != 1 {
+	if h == nil || h.db() == nil || len(server.GtfsStaticFeeds) != 1 {
 		return ""
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
-	replaced, err := dbgen.New(h.pool).GetReplacedStaticContentHash(queryCtx, dbgen.GetReplacedStaticContentHashParams{
+	replaced, err := dbgen.New(h.db()).GetReplacedStaticContentHash(queryCtx, dbgen.GetReplacedStaticContentHashParams{
 		NormalizedBaseUrl:   utils.SanitizeServerURL(server.ObaBaseURL),
 		NormalizedSourceUrl: utils.SanitizeServerURL(server.GtfsStaticFeeds[0]),
 		ContentSha256:       hash,

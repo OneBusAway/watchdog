@@ -366,7 +366,7 @@ func planUnmatchedEpisodes(open map[unmatchedKey]*openEpisode, agencies []models
 // which IDs were reported. A response that opens or closes nothing, when the
 // 10-minute save is not due, does not touch the database.
 func (h *HistoryService) RecordOBAMetrics(ctx context.Context, server models.ObaServer, agencies []models.ObaServer, response *metrics.OBAMetrics, observedAt time.Time) {
-	if h == nil || h.pool == nil || response == nil {
+	if h == nil || h.db() == nil || response == nil {
 		return
 	}
 	if len(agencies) == 0 && !server.IsServerScoped() {
@@ -553,7 +553,7 @@ func (h *HistoryService) recordPoll(ctx context.Context, entry *serverEpisodes, 
 func (h *HistoryService) loadOpenEpisodes(ctx context.Context, server models.ObaServer, baseURL string, entry *serverEpisodes, now time.Time) bool {
 	loadCtx, loadCancel := context.WithTimeout(ctx, writeTimeout)
 	defer loadCancel()
-	q := dbgen.New(h.pool)
+	q := dbgen.New(h.db())
 	stopRows, err := q.ListOpenUnmatchedStopEpisodesForServer(loadCtx, baseURL)
 	if err != nil {
 		reportWriteFailure(h.logger, unmatchedLoadStep, publicationTags(server), fmt.Errorf("load open unmatched-stop episodes: %w", err))
@@ -1147,7 +1147,7 @@ func saveLastReported(ctx context.Context, q *dbgen.Queries, episodes []*openEpi
 // server is gone from memory: when the load or the close write fails the
 // entry stays, open in the database too, so the next config update retries.
 func (h *HistoryService) CloseServer(ctx context.Context, baseURL string) bool {
-	if h == nil || h.pool == nil || h.unmatched == nil {
+	if h == nil || h.db() == nil || h.unmatched == nil {
 		return true
 	}
 	baseURL = utils.SanitizeServerURL(baseURL)
@@ -1189,7 +1189,7 @@ func (h *HistoryService) closeServerEntry(ctx context.Context, baseURL string, e
 // here for the next config update to retry, and a restart reloads it either
 // way. It reports whether the drain, load, and close succeeded.
 func (h *HistoryService) FlushAgencies(ctx context.Context, baseURL string, keep map[string]bool) bool {
-	if h == nil || h.pool == nil || h.unmatched == nil {
+	if h == nil || h.db() == nil || h.unmatched == nil {
 		return true
 	}
 	sanitizedURL := utils.SanitizeServerURL(baseURL)
@@ -1215,7 +1215,7 @@ func (h *HistoryService) FlushAgencies(ctx context.Context, baseURL string, keep
 // deployment has no refresh loop to close them later (#438). It reports
 // whether the load and every close succeeded.
 func (h *HistoryService) ReconcileConfiguredAgencies(ctx context.Context, server models.ObaServer, keep map[string]bool) bool {
-	if h == nil || h.pool == nil || h.unmatched == nil {
+	if h == nil || h.db() == nil || h.unmatched == nil {
 		return true
 	}
 	baseURL := utils.SanitizeServerURL(server.ObaBaseURL)
@@ -1239,7 +1239,7 @@ func (h *HistoryService) ReconcileConfiguredAgencies(ctx context.Context, server
 // reports whether every removed server was listed and closed, so the caller
 // can retry a pass that a database failure cut short (#475).
 func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []models.ObaServer) bool {
-	if h == nil || h.pool == nil || len(servers) == 0 {
+	if h == nil || h.db() == nil || len(servers) == 0 {
 		return true
 	}
 	configuredURLs := make([]string, 0, len(servers))
@@ -1252,7 +1252,7 @@ func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []
 		return true
 	}
 	loadCtx, loadCancel := context.WithTimeout(ctx, writeTimeout)
-	removed, err := dbgen.New(h.pool).ListRemovedServersWithOpenUnmatchedEpisodes(loadCtx, configuredURLs)
+	removed, err := dbgen.New(h.db()).ListRemovedServersWithOpenUnmatchedEpisodes(loadCtx, configuredURLs)
 	loadCancel()
 	if err != nil {
 		reportWriteFailure(h.logger, unmatchedLoadStep, writeTags{}, fmt.Errorf("list removed servers with open unmatched episodes: %w", err))
@@ -1426,7 +1426,7 @@ func disappearanceClosingResponse(ctx context.Context, q *dbgen.Queries, serverI
 // Flush saves the last_reported_at of every open episode. main calls it on
 // clean shutdown, after collection has stopped.
 func (h *HistoryService) Flush(ctx context.Context) {
-	if h == nil || h.pool == nil || h.unmatched == nil {
+	if h == nil || h.db() == nil || h.unmatched == nil {
 		return
 	}
 	for _, entry := range h.unmatched.all() {
@@ -1500,10 +1500,10 @@ type pendingMetadata struct {
 // version covers, stop or trip, write a metadata row when the static facts
 // differ from the episode's newest linked row (or it has none).
 func (h *HistoryService) recordMetadataForVersion(ctx context.Context, server models.ObaServer, versionID int64) {
-	if h == nil || h.pool == nil {
+	if h == nil || h.db() == nil {
 		return
 	}
-	h.recordMetadataWithDB(ctx, h.pool, server, versionID)
+	h.recordMetadataWithDB(ctx, h.db(), server, versionID)
 }
 
 // metadataSyncTimeout caps the total time trigger 2 can spend writing batches

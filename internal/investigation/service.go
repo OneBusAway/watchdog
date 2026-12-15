@@ -16,9 +16,11 @@ import (
 // InvestigationService holds the dependencies the investigation handlers
 // share.
 type InvestigationService struct {
-	// Pool is the investigation database. It is nil when investigation
-	// storage is disabled or was unavailable at startup.
+	// Pool is the investigation database given at construction, or nil. Read
+	// the database through pool().
 	Pool *pgxpool.Pool
+	// latePool is a pool that connected after construction (SetPool).
+	latePool atomic.Pointer[pgxpool.Pool]
 	// Servers returns the current configuration (cfg.GetServers), read on
 	// every call so a --config-url refresh is visible.
 	Servers func() []models.ObaServer
@@ -56,6 +58,19 @@ func NewInvestigationService(pool *pgxpool.Pool, servers func() []models.ObaServ
 	}
 	s.fetchInterval.Store(int64(changingMaxAge))
 	return s
+}
+
+// SetPool makes the API read from a pool that connected after construction.
+func (s *InvestigationService) SetPool(pool *pgxpool.Pool) {
+	s.latePool.Store(pool)
+}
+
+// pool returns the investigation pool, or nil while there is none.
+func (s *InvestigationService) pool() *pgxpool.Pool {
+	if s.Pool != nil {
+		return s.Pool
+	}
+	return s.latePool.Load()
 }
 
 // SetFetchInterval sets the collection interval used for short-cached responses.

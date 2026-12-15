@@ -160,14 +160,6 @@ func main() {
 
 	cfg.UpdateConfig(servers)
 
-	// Connect to the optional PostgreSQL investigation store and apply any
-	// pending schema migrations. See openInvestigationDB for why a failure
-	// here never stops Watchdog.
-	investigationDB := openInvestigationDB(ctx, os.Getenv("DATABASE_URL"), logger)
-	if investigationDB != nil {
-		defer investigationDB.Close()
-	}
-
 	// At this point, we have successfully loaded the configuration
 	// and have a list of OBA servers to work with.
 
@@ -190,15 +182,12 @@ func main() {
 	// reported (by variable name, never value) and leaves it disabled.
 	backupCfg := sidecarBackupConfig(logger)
 
-	app := app.New(ctx, &cfg, logger, client, version, droppedStore, investigationDB, investigationTokens, backupCfg)
+	app := app.New(ctx, &cfg, logger, client, version, droppedStore, nil, investigationTokens, backupCfg)
+	defer app.CloseInvestigationDB()
 
-	// Insert the stop cluster scheme investigation history assigns stops
-	// under, if it is missing. A no-op without the investigation store.
-	app.HistoryService.EnsureClusterScheme(ctx)
-
-	// Close episodes for agencies and servers removed while Watchdog was down.
-	// If remote config is unavailable, defer to the first valid refresh.
-	app.ReconcileHistoryAtStartup(ctx, servers)
+	// Investigation history turns on whenever the database is reachable;
+	// nothing below waits for it.
+	investigationDBDone := startInvestigationDB(ctx, os.Getenv("DATABASE_URL"), app, logger)
 
 	// Report the agencies Watchdog is tracking (those that passed config
 	// validation). This runs once at startup; it is re-triggered only when the
@@ -228,10 +217,6 @@ func main() {
 
 	// Cron job to prune unmatched-stop gauge series that have not been seen for 24 hours
 	go app.MetricsService.UnmatchedStopTracker.ClearRoutine(ctx, 15*time.Minute, 24*time.Hour)
-
-	// Cron job to delete expired investigation history now and every 24 hours.
-	// It reads the server list on every run, since --config-url can change it.
-	go app.HistoryService.RetentionRoutine(ctx, app.ConfigService.Config.GetServers)
 
 	// List the sidecar's Litestream replica every minute and export how old
 	// its newest backup object is. See internal/backup for the listing strategy.
@@ -281,6 +266,7 @@ func main() {
 		}
 		// Collection stops with ctx; save the last-reported times of open
 		// unmatched episodes before the database pool closes.
+		<-investigationDBDone
 		app.FlushHistory()
 	case err := <-serverErr:
 		if err == nil || errors.Is(err, http.ErrServerClosed) {
@@ -302,39 +288,48 @@ func reportInitialRemoteConfigNoValidServers(configURL, configAuthPass string) {
 	})
 }
 
-// investigationDBStartupTimeout bounds connecting and migrating at startup, so
-// an unreachable database delays metrics collection by at most this long.
-const investigationDBStartupTimeout = 30 * time.Second
-
-// openInvestigationDB returns a migrated pool for the PostgreSQL investigation
-// store, or nil when it is disabled or unavailable.
+// startInvestigationDB connects the optional PostgreSQL investigation store in
+// the background, applies any pending schema migrations, and turns
+// investigation storage on once that succeeds. The returned channel is closed
+// when it has stopped trying.
 //
-// PostgreSQL is optional (ADR 0001): Watchdog must keep collecting and
-// exporting Prometheus metrics without it. So an empty databaseURL disables
-// the store, and a connection or migration failure is logged and reported to
-// Sentry but does not stop startup. There is no reconnect yet; recording
-// PostgreSQL outages is deferred in the ADR, so a failed startup connection
-// leaves the store disabled until the next restart.
+// PostgreSQL is optional (ADR 0001): Watchdog collects and exports Prometheus
+// metrics without it. An empty databaseURL disables the store. Temporary
+// failures are retried (db.DefaultRetryPolicy). An error that retrying cannot
+// fix, or giving up, is logged and reported to Sentry, and leaves the store
+// disabled until the next restart.
 //
 // databaseURL contains a password and is never logged.
-func openInvestigationDB(ctx context.Context, databaseURL string, logger *slog.Logger) *pgxpool.Pool {
+func startInvestigationDB(ctx context.Context, databaseURL string, application *app.Application, logger *slog.Logger) <-chan struct{} {
+	done := make(chan struct{})
 	if databaseURL == "" {
 		logger.Info("DATABASE_URL is not set; investigation storage is disabled")
-		return nil
+		close(done)
+		return done
 	}
-
-	openCtx, cancel := context.WithTimeout(ctx, investigationDBStartupTimeout)
-	defer cancel()
-
-	pool, err := db.Open(openCtx, databaseURL, logger)
-	if err != nil {
-		logger.Error("Investigation database unavailable; continuing without investigation storage", "err", err)
-		report.ReportError(fmt.Errorf("investigation database unavailable at startup: %w", err), sentry.LevelError)
-		return nil
-	}
-
-	logger.Info("Investigation database connected and migrated")
-	return pool
+	// Before the first static refresh, so its bundles are ready for history.
+	application.AwaitInvestigationDB()
+	go func() {
+		defer close(done)
+		pool, err := db.OpenWithRetry(ctx, func(ctx context.Context) (*pgxpool.Pool, error) {
+			return db.Open(ctx, databaseURL, logger)
+		}, db.DefaultRetryPolicy, logger)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			logger.Error("Investigation database unavailable; investigation history is off until restart", "err", err)
+			report.ReportError(fmt.Errorf("investigation database unavailable: %w", err), sentry.LevelError)
+			application.AbandonInvestigationDB()
+			return
+		}
+		application.ConnectInvestigationDB(ctx, pool)
+		logger.Info("Investigation database connected and migrated; investigation history is on")
+		// Delete expired investigation history now and every 24 hours. It
+		// reads the server list on every run, since --config-url can change it.
+		go application.HistoryService.RetentionRoutine(ctx, application.ConfigService.Config.GetServers)
+	}()
+	return done
 }
 
 // sidecarBackupConfig reads the sidecar backup freshness check's configuration

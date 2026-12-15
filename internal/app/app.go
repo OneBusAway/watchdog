@@ -41,9 +41,12 @@ type Application struct {
 	BundleExpiry *BundleExpiryReporter
 	// InvestigationDB is the PostgreSQL pool for durable investigation
 	// history, already migrated. It is nil when DATABASE_URL is unset or the
-	// database was unreachable at startup: PostgreSQL is optional, and every
+	// database was not connected then: PostgreSQL is optional, and every
 	// user must treat nil as "investigation storage disabled".
 	InvestigationDB *pgxpool.Pool
+	// lateDB is a pool that connected after New (ConnectInvestigationDB).
+	// Read the pool through db().
+	lateDB atomic.Pointer[pgxpool.Pool]
 	// InvestigationService serves the read-only Investigation API over
 	// InvestigationDB. Routes registers its routes only when it is enabled,
 	// which is when INVESTIGATION_API_TOKEN is set.
@@ -56,10 +59,10 @@ type Application struct {
 	// and main.go starts it only when non-nil.
 	BackupService *backup.Service
 	// obaMetricsHistory records each successful OBA metrics response. It is
-	// HistoryService when InvestigationDB is set, and nil otherwise.
+	// HistoryService when a database is set or awaited, and nil otherwise.
 	obaMetricsHistory obaMetricsRecorder
 	// vehicleHistory records the vehicle anomalies of each realtime
-	// snapshot. It is HistoryService when InvestigationDB is set, and nil
+	// snapshot. It is HistoryService when a database is set or awaited, and nil
 	// otherwise.
 	vehicleHistory vehiclePositionRecorder
 	Logger         *slog.Logger

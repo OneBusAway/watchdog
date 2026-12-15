@@ -13,6 +13,7 @@ package history
 import (
 	"context"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -26,13 +27,17 @@ import (
 // methods are thin wrappers over the package-private functions, which take
 // their dependencies as explicit parameters so tests can call them directly.
 type HistoryService struct {
-	// pool is nil when investigation storage is disabled. Every method
-	// returns straight away in that case.
+	// pool is the pool given to NewHistoryService, and latePool one that
+	// connected afterwards (ConnectDatabase). Read them through db().
 	pool     *pgxpool.Pool
-	logger   *slog.Logger
-	version  string
-	resolver *ServerNameResolver
-	static   *currentStatic
+	latePool atomic.Pointer[pgxpool.Pool]
+	// awaitingPool is set while a configured database has not connected yet:
+	// static publications are then kept instead of ignored.
+	awaitingPool atomic.Bool
+	logger       *slog.Logger
+	version      string
+	resolver     *ServerNameResolver
+	static       *currentStatic
 	// pendingStatic holds publications whose write failed, retried each
 	// tick by RetryStaticVersion.
 	pendingStatic *pendingStatic
@@ -90,6 +95,35 @@ func NewHistoryService(pool *pgxpool.Pool, logger *slog.Logger, version string, 
 		rules:         &vehicleRuleVersions{},
 		startedAt:     time.Now().UTC(),
 	}
+}
+
+// db returns the investigation pool, or nil while there is none. Every
+// method returns straight away in that case.
+func (h *HistoryService) db() *pgxpool.Pool {
+	if h.pool != nil {
+		return h.pool
+	}
+	return h.latePool.Load()
+}
+
+// AwaitDatabase marks a configured database as not connected yet. Until
+// ConnectDatabase or AbandonDatabase, the newest static publication of each
+// server is kept for RetryStaticVersion.
+func (h *HistoryService) AwaitDatabase() {
+	h.awaitingPool.Store(true)
+}
+
+// ConnectDatabase starts recording into pool.
+func (h *HistoryService) ConnectDatabase(pool *pgxpool.Pool) {
+	h.latePool.Store(pool)
+	h.awaitingPool.Store(false)
+}
+
+// AbandonDatabase gives up on the awaited database and drops the publications
+// kept for it.
+func (h *HistoryService) AbandonDatabase() {
+	h.awaitingPool.Store(false)
+	h.pendingStatic.prune(nil)
 }
 
 // SetStaticStore sets the static GTFS store that stop metadata is read from.
