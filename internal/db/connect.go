@@ -21,6 +21,9 @@ type RetryPolicy struct {
 	MaxWait     time.Duration
 	// GiveUpAfter is how long failed attempts go on for.
 	GiveUpAfter time.Duration
+	// OnFirstRetry, when set, is called once, with the first error that will
+	// be retried.
+	OnFirstRetry func(error)
 }
 
 // DefaultRetryPolicy is the policy Watchdog connects with.
@@ -53,6 +56,9 @@ func OpenWithRetry(ctx context.Context, open func(context.Context) (*pgxpool.Poo
 		elapsed := time.Since(start)
 		if elapsed >= policy.GiveUpAfter {
 			return nil, fmt.Errorf("gave up after %d attempts over %s: %w", attempt, elapsed.Round(time.Second), err)
+		}
+		if attempt == 1 && policy.OnFirstRetry != nil {
+			policy.OnFirstRetry(err)
 		}
 		next := min(wait, policy.GiveUpAfter-elapsed)
 		logger.Warn("Investigation database unavailable; will retry",

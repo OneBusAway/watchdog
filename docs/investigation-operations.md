@@ -38,7 +38,7 @@ Any data lost from PostgreSQL is investigation history. Feed collection and Prom
 
 ## Recover from a database outage
 
-If PostgreSQL is unavailable, Watchdog logs `Investigation database unavailable; will retry` and continues collecting feeds and serving `/metrics`. Database-backed investigation API requests made with a valid token return `503` until it connects. Watchdog retries for 24 hours, waiting 5 seconds at first and at most 5 minutes, and turns recording and API reads on by itself. These retries are not reported to Sentry.
+If PostgreSQL is unavailable, Watchdog logs `Investigation database unavailable; will retry` and continues collecting feeds and serving `/metrics`. Database-backed investigation API requests made with a valid token return `503` until it connects. Watchdog retries for 24 hours, waiting 5 seconds at first and at most 5 minutes, and turns recording and API reads on by itself. The first failure is reported to Sentry as a warning; later retries are not.
 
 Watchdog logs `Investigation database unavailable; investigation history is off until restart`, and reports it to Sentry, after 24 hours or at once on an error retrying cannot fix, such as a refused login, an unknown database or a failed migration. Check the database status and the `DATABASE_URL` setting, restart Watchdog, and run the [verification checks](#verify-a-deploy).
 

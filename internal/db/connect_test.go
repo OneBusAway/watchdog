@@ -41,6 +41,28 @@ func TestOpenWithRetry_ConnectsOnceTheDatabaseComesUp(t *testing.T) {
 	}
 }
 
+func TestOpenWithRetry_ReportsTheFirstRetryOnce(t *testing.T) {
+	var reported []error
+	policy := fastRetry
+	policy.OnFirstRetry = func(err error) { reported = append(reported, err) }
+	attempts := 0
+	if _, err := db.OpenWithRetry(context.Background(), openAfter(3, errRefused, &attempts), policy, quietLog); err != nil {
+		t.Fatal(err)
+	}
+	if len(reported) != 1 || !errors.Is(reported[0], errRefused) {
+		t.Fatalf("reported = %v, want the first error once", reported)
+	}
+
+	reported, attempts = nil, 0
+	denied := &pgconn.PgError{Code: "28P01"}
+	if _, err := db.OpenWithRetry(context.Background(), openAfter(1, denied, &attempts), policy, quietLog); err == nil {
+		t.Fatal("want the permanent error")
+	}
+	if len(reported) != 0 {
+		t.Fatalf("reported = %v, want nothing for an error that is not retried", reported)
+	}
+}
+
 func TestOpenWithRetry_StopsOnPermanentError(t *testing.T) {
 	attempts := 0
 	refused := fmt.Errorf("connect to database: %w", &pgconn.PgError{Code: "28P01"})

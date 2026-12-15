@@ -295,8 +295,8 @@ func reportInitialRemoteConfigNoValidServers(configURL, configAuthPass string) {
 //
 // PostgreSQL is optional (ADR 0001): Watchdog collects and exports Prometheus
 // metrics without it. An empty databaseURL disables the store. Temporary
-// failures are retried (db.DefaultRetryPolicy). An error that retrying cannot
-// fix, or giving up, is logged and reported to Sentry, and leaves the store
+// failures are retried (db.DefaultRetryPolicy), and the first is reported to
+// Sentry as a warning. An error that retrying cannot fix, or giving up, is logged and reported to Sentry, and leaves the store
 // disabled until the next restart.
 //
 // databaseURL contains a password and is never logged.
@@ -311,9 +311,13 @@ func startInvestigationDB(ctx context.Context, databaseURL string, application *
 	application.AwaitInvestigationDB()
 	go func() {
 		defer close(done)
+		policy := db.DefaultRetryPolicy
+		policy.OnFirstRetry = func(err error) {
+			report.ReportError(fmt.Errorf("investigation database unavailable; retrying: %w", err), sentry.LevelWarning)
+		}
 		pool, err := db.OpenWithRetry(ctx, func(ctx context.Context) (*pgxpool.Pool, error) {
 			return db.Open(ctx, databaseURL, logger)
-		}, db.DefaultRetryPolicy, logger)
+		}, policy, logger)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
