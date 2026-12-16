@@ -15,14 +15,17 @@ import (
 // Polls that could not be recorded are kept in memory and replayed, in order
 // and each with its own time, once the database is reachable again (#590).
 //
-// The queue is compacted: a poll is kept only when the unmatched IDs it
-// reports differ from the previous poll of the same configured entry, plus
-// that entry's newest poll. A poll that reports the same IDs as the one
-// before it writes nothing when it is recorded normally (a response row is
-// stored only when an episode opens or closes), so dropping it loses nothing
-// that would have been stored; keeping the newest one still carries its time
-// into last_reported_at. The queue therefore grows with the number of changes
-// during an outage, not with its length.
+// A queued poll holds only what a replay reads from its response: the server
+// time, the API version, the agency IDs and, for each recorded agency, the
+// unmatched stop and trip IDs and the matched and unmatched counts.
+//
+// The queue is compacted: a poll that reports the same IDs as the previous
+// poll of its configured entry is not queued. The previous one keeps the time
+// of the newest such repeat. A repeat writes nothing but last_reported_at (a
+// response row is stored only when an episode opens or closes), and the
+// replay records it again at that time once its change is committed. The
+// queue therefore grows with the number of changes during an outage, not
+// with its length.
 //
 // That holds only while nothing else changes the open episodes between the
 // two polls. Every entry of one base URL shares them, and a server-scoped
@@ -30,11 +33,24 @@ import (
 // another entry in between can make the second poll write after all. Two
 // polls are therefore compared only when no poll in between touches the
 // same episodes: a server-scoped poll touches every agency of its base URL,
-// an agency-mode poll only its own agency, which no other entry shares.
+// an agency-mode poll only its own agency, which no other entry shares. When
+// a server-scoped entry and an agency entry share a base URL and their polls
+// alternate, every poll is queued. A looser rule could drop a poll that the
+// other entry's poll made necessary; the database would still be corrected by
+// the next poll, one poll late, but the strict rule is kept.
+//
+// History is exact while the queue has room. A poll dropped from a full queue
+// takes its repeats with it: what it reported is recorded with the time of a
+// later poll, or not at all when it was gone by then. A poll dropped because
+// the database rejected it or its write kept timing out leaves its newest
+// repeat queued.
 //
 // Replay always starts from a reload of the open episodes, so a poll whose
 // commit reached the database even though the client saw an error finds
-// nothing left to change and writes nothing.
+// nothing left to change and writes nothing. One replay has writeTimeout in
+// all, so a long queue can take several polls to empty. A failed
+// last_reported_at save is not a queue entry: the next recorded poll retries
+// it.
 //
 // Pending polls live in memory only: a restart loses them, as it did before
 // they were kept at all. Whether to spill them to disk during a long outage
@@ -60,8 +76,9 @@ const unmatchedPollDroppedStep = "unmatched_poll_dropped"
 
 // pendingPoll is one OBA metrics response waiting to be recorded.
 type pendingPoll struct {
-	server     models.ObaServer
-	agencies   []models.ObaServer
+	server   models.ObaServer
+	agencies []models.ObaServer
+	// response is trimmed by trimResponse once the poll is queued.
 	response   *metrics.OBAMetrics
 	observedAt time.Time
 	// scope is the configured entry the poll came from. Agency-mode entries
@@ -69,9 +86,9 @@ type pendingPoll struct {
 	scope string
 	// fingerprint covers everything planning reads from the response.
 	fingerprint [sha256.Size]byte
-	// repeat marks a poll that reports the same IDs as the poll of its
-	// entry before it; only the newest such poll is kept.
-	repeat bool
+	// repeatedAt is the time of the newest later poll of this entry that
+	// reported the same IDs, or zero when there was none.
+	repeatedAt time.Time
 	// timeouts counts the attempts whose own write ran out of time.
 	timeouts int
 }
@@ -84,6 +101,33 @@ func newPendingPoll(server models.ObaServer, agencies []models.ObaServer, respon
 		observedAt: observedAt,
 		scope:      server.ServerKey(),
 	}
+}
+
+// trimResponse returns a copy of response holding only what recording it for
+// agencies reads. Server-scoped replay can add agencies that are missing from
+// agencyIDs; OBA reports nothing about those.
+func trimResponse(agencies []models.ObaServer, response *metrics.OBAMetrics) *metrics.OBAMetrics {
+	trimmed := &metrics.OBAMetrics{CurrentTime: response.CurrentTime, Version: response.Version}
+	from, to := &response.Data.Entry, &trimmed.Data.Entry
+	to.AgencyIDs = from.AgencyIDs
+	to.StopIDsUnmatched = onlyAgencies(from.StopIDsUnmatched, agencies)
+	to.RealtimeTripIDsUnmatched = onlyAgencies(from.RealtimeTripIDsUnmatched, agencies)
+	to.StopIDsUnmatchedCount = onlyAgencies(from.StopIDsUnmatchedCount, agencies)
+	to.RealtimeTripCountsUnmatched = onlyAgencies(from.RealtimeTripCountsUnmatched, agencies)
+	to.StopIDsMatchedCount = onlyAgencies(from.StopIDsMatchedCount, agencies)
+	to.RealtimeTripCountsMatched = onlyAgencies(from.RealtimeTripCountsMatched, agencies)
+	return trimmed
+}
+
+// onlyAgencies returns the entries of values that belong to agencies.
+func onlyAgencies[V any](values map[string]V, agencies []models.ObaServer) map[string]V {
+	out := make(map[string]V, len(agencies))
+	for _, agency := range agencies {
+		if value, ok := values[agency.AgencyID]; ok {
+			out[agency.AgencyID] = value
+		}
+	}
+	return out
 }
 
 // pollFingerprint hashes what planUnmatchedEpisodes and
@@ -129,16 +173,21 @@ func sortedCopy(values []string) []string {
 	return out
 }
 
-// enqueuePoll adds poll to entry's queue, compacting it, and drops the oldest
-// poll when the queue is over maxPendingPolls.
+// enqueuePoll adds poll to entry's queue, or only its time when it repeats
+// the previous poll of its configured entry, and drops the oldest poll when
+// the queue is over maxPendingPolls.
 func (h *HistoryService) enqueuePoll(entry *serverEpisodes, poll pendingPoll) {
-	// Hashed only here, so a poll recorded straight away costs nothing.
+	// Trimmed and hashed only here, so a poll recorded straight away costs
+	// nothing.
+	poll.response = trimResponse(poll.agencies, poll.response)
 	poll.fingerprint = pollFingerprint(poll.agencies, poll.response)
-	last := -1
 	for i := len(entry.pending) - 1; i >= 0; i-- {
-		other := entry.pending[i]
+		other := &entry.pending[i]
 		if other.scope == poll.scope {
-			last = i
+			if other.fingerprint == poll.fingerprint {
+				other.repeatedAt = poll.observedAt
+				return
+			}
 			break
 		}
 		if other.server.IsServerScoped() || poll.server.IsServerScoped() {
@@ -147,30 +196,39 @@ func (h *HistoryService) enqueuePoll(entry *serverEpisodes, poll pendingPoll) {
 			break
 		}
 	}
-	if last >= 0 && entry.pending[last].fingerprint == poll.fingerprint {
-		poll.repeat = true
-		if entry.pending[last].repeat {
-			// Only the newest repeat is kept; the poll before it that
-			// reported the change stays.
-			entry.pending = append(entry.pending[:last], entry.pending[last+1:]...)
-		}
-	}
 	entry.pending = append(entry.pending, poll)
 	for len(entry.pending) > maxPendingPolls {
 		h.dropOldestPoll(entry)
 	}
 }
 
-func (h *HistoryService) dropOldestPoll(entry *serverEpisodes) {
-	h.dropHeadPoll(entry, "Dropped a pending investigation history poll from a full queue")
+// finishHeadPoll is done with the change reported by the poll at the head of
+// entry's queue. When that poll was repeated, the newest repeat stays at the
+// head, to be recorded with its own time; otherwise the poll is removed.
+func finishHeadPoll(entry *serverEpisodes) {
+	head := &entry.pending[0]
+	if head.repeatedAt.IsZero() {
+		removeHeadPoll(entry)
+		return
+	}
+	head.observedAt, head.repeatedAt, head.timeouts = head.repeatedAt, time.Time{}, 0
 }
 
-// dropHeadPoll removes the poll at the head of entry's queue, logging and
-// counting it under unmatchedPollDroppedStep.
-func (h *HistoryService) dropHeadPoll(entry *serverEpisodes, message string) {
-	dropped := entry.pending[0]
+func removeHeadPoll(entry *serverEpisodes) {
 	entry.pending[0] = pendingPoll{}
 	entry.pending = entry.pending[1:]
+}
+
+// dropOldestPoll makes room in a full queue, dropping the oldest poll
+// together with its repeats.
+func (h *HistoryService) dropOldestPoll(entry *serverEpisodes) {
+	h.reportDroppedPoll(entry.pending[0], "Dropped a pending investigation history poll from a full queue")
+	removeHeadPoll(entry)
+}
+
+// reportDroppedPoll logs a dropped poll and counts it under
+// unmatchedPollDroppedStep.
+func (h *HistoryService) reportDroppedPoll(dropped pendingPoll, message string) {
 	tags := publicationTags(dropped.server)
 	logger := h.logger
 	if logger == nil {
