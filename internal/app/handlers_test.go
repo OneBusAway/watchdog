@@ -102,8 +102,8 @@ func TestHealthcheckHandler(t *testing.T) {
 		if resp.Servers != 0 {
 			t.Errorf("expected servers 0, got %d", resp.Servers)
 		}
-		if resp.Status != "available" {
-			t.Errorf("expected status 'available', got %q", resp.Status)
+		if resp.Status != "unavailable" {
+			t.Errorf("expected status 'unavailable', got %q", resp.Status)
 		}
 		if resp.Environment != "testing" {
 			t.Errorf("expected environment 'testing', got %q", resp.Environment)
@@ -111,5 +111,41 @@ func TestHealthcheckHandler(t *testing.T) {
 		if resp.Version != "test-version" {
 			t.Errorf("expected version 'test-version', got %q", resp.Version)
 		}
+	})
+
+	t.Run("updates status across empty to ready config reloads", func(t *testing.T) {
+		app := newEmptyApplication(t)
+		assertHealth := func(wantCode int, wantReady bool, wantServers int, wantStatus string) {
+			t.Helper()
+			rr := httptest.NewRecorder()
+			req, err := http.NewRequest(http.MethodGet, "/v1/healthcheck", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			app.healthcheckHandler(rr, req)
+			if rr.Code != wantCode {
+				t.Fatalf("status code = %d, want %d", rr.Code, wantCode)
+			}
+			var resp HealthStatus
+			if err := json.NewDecoder(rr.Body).Decode(&resp); err != nil {
+				t.Fatalf("decode response: %v", err)
+			}
+			if resp.Ready != wantReady || resp.Servers != wantServers || resp.Status != wantStatus {
+				t.Fatalf("got {ready:%t servers:%d status:%q}, want {ready:%t servers:%d status:%q}",
+					resp.Ready, resp.Servers, resp.Status, wantReady, wantServers, wantStatus)
+			}
+		}
+
+		assertHealth(http.StatusInternalServerError, false, 0, "unavailable")
+
+		app.ConfigService.Config.UpdateConfig([]models.ObaServer{{
+			ServerName: "test",
+			AgencyID:   "1",
+			ObaBaseURL: "https://oba.example",
+		}})
+		assertHealth(http.StatusOK, true, 1, "available")
+
+		app.ConfigService.Config.UpdateConfig(nil)
+		assertHealth(http.StatusInternalServerError, false, 0, "unavailable")
 	})
 }
