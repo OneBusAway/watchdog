@@ -534,12 +534,20 @@ func marshalNonFiniteSemanticVehicle(vehicle remoteGtfs.Vehicle) []byte {
 		extractNonFiniteFloat(&pos.Speed, markers, "speed")
 		vehicle.Position = &pos
 	}
+	if vehicle.Trip != nil && vehicle.Trip.Vehicle != nil {
+		// go-gtfs populates Trip.Vehicle as a cyclic backreference on
+		// reference-only TripUpdate entries; drop it on a shallow copy so JSON
+		// encoding stays semantic and pointer-independent.
+		trip := *vehicle.Trip
+		trip.Vehicle = nil
+		vehicle.Trip = &trip
+	}
 	data, err := json.Marshal(nonFiniteSemanticVehicle{
 		Vehicle:           vehicle,
 		NonFinitePosition: markers,
 	})
 	if err != nil {
-		return []byte(fmt.Sprintf("%#v", vehicle))
+		return nil
 	}
 	return data
 }

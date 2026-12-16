@@ -791,3 +791,72 @@ func TestSemanticVehicleHashHandlesNonFinitePositionFloats(t *testing.T) {
 		t.Fatalf("gtfs_rt_vehicle_state_changes_total = %v, want 1 after trip changed while speed stayed NaN", changes)
 	}
 }
+
+func TestSemanticVehicleHash_DeterministicAcrossTripVehicleCycles(t *testing.T) {
+	makeCyclic := func(tripID string) remoteGtfs.Vehicle {
+		v := remoteGtfs.Vehicle{
+			ID: &remoteGtfs.VehicleID{ID: "v-cycle"},
+		}
+		trip := &remoteGtfs.Trip{
+			ID:      remoteGtfs.TripID{ID: tripID},
+			Vehicle: &v,
+		}
+		v.Trip = trip
+		return v
+	}
+
+	v1 := makeCyclic("trip-1")
+	v2 := makeCyclic("trip-1")
+	vDifferent := makeCyclic("trip-2")
+
+	h1 := semanticVehicleHash(v1)
+	h2 := semanticVehicleHash(v2)
+	if h1 != h2 {
+		t.Fatalf("cyclic vehicle hashes differed across identical objects: %s != %s", h1, h2)
+	}
+	if h3 := semanticVehicleHash(vDifferent); h3 == h1 {
+		t.Fatalf("distinct cyclic trip ID collided on hash %s", h1)
+	}
+
+	server := models.ObaServer{
+		AgencyID:   "agency-cycle-hash",
+		AgencyName: "Cycle Hash Agency",
+		ServerName: "cycle-hash-server",
+		ObaBaseURL: "https://cycle-hash.example.com",
+	}
+	store := gtfs.NewRealtimeStore()
+	lastSeen := NewVehicleLastSeen()
+	t.Cleanup(func() {
+		lastSeen.RemoveAgency(server.ServerKey())
+		GtfsRtVehicleStateChanges.DeleteLabelValues(server.AgencyID, server.AgencyName, server.ServerName, server.ObaBaseURL, "0")
+	})
+
+	t0 := time.Now().UTC().Add(-time.Minute)
+	store.Set(server.ServerKey(), &models.RealtimeData{
+		ObservationAt: t0,
+		Vehicles:      []models.RealtimeVehicle{{FeedID: "0", Vehicle: v1}},
+	})
+	if err := trackVehicleTelemetry(server, nil, lastSeen, store, gtfs.NewRouteAgencyIndex()); err != nil {
+		t.Fatalf("first track: %v", err)
+	}
+	store.Set(server.ServerKey(), &models.RealtimeData{
+		ObservationAt: t0.Add(30 * time.Second),
+		Vehicles:      []models.RealtimeVehicle{{FeedID: "0", Vehicle: v2}},
+	})
+	if err := trackVehicleTelemetry(server, nil, lastSeen, store, gtfs.NewRouteAgencyIndex()); err != nil {
+		t.Fatalf("second track: %v", err)
+	}
+	changes, err := getCounterValue(GtfsRtVehicleStateChanges, map[string]string{
+		"agency_id":   server.AgencyID,
+		"agency_name": server.AgencyName,
+		"server_name": server.ServerName,
+		"server_url":  server.ObaBaseURL,
+		"feed":        "0",
+	})
+	if err != nil {
+		t.Fatalf("read state changes metric: %v", err)
+	}
+	if changes != 0 {
+		t.Fatalf("gtfs_rt_vehicle_state_changes_total = %v, want 0 for identical rebuilt cyclic vehicles", changes)
+	}
+}
