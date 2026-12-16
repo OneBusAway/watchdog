@@ -151,3 +151,40 @@ func TestStaticSyncLookupIsolatesSeparatelyConfiguredAgencyEntry(t *testing.T) {
 		}
 	}
 }
+
+func TestStaticSyncLookupInheritsParentAgencyNameAndRejectsOutdatedConfig(t *testing.T) {
+	h := newUnchangedFeedHarness(t)
+	parent := h.server
+	parent.AgencyID = ""
+	parent.AgencyName = "Regional Server Name"
+	h.store.SetConfiguredServers([]models.ObaServer{parent})
+
+	c := h.service.refreshCoordinator
+	c.recordFeedCheck(parent, c.now(), nil)
+	c.mu.Lock()
+	c.active[parent.ServerKey()] = activeStaticCampaign{fingerprint: staticConfigFingerprint(parent), cancel: func() {}}
+	c.mu.Unlock()
+
+	discovered := models.ObaServer{
+		ServerName:      parent.ServerName,
+		AgencyID:        "discovered",
+		AgencyName:      "Discovered Agency",
+		ObaBaseURL:      parent.ObaBaseURL,
+		GtfsStaticFeeds: parent.GtfsStaticFeeds,
+	}
+	if _, ok := h.service.LastStaticFeedCheck(discovered); !ok {
+		t.Fatal("discovered agency did not inherit parent feed check with non-empty parent AgencyName")
+	}
+	if !h.service.StaticCampaignActive(discovered) {
+		t.Fatal("discovered agency did not inherit parent active campaign with non-empty parent AgencyName")
+	}
+
+	outdated := discovered
+	outdated.GtfsStaticFeeds = []string{"https://example.com/updated.zip"}
+	if _, ok := h.service.LastStaticFeedCheck(outdated); ok {
+		t.Fatal("outdated discovered agency matched current parent feed check")
+	}
+	if h.service.StaticCampaignActive(outdated) {
+		t.Fatal("outdated discovered agency matched current parent active campaign")
+	}
+}
