@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 )
 
@@ -20,7 +21,7 @@ const clustersPath = "/v1/unmatched-stop-clusters"
 func newClustersRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	s.now = func() time.Time { return episodesNow }
 	router := httprouter.New()
 	router.GET(clustersPath, s.listUnmatchedStopClusters)

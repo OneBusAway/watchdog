@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	dto "github.com/prometheus/client_model/go"
 
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
@@ -106,7 +107,7 @@ func TestWrite_FailingFnRollsBack(t *testing.T) {
 
 func TestWrite_Commits(t *testing.T) {
 	pool := newMigratedPool(t)
-	h := NewHistoryService(pool, discardLogger(), "test", nil)
+	h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test", nil)
 
 	h.write(context.Background(), "commits_step", serverTags(testServer), func(q *dbgen.Queries) error {
 		_, err := ensureServer(context.Background(), q, testServer, nil)
