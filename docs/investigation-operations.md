@@ -42,6 +42,8 @@ If PostgreSQL is unavailable, Watchdog logs `Investigation database unavailable;
 
 Watchdog logs `Investigation database unavailable; investigation history is off until restart`, and reports it to Sentry, after 24 hours or at once on an error retrying cannot fix, such as a refused login, an unknown database or a failed migration. Check the database status and the `DATABASE_URL` setting, restart Watchdog, and run the [verification checks](#verify-a-deploy).
 
+These retries cover only the first connection. If PostgreSQL goes down after Watchdog has connected, they do not start again: the connection pool reconnects by itself once the database is back, and database-backed API requests return `503` in the meantime.
+
 ## Use the backend's static GTFS
 
 Unmatched-stop and unmatched-trip history stores each ID exactly as OBA's `metrics.json` reported it, and looks it up as-is in the static GTFS Watchdog downloads to record its static facts (`static_stop_found`, `static_trip_found`, and the fields that go with them). Watchdog does not strip agency prefixes or otherwise rewrite IDs.
