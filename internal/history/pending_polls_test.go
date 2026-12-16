@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"testing"
 	"time"
 
@@ -31,6 +32,17 @@ func queuedTimes(entry *serverEpisodes) []time.Duration {
 	return times
 }
 
+// repeatedTimes returns the repeat time of each queued poll that has one.
+func repeatedTimes(entry *serverEpisodes) []time.Duration {
+	var times []time.Duration
+	for _, poll := range entry.pending {
+		if !poll.repeatedAt.IsZero() {
+			times = append(times, poll.repeatedAt.Sub(stopT0))
+		}
+	}
+	return times
+}
+
 func equalDurations(a, b []time.Duration) bool {
 	if len(a) != len(b) {
 		return false
@@ -43,10 +55,10 @@ func equalDurations(a, b []time.Duration) bool {
 	return true
 }
 
-// TestEnqueuePoll_KeepsChangesAndNewest: polls that report the same IDs as
-// the one before them are kept only as the newest one, so the queue grows
-// with changes, not with the length of an outage.
-func TestEnqueuePoll_KeepsChangesAndNewest(t *testing.T) {
+// TestEnqueuePoll_StoresRepeatOnce: a poll that reports the same IDs as the
+// one before it only moves that poll's repeat time, so the queue grows with
+// changes, not with the length of an outage.
+func TestEnqueuePoll_StoresRepeatOnce(t *testing.T) {
 	h := &HistoryService{logger: discardLogger()}
 	entry := &serverEpisodes{}
 	h.enqueuePoll(entry, queuedPoll(0, "1"))
@@ -56,11 +68,36 @@ func TestEnqueuePoll_KeepsChangesAndNewest(t *testing.T) {
 	h.enqueuePoll(entry, queuedPoll(4*time.Minute, "2", "1"))
 	h.enqueuePoll(entry, queuedPoll(5*time.Minute, "2", "1"))
 
-	// 0: first; 2m: last report of {1} before the change; 3m: the change;
-	// 5m: newest. The order of IDs in a response is not a change.
-	want := []time.Duration{0, 2 * time.Minute, 3 * time.Minute, 5 * time.Minute}
+	// 0: first, repeated until 2m; 3m: the change, repeated until 5m. The
+	// order of IDs in a response is not a change.
+	want := []time.Duration{0, 3 * time.Minute}
 	if got := queuedTimes(entry); !equalDurations(got, want) {
 		t.Fatalf("queued polls at %v, want %v", got, want)
+	}
+	wantRepeated := []time.Duration{2 * time.Minute, 5 * time.Minute}
+	if got := repeatedTimes(entry); !equalDurations(got, wantRepeated) {
+		t.Errorf("polls repeated until %v, want %v", got, wantRepeated)
+	}
+}
+
+// TestEnqueuePoll_KeepsOnlyWhatReplayReads: a queued poll drops the parts of
+// the response that recording it never reads, including other agencies.
+func TestEnqueuePoll_KeepsOnlyWhatReplayReads(t *testing.T) {
+	h := &HistoryService{logger: discardLogger()}
+	entry := &serverEpisodes{}
+	response := stopsResponse([]string{"a", "b"}, map[string][]string{"a": {"1"}, "b": {"2"}})
+	response.Code, response.Text = 200, "OK"
+	response.Data.Entry.ScheduledTripsCount = map[string]int{"a": 3}
+	response.Data.Entry.StopIDsMatchedCount = map[string]int{"a": 4, "b": 5}
+	h.enqueuePoll(entry, newPendingPoll(stopServer, stopAgencies("a"), response, stopT0))
+
+	want := stopsResponse([]string{"a", "b"}, map[string][]string{"a": {"1"}})
+	want.Data.Entry.StopIDsMatchedCount = map[string]int{"a": 4}
+	want.Data.Entry.RealtimeTripIDsUnmatched = map[string][]string{}
+	want.Data.Entry.RealtimeTripCountsUnmatched = map[string]int{}
+	want.Data.Entry.RealtimeTripCountsMatched = map[string]int{}
+	if got := entry.pending[0].response; !reflect.DeepEqual(got, want) {
+		t.Errorf("queued response = %+v, want %+v", got, want)
 	}
 }
 
@@ -77,9 +114,13 @@ func TestEnqueuePoll_ComparesPerEntry(t *testing.T) {
 		h.enqueuePoll(entry, poll("a", time.Duration(2*i)*time.Minute))
 		h.enqueuePoll(entry, poll("b", time.Duration(2*i+1)*time.Minute))
 	}
-	want := []time.Duration{0, time.Minute, 8 * time.Minute, 9 * time.Minute}
+	want := []time.Duration{0, time.Minute}
 	if got := queuedTimes(entry); !equalDurations(got, want) {
 		t.Fatalf("queued polls at %v, want %v", got, want)
+	}
+	wantRepeated := []time.Duration{8 * time.Minute, 9 * time.Minute}
+	if got := repeatedTimes(entry); !equalDurations(got, wantRepeated) {
+		t.Errorf("polls repeated until %v, want %v", got, wantRepeated)
 	}
 }
 
@@ -101,7 +142,7 @@ func TestEnqueuePoll_ServerPollBetweenBreaksRepeat(t *testing.T) {
 		h.enqueuePoll(entry, agencyPoll(time.Duration(2*i+1)*time.Minute))
 	}
 	for i, poll := range entry.pending {
-		if poll.repeat {
+		if !poll.repeatedAt.IsZero() {
 			t.Errorf("poll %d at %v marked as a repeat across a poll of the other scope", i, poll.observedAt.Sub(stopT0))
 		}
 	}
@@ -391,9 +432,9 @@ func TestRecordOBAMetrics_TimedOutPollDroppedAfterLimit(t *testing.T) {
 	if got := testutil.ToFloat64(dropped) - before; got != 1 {
 		t.Errorf("counted %v dropped polls, want 1", got)
 	}
-	// The polls between the stuck one and the last were compacted away as
-	// repeats, so the newest one records the open.
-	want := stopT0.Add(time.Duration(maxPollTimeouts+1) * time.Minute)
+	// The stuck poll's newest repeat outlives it, so it records the open with
+	// its own time: the last poll before the drop.
+	want := stopT0.Add(time.Duration(maxPollTimeouts) * time.Minute)
 	if episode := onlyEpisode(t, pool); !episode.openedAt.Equal(want) {
 		t.Errorf("opened at %v, want %v", episode.openedAt, want)
 	}
