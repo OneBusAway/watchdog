@@ -160,14 +160,25 @@ func (h *HistoryService) StaticVersionObserver() gtfs.StaticVersionObserver {
 			return
 		}
 		if h.db() == nil {
-			// RetryStaticVersion records it once the database connects.
-			if h.awaitingPool.Load() {
-				h.pendingStatic.keep(publication, h.publishedSnapshots(publication))
-			}
+			h.keepForDatabase(publication)
 			return
 		}
 		// Shutdown cancels trigger 2 but not the version write.
 		h.recordPublication(context.Background(), h.shutdownCtx, publication, h.publishedSnapshots(publication))
+	}
+}
+
+// keepForDatabase keeps a publication made before the database connected, for
+// RetryStaticVersion to record once it has.
+func (h *HistoryService) keepForDatabase(publication gtfs.StaticVersionPublication) {
+	if h.pool == nil {
+		return
+	}
+	snapshots := h.publishedSnapshots(publication)
+	h.abandonMu.Lock()
+	defer h.abandonMu.Unlock()
+	if !h.abandoned {
+		h.pendingStatic.keep(publication, snapshots)
 	}
 }
 

@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 )
@@ -28,7 +29,7 @@ type fakeLoaders map[resourceKind]int
 func newEpisodesRouter(t *testing.T, pool *pgxpool.Pool, kinds ...resourceKind) (http.Handler, fakeLoaders) {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	s.now = func() time.Time { return episodesNow }
 	calls := fakeLoaders{}
 	for _, kind := range kinds {
@@ -977,7 +978,7 @@ func TestListUnmatchedStopEpisodes_FollowClusterEpisodesLink(t *testing.T) {
 	}
 
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	s.now = func() time.Time { return episodesNow }
 	router := httprouter.New()
 	router.GET("/v1/unmatched-stop-clusters", s.listUnmatchedStopClusters)

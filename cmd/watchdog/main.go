@@ -182,12 +182,24 @@ func main() {
 	// reported (by variable name, never value) and leaves it disabled.
 	backupCfg := sidecarBackupConfig(logger)
 
-	app := app.New(ctx, &cfg, logger, client, version, droppedStore, nil, investigationTokens, backupCfg)
-	defer app.CloseInvestigationDB()
+	// The investigation database is empty until startInvestigationDB connects
+	// it. Without DATABASE_URL there is none.
+	databaseURL := os.Getenv("DATABASE_URL")
+	var investigationDB *db.PoolRef
+	if databaseURL != "" {
+		investigationDB = &db.PoolRef{}
+		defer func() {
+			if pool := investigationDB.Load(); pool != nil {
+				pool.Close()
+			}
+		}()
+	}
+
+	app := app.New(ctx, &cfg, logger, client, version, droppedStore, investigationDB, investigationTokens, backupCfg)
 
 	// Investigation history turns on whenever the database is reachable;
 	// nothing below waits for it.
-	investigationDBDone := startInvestigationDB(ctx, os.Getenv("DATABASE_URL"), app, logger)
+	investigationDBDone := startInvestigationDB(ctx, databaseURL, app, logger)
 
 	// Report the agencies Watchdog is tracking (those that passed config
 	// validation). This runs once at startup; it is re-triggered only when the
@@ -307,8 +319,6 @@ func startInvestigationDB(ctx context.Context, databaseURL string, application *
 		close(done)
 		return done
 	}
-	// Before the first static refresh, so its bundles are ready for history.
-	application.AwaitInvestigationDB()
 	go func() {
 		defer close(done)
 		policy := db.DefaultRetryPolicy

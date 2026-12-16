@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 )
@@ -23,7 +24,7 @@ import (
 func newBoundingBoxVersionsRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	router := httprouter.New()
 	router.GET("/v1/bounding-box-versions/:bounding_box_version_id", s.getBoundingBoxVersion)
 	router.HEAD("/v1/bounding-box-versions/:bounding_box_version_id", s.getBoundingBoxVersion)

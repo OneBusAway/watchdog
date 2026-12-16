@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/models"
 	"watchdog.onebusaway.org/internal/utils"
@@ -532,7 +533,7 @@ func TestRetentionRoutine_RunsAtStartupUntilCancelled(t *testing.T) {
 	expired := f.stopEpisode(agency, "stop", time.Unix(0, 0), ptr(time.Unix(1, 0)), time.Unix(1, 0))
 
 	var logs syncBuffer
-	h := NewHistoryService(pool, slog.New(slog.NewTextHandler(&logs, nil)), "test", configuredServers)
+	h := NewHistoryService(db.NewPoolRef(pool), slog.New(slog.NewTextHandler(&logs, nil)), "test", configuredServers)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
@@ -572,7 +573,7 @@ func TestRetentionRoutine_SkipsWithoutServers(t *testing.T) {
 	current := f.staticVersion(f.id("SELECT server_id FROM agency WHERE agency_id = $1", agency), time.Unix(0, 0), true)
 
 	var logs syncBuffer
-	h := NewHistoryService(f.pool, slog.New(slog.NewTextHandler(&logs, nil)), "test", nil)
+	h := NewHistoryService(db.NewPoolRef(f.pool), slog.New(slog.NewTextHandler(&logs, nil)), "test", nil)
 	h.retain(context.Background(), nil)
 
 	if !f.exists("unmatched_stop_episode", "unmatched_stop_episode_id", expired) {
@@ -809,7 +810,7 @@ func TestRetention_KeepsNewestDistinctHashVersionForReplacedLookup(t *testing.T)
 		}
 	}
 
-	h := NewHistoryService(f.pool, discardLogger(), "test-build", nil)
+	h := NewHistoryService(db.NewPoolRef(f.pool), discardLogger(), "test-build", nil)
 	if got := h.ReplacedStaticHash(context.Background(), models.ObaServer{
 		ServerName:      "configured",
 		ObaBaseURL:      configuredBaseURL,

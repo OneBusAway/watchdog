@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"watchdog.onebusaway.org/internal/config"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/models"
 )
@@ -20,12 +21,11 @@ func newAwaitingApplication(t *testing.T) *Application {
 	cfg := config.NewConfig(4000, "testing", servers)
 	cfg.FetchInterval = 30
 	app := New(context.Background(), cfg, logger, http.DefaultClient, "test",
-		config.NewDroppedServersStore(), nil, []string{"token"}, nil)
-	app.AwaitInvestigationDB()
+		config.NewDroppedServersStore(), &db.PoolRef{}, []string{"token"}, nil)
 	return app
 }
 
-func TestAwaitInvestigationDB_KeepsTripIndexUntilAbandoned(t *testing.T) {
+func TestAwaitedInvestigationDB_KeepsTripIndexUntilAbandoned(t *testing.T) {
 	app := newAwaitingApplication(t)
 	if !app.GtfsService.StaticStore.TripIndexEnabled() {
 		t.Fatal("trip index disabled while awaiting the database")

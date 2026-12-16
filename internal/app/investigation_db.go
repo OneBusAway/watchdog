@@ -13,22 +13,7 @@ const investigationDBReadyTimeout = 30 * time.Second
 
 // db returns the investigation pool, or nil while there is none.
 func (app *Application) db() *pgxpool.Pool {
-	if app.InvestigationDB != nil {
-		return app.InvestigationDB
-	}
-	return app.lateDB.Load()
-}
-
-// AwaitInvestigationDB prepares for a configured database that has not
-// connected yet. Static bundles keep their trip index and history keeps the
-// newest static publications, so nothing has to be downloaded again when it
-// connects. Call it before static refreshes and collection start.
-func (app *Application) AwaitInvestigationDB() {
-	app.GtfsService.StaticStore.SetTripIndexEnabled(true)
-	app.HistoryService.AwaitDatabase()
-	// HistoryService ignores observations until it has a pool.
-	app.obaMetricsHistory = app.HistoryService
-	app.vehicleHistory = app.HistoryService
+	return app.InvestigationDB.Load()
 }
 
 // ConnectInvestigationDB turns investigation storage on with a pool that
@@ -40,9 +25,8 @@ func (app *Application) ConnectInvestigationDB(ctx context.Context, pool *pgxpoo
 	app.collectMu.Lock()
 	defer app.collectMu.Unlock()
 
-	app.HistoryService.ConnectDatabase(pool)
-	app.InvestigationService.SetPool(pool)
-	app.lateDB.Store(pool)
+	// History, the Investigation API and the app all read this reference.
+	app.InvestigationDB.Store(pool)
 
 	ctx, cancel := context.WithTimeout(ctx, investigationDBReadyTimeout)
 	defer cancel()
@@ -52,16 +36,9 @@ func (app *Application) ConnectInvestigationDB(ctx context.Context, pool *pgxpoo
 	app.ReconcileHistoryAtStartup(ctx, app.ConfigService.Config.GetServers())
 }
 
-// AbandonInvestigationDB turns off what AwaitInvestigationDB prepared, once
-// the database will not be connected in this run.
+// AbandonInvestigationDB turns off what New prepared for a database that will
+// not be connected in this run.
 func (app *Application) AbandonInvestigationDB() {
 	app.HistoryService.AbandonDatabase()
 	app.GtfsService.StaticStore.SetTripIndexEnabled(false)
-}
-
-// CloseInvestigationDB closes a pool passed to ConnectInvestigationDB.
-func (app *Application) CloseInvestigationDB() {
-	if pool := app.lateDB.Load(); pool != nil {
-		pool.Close()
-	}
 }

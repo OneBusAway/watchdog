@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 )
@@ -28,7 +29,7 @@ var responseSHA = strings.Repeat("a", 64)
 func newVehiclePositionResponsesRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	router := httprouter.New()
 	router.GET(vehiclePositionResponsesPath+"/:response_id", s.getVehiclePositionResponse)
 	router.HEAD(vehiclePositionResponsesPath+"/:response_id", s.getVehiclePositionResponse)
@@ -237,7 +238,7 @@ func TestGetVehiclePositionResponse_Pipeline(t *testing.T) {
 	pool := dbtest.NewMigratedPool(t)
 	id, _ := insertResponseFull(t, pool)
 	s, router := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	path := fmt.Sprintf("%s/%d", vehiclePositionResponsesPath, id)
 
 	serve := func(handler http.Handler, method string, headers map[string]string) *httptest.ResponseRecorder {

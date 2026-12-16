@@ -13,13 +13,14 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 )
 
 func newEpisodeCountsRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	router := httprouter.New()
 	router.GET("/v1/episode-counts", s.getEpisodeCounts)
 	router.HEAD("/v1/episode-counts", s.getEpisodeCounts)
@@ -692,7 +693,7 @@ func TestGetEpisodeCounts_GroupLinks(t *testing.T) {
 	st2.linkStatic(t, ep2, opened.Add(-time.Hour), false)
 
 	s, router := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	s.now = func() time.Time { return episodesNow }
 
 	rec := doGet(t, router, "/v1/episode-counts?from=2026-10-17T00:00:00Z&to=2026-10-24T00:00:00Z&episode_type=unmatched_stop&group_by=static_found", map[string]string{"Authorization": "Bearer " + testToken})
@@ -989,7 +990,7 @@ func TestGetEpisodeCounts_Include(t *testing.T) {
 	st.episode(t, opened, time.Time{})
 
 	s, router := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 
 	rec := doGet(t, router, "/v1/episode-counts?from=2026-10-17T00:00:00Z&to=2026-10-24T00:00:00Z&episode_type=unmatched_stop&group_by=agency&include=agency", map[string]string{"Authorization": "Bearer " + testToken})
 	if rec.Code != http.StatusOK {
@@ -1114,7 +1115,7 @@ func TestGetEpisodeCounts_IncludeTruncatedLinks(t *testing.T) {
 	}
 
 	s, router := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 
 	rec := doGet(t, router, "/v1/episode-counts?from=2026-10-17T00:00:00Z&to=2026-10-24T00:00:00Z&episode_type=unmatched_stop&group_by=entity&include=reported_stop",
 		map[string]string{"Authorization": "Bearer " + testToken})

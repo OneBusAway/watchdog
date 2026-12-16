@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/metrics"
@@ -100,7 +101,7 @@ func latestVersionID(t *testing.T, pool *pgxpool.Pool) int64 {
 
 func TestStaticVersion_Recorded(t *testing.T) {
 	pool := newMigratedPool(t)
-	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	publishedAt := time.Date(2026, 11, 19, 8, 30, 0, 0, time.UTC)
 
 	h.StaticVersionObserver()(testPublication("feed-v1", publishedAt))
@@ -179,12 +180,12 @@ func TestStaticVersion_Recorded(t *testing.T) {
 // a service that has no memory of them.
 func TestStaticVersion_UnchangedNotDuplicated(t *testing.T) {
 	pool := newMigratedPool(t)
-	first := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	first := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	first.StaticVersionObserver()(testPublication("feed-v1", time.Now().UTC()))
 	versionID := latestVersionID(t, pool)
 	wantBox, _ := first.CurrentBoundingBox(models.ServerKey(testServer.ObaBaseURL, "1"))
 
-	restarted := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	restarted := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	restarted.StaticVersionObserver()(testPublication("feed-v1", time.Now().UTC().Add(time.Hour)))
 
 	for table, want := range map[string]int{
@@ -208,7 +209,7 @@ func TestStaticVersion_UnchangedNotDuplicated(t *testing.T) {
 // history names the source that is configured now. The original link stays.
 func TestStaticVersion_NewURLLinksReusedVersion(t *testing.T) {
 	pool := newMigratedPool(t)
-	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	now := time.Now().UTC()
 	h.StaticVersionObserver()(testPublication("feed-v1", now))
 	versionID := latestVersionID(t, pool)
@@ -248,7 +249,7 @@ func TestStaticVersion_NewURLLinksReusedVersion(t *testing.T) {
 
 func TestStaticVersion_ChangedSource(t *testing.T) {
 	pool := newMigratedPool(t)
-	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	h.StaticVersionObserver()(testPublication("feed-v1", time.Now().UTC()))
 	firstID := latestVersionID(t, pool)
 	firstBox, _ := h.CurrentBoundingBox(models.ServerKey(testServer.ObaBaseURL, "1"))
@@ -285,7 +286,7 @@ func TestStaticVersion_ChangedSource(t *testing.T) {
 // version Watchdog no longer uses.
 func TestStaticVersion_FailedWriteClearsCurrent(t *testing.T) {
 	pool := newMigratedPool(t)
-	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	h.StaticVersionObserver()(testPublication("feed-v1", time.Now().UTC()))
 	if _, ok := h.CurrentStaticVersion(testServer.ServerKey()); !ok {
 		t.Fatal("setup: no current version")
@@ -336,7 +337,7 @@ func TestStaticVersion_NilPoolNoop(t *testing.T) {
 // reuses each entry's own version.
 func TestStaticVersion_AgencyEntriesSharedHash(t *testing.T) {
 	pool := newMigratedPool(t)
-	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	now := time.Now().UTC()
 	one, forty := agencyServer("1"), agencyServer("40")
 
@@ -363,7 +364,7 @@ func TestStaticVersion_AgencyEntriesSharedHash(t *testing.T) {
 		t.Fatalf("current boxes = %d (%v), %d (%v); want each agency's own box", boxOne, okOne, boxForty, okForty)
 	}
 
-	restarted := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	restarted := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	restarted.StaticVersionObserver()(agencyPublication("40", "shared-feed", now.Add(time.Hour), 45.0))
 	restarted.StaticVersionObserver()(agencyPublication("1", "shared-feed", now.Add(time.Hour), 47.0))
 
@@ -388,7 +389,7 @@ func TestStaticVersion_AgencyEntriesSharedHash(t *testing.T) {
 // server's newest version: a restart records nothing new.
 func TestStaticVersion_AgencyEntriesDifferentHashes(t *testing.T) {
 	pool := newMigratedPool(t)
-	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	now := time.Now().UTC()
 
 	h.StaticVersionObserver()(agencyPublication("1", "feed-one", now, 47.0))
@@ -398,7 +399,7 @@ func TestStaticVersion_AgencyEntriesDifferentHashes(t *testing.T) {
 	}
 
 	for restart := 1; restart <= 2; restart++ {
-		restarted := NewHistoryService(pool, discardLogger(), "test-build", nil)
+		restarted := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 		at := now.Add(time.Duration(restart) * time.Hour)
 		restarted.StaticVersionObserver()(agencyPublication("1", "feed-one", at, 47.0))
 		restarted.StaticVersionObserver()(agencyPublication("40", "feed-forty", at, 45.0))
@@ -452,7 +453,7 @@ func TestStaticVersion_ServerScopedReuse(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			pool := newMigratedPool(t)
-			h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+			h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 			start := time.Date(2026, 11, 23, 8, 0, 0, 0, time.UTC)
 
 			var last time.Time
@@ -491,7 +492,7 @@ func TestStaticVersion_ServerScopedReuse(t *testing.T) {
 func TestReplacedStaticHash(t *testing.T) {
 	ctx := context.Background()
 	logger, logs := bufferLogger()
-	h := NewHistoryService(newMigratedPool(t), logger, "test", nil)
+	h := NewHistoryService(db.NewPoolRef(newMigratedPool(t)), logger, "test", nil)
 	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
 	serverScoped, agencyOne := testServer, agencyServer("1")
 	serverScoped.GtfsStaticFeeds = []string{testFeedURL}
@@ -538,7 +539,7 @@ func TestReplacedStaticHash(t *testing.T) {
 // newer publication already made current.
 func TestStaticVersion_OlderPublicationDoesNotReplaceNewer(t *testing.T) {
 	pool := newMigratedPool(t)
-	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	now := time.Now().UTC()
 
 	h.StaticVersionObserver()(testPublication("feed-v2", now))
@@ -557,7 +558,7 @@ func TestStaticVersion_OlderPublicationDoesNotReplaceNewer(t *testing.T) {
 // agency restart reuses the agency version.
 func TestStaticVersion_ServerScopeIgnoresAgencyEntries(t *testing.T) {
 	pool := newMigratedPool(t)
-	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	now := time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC)
 	agency := agencyServer("A")
 
@@ -587,7 +588,7 @@ func TestStaticVersion_ServerScopeIgnoresAgencyEntries(t *testing.T) {
 	assertServerScoped(serverVersion, true)
 	assertServerScoped(agencyVersion, false)
 
-	restarted := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	restarted := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	restarted.StaticVersionObserver()(serverPublication("server-feed", now.Add(time.Hour), "A", "B"))
 	if got := count(t, pool, "gtfs_static_version"); got != 2 {
 		t.Fatalf("unchanged server restart has %d versions, want 2", got)
@@ -733,7 +734,7 @@ func TestCurrentStaticPrune_IgnoresUnconfiguredPublication(t *testing.T) {
 
 func TestReplacedStaticHash_ReadFailureDoesNotIncrementWriteFailures(t *testing.T) {
 	pool := newMigratedPool(t)
-	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	pool.Close()
 
 	server := testServer
