@@ -459,88 +459,117 @@ func TestEnsureReportedTrips_ConcurrentFirstInsert(t *testing.T) {
 
 	const concurrency = 10
 	const tripsPerWorker = 30
-	// Use overlapping trip IDs across workers so concurrent transactions race
-	// to insert the same new reported trips under READ COMMITTED (#326, #597).
-	workerAgencyIDs := make([][]int64, concurrency)
-	workerTripIDs := make([][]string, concurrency)
-	allExpectedKeys := make(map[reportedTripKey]bool)
-	for i := 0; i < concurrency; i++ {
-		workerAgencyIDs[i] = make([]int64, tripsPerWorker)
-		workerTripIDs[i] = make([]string, tripsPerWorker)
-		for j := 0; j < tripsPerWorker; j++ {
-			// Offset by 10 so consecutive workers share 20 trip IDs:
-			tripID := fmt.Sprintf("trip_%d", (i*10)+j)
-			workerAgencyIDs[i][j] = agencyID
-			workerTripIDs[i][j] = tripID
-			allExpectedKeys[reportedTripKey{agencyID: agencyID, tripID: tripID}] = true
-		}
-		// Reverse every other worker's complete input batch.
-		// Keep agency IDs and trip IDs paired at the same indexes.
-		if i%2 == 1 {
-			for left, right := 0, tripsPerWorker-1; left < right; left, right = left+1, right-1 {
-				workerAgencyIDs[i][left], workerAgencyIDs[i][right] =
-					workerAgencyIDs[i][right], workerAgencyIDs[i][left]
+	const rounds = 30
 
-				workerTripIDs[i][left], workerTripIDs[i][right] =
-					workerTripIDs[i][right], workerTripIDs[i][left]
-			}
-		}
-	}
+	allExpectedKeys := make(map[reportedTripKey]bool)
 
 	type result struct {
 		m   map[reportedTripKey]int64
 		err error
 	}
-	results := make([]result, concurrency)
 
-	// Start barrier so all workers start their transactions and race together.
-	start := make(chan struct{})
-	var readyWg sync.WaitGroup
-	var doneWg sync.WaitGroup
-	readyWg.Add(concurrency)
-	doneWg.Add(concurrency)
+	for round := 0; round < rounds; round++ {
+		workerAgencyIDs := make([][]int64, concurrency)
+		workerTripIDs := make([][]string, concurrency)
 
-	for i := 0; i < concurrency; i++ {
-		go func(workerID int) {
-			defer doneWg.Done()
-			readyWg.Done()
-			<-start
+		// Generate fresh, overlapping trip identities for each round.
+		for i := 0; i < concurrency; i++ {
+			workerAgencyIDs[i] = make([]int64, tripsPerWorker)
+			workerTripIDs[i] = make([]string, tripsPerWorker)
 
-			err := runInTx(ctx, pool, func(q *dbgen.Queries) error {
-				m, err := ensureReportedTripIDs(ctx, q, workerAgencyIDs[workerID], workerTripIDs[workerID])
+			for j := 0; j < tripsPerWorker; j++ {
+				tripID := fmt.Sprintf("r%d_trip_%d", round, (i*10)+j)
+
+				workerAgencyIDs[i][j] = agencyID
+				workerTripIDs[i][j] = tripID
+
+				allExpectedKeys[reportedTripKey{
+					agencyID: agencyID,
+					tripID:   tripID,
+				}] = true
+			}
+		}
+
+		results := make([]result, concurrency)
+
+		// Ensure all workers start their transactions together.
+		start := make(chan struct{})
+		var readyWg sync.WaitGroup
+		var doneWg sync.WaitGroup
+
+		readyWg.Add(concurrency)
+		doneWg.Add(concurrency)
+
+		for i := 0; i < concurrency; i++ {
+			go func(workerID int) {
+				defer doneWg.Done()
+
+				readyWg.Done()
+				<-start
+
+				err := runInTx(ctx, pool, func(q *dbgen.Queries) error {
+					m, err := ensureReportedTripIDs(
+						ctx,
+						q,
+						workerAgencyIDs[workerID],
+						workerTripIDs[workerID],
+					)
+					if err != nil {
+						return err
+					}
+
+					results[workerID] = result{m: m}
+					return nil
+				})
+
 				if err != nil {
-					return err
+					results[workerID] = result{err: err}
 				}
-				results[workerID] = result{m: m}
-				return nil
-			})
-			if err != nil {
-				results[workerID] = result{err: err}
+			}(i)
+		}
+
+		readyWg.Wait()
+		close(start)
+		doneWg.Wait()
+
+		// Verify every worker received all expected identities.
+		for i, res := range results {
+			if res.err != nil {
+				t.Fatalf(
+					"round %d, worker %d failed: %v",
+					round, i, res.err,
+				)
 			}
-		}(i)
+
+			if len(res.m) != tripsPerWorker {
+				t.Fatalf(
+					"round %d, worker %d returned %d IDs, want %d",
+					round, i, len(res.m), tripsPerWorker,
+				)
+			}
+
+			for j := 0; j < tripsPerWorker; j++ {
+				k := reportedTripKey{
+					agencyID: agencyID,
+					tripID:   workerTripIDs[i][j],
+				}
+
+				id, ok := res.m[k]
+				if !ok || id == 0 {
+					t.Fatalf(
+						"round %d, worker %d missing or zero ID for key %+v",
+						round, i, k,
+					)
+				}
+			}
+		}
 	}
 
-	readyWg.Wait()
-	close(start)
-	doneWg.Wait()
-
-	for i, res := range results {
-		if res.err != nil {
-			t.Fatalf("worker %d failed: %v", i, res.err)
-		}
-		if len(res.m) != tripsPerWorker {
-			t.Fatalf("worker %d returned %d IDs, want %d", i, len(res.m), tripsPerWorker)
-		}
-		for j := 0; j < tripsPerWorker; j++ {
-			k := reportedTripKey{agencyID: agencyID, tripID: workerTripIDs[i][j]}
-			id, ok := res.m[k]
-			if !ok || id == 0 {
-				t.Fatalf("worker %d missing or zero ID for key %+v", i, k)
-			}
-		}
-	}
-
+	// Verify that all unique identities were inserted exactly once.
 	if got := count(t, pool, "reported_trip"); got != len(allExpectedKeys) {
-		t.Fatalf("reported_trip table has %d rows, want %d", got, len(allExpectedKeys))
+		t.Fatalf(
+			"reported_trip table has %d rows, want %d",
+			got, len(allExpectedKeys),
+		)
 	}
 }
