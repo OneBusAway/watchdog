@@ -14,7 +14,7 @@ import (
 // monitoring systems, and operators about the application's health and deployability.
 //
 // Fields:
-//   - Status: A high-level indicator of service availability (e.g., "available").
+//   - Status: A high-level indicator of service availability ("available" when ready, "unavailable" otherwise).
 //   - Environment: The current environment in which the app is running (e.g., "development", "staging","production").
 //   - Version: The application version string, useful for deployment tracking.
 //   - Servers: The number of OBA (OneBusAway) backend servers currently configured and used.
@@ -43,8 +43,13 @@ func (app *Application) healthcheckHandler(w http.ResponseWriter, r *http.Reques
 
 	ready := numServers > 0 // Consider ready if at least one server is configured
 
+	statusValue := "unavailable"
+	if ready {
+		statusValue = "available"
+	}
+
 	status := HealthStatus{
-		Status:      "available",
+		Status:      statusValue,
 		Environment: app.ConfigService.Config.Env,
 		Version:     app.Version,
 		Servers:     numServers,
