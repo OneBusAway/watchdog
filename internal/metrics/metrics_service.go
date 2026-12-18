@@ -319,6 +319,10 @@ func (ms *MetricsService) StaticBundleObserver() func(server models.ObaServer, a
 			reportTrackedAgenciesForServer(server, ms.StaticStore)
 			return
 		}
+		// The agency or server may have been renamed since the last publication.
+		agencyLabels := prometheus.Labels{"server_url": serverURL, "agency_id": agencyID}
+		GtfsStaticStopsCount.DeletePartialMatch(agencyLabels)
+		GtfsStaticRoutesCount.DeletePartialMatch(agencyLabels)
 		GtfsStaticStopsCount.WithLabelValues(
 			agencyID, agencyName, server.ServerName, serverURL,
 		).Set(float64(len(bundle.Stops)))
