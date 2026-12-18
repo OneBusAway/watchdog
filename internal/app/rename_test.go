@@ -2,12 +2,19 @@ package app
 
 import (
 	"context"
+	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	remoteGtfs "github.com/OneBusAway/go-gtfs"
+	gtfsrt "github.com/OneBusAway/go-gtfs/proto"
 	"github.com/prometheus/client_golang/prometheus"
+	"watchdog.onebusaway.org/internal/config"
+	"watchdog.onebusaway.org/internal/db/dbtest"
+	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
 )
@@ -208,4 +215,88 @@ func TestOnConfigUpdatedRepublishesStaticSeriesAfterARename(t *testing.T) {
 	app.OnConfigUpdated(ctx, []models.ObaServer{server})
 	waitForStops("new")
 	wantSeries(t, "old static series", metrics.GtfsStaticStopsCount, prometheus.Labels{"server_url": ts.URL, "server_name": "old"}, 0)
+}
+
+// Names are not part of a server's or an agency's identity in the history, so
+// a rename must neither close an open episode nor start a second one for the
+// same problem.
+func TestOnConfigUpdatedKeepsHistoryEpisodesOpenAfterARename(t *testing.T) {
+	for _, agencyID := range []string{"1", ""} {
+		t.Run("agency_id="+agencyID, func(t *testing.T) {
+			pool := dbtest.NewMigratedPool(t)
+			ctx := context.Background()
+			const url = "https://renamed-history.example.org"
+			const feedURL = url + "/vehicles.pb"
+			before := models.ObaServer{
+				ServerName: "old", ObaBaseURL: url, AgencyID: agencyID, AgencyName: "Old Agency",
+				GtfsRTFeeds: []models.GtfsRTFeed{{VehiclePositionURL: feedURL}},
+			}
+			after := before
+			after.ServerName, after.AgencyName = "new", "New Agency"
+
+			cfg := config.NewConfig(4000, "testing", []models.ObaServer{before})
+			app := New(ctx, cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), &http.Client{}, "test", nil, pool, nil, nil)
+			boxes := geo.NewBoundingBoxStore()
+			boxes.Set(before.ServerKey(), geo.BoundingBox{MinLat: 47, MaxLat: 48, MinLon: -123, MaxLon: -122})
+
+			record := func(server models.ObaServer, at time.Time, unmatchedStops ...string) {
+				agency := server
+				agency.AgencyID = "1"
+				response := &metrics.OBAMetrics{}
+				response.Data.Entry.AgencyIDs = []string{"1"}
+				response.Data.Entry.StopIDsUnmatched = map[string][]string{"1": unmatchedStops}
+				app.HistoryService.RecordOBAMetrics(ctx, server, []models.ObaServer{agency}, response, at)
+
+				lat, lon := float32(0), float32(0)
+				sourceTime := at.Add(-10 * time.Second)
+				status := gtfsrt.VehiclePosition_IN_TRANSIT_TO
+				app.HistoryService.RecordVehiclePositions(ctx, server, &models.RealtimeData{
+					ObservationAt: at,
+					Vehicles: []models.RealtimeVehicle{{FeedID: "0", Vehicle: remoteGtfs.Vehicle{
+						ID:                &remoteGtfs.VehicleID{ID: "bus-1"},
+						Position:          &remoteGtfs.Position{Latitude: &lat, Longitude: &lon},
+						Timestamp:         &sourceTime,
+						CurrentStatus:     &status,
+						IsEntityInMessage: true,
+					}}},
+					Feeds: []models.RealtimeFeed{{
+						FeedID: "0", FeedURL: feedURL, FullDataset: true, SourceKey: models.FeedSourceKey(feedURL),
+						ReportedVehicleIDs: map[string]struct{}{"bus-1": {}},
+					}},
+				}, metrics.NewVehicleAttributor(server, nil, nil), boxes, nil)
+			}
+			wantRows := func(when, query string, want int64) {
+				t.Helper()
+				if got := dbtest.ID(t, pool, query); got != want {
+					t.Errorf("%s: %s = %d, want %d", when, query, got, want)
+				}
+			}
+			const (
+				stopEpisodes        = `SELECT count(*) FROM unmatched_stop_episode`
+				openStopEpisodes    = stopEpisodes + ` WHERE close_reason IS NULL`
+				vehicleEpisodes     = `SELECT count(*) FROM vehicle_anomaly_episode`
+				openVehicleEpisodes = vehicleEpisodes + ` WHERE close_reason IS NULL`
+			)
+
+			start := time.Now().UTC().Add(-2 * time.Minute)
+			record(before, start, "s1")
+			wantRows("before the rename", openStopEpisodes, 1)
+			wantRows("before the rename", openVehicleEpisodes, 1)
+
+			cfg.UpdateConfig([]models.ObaServer{after})
+			app.OnConfigUpdated(ctx, []models.ObaServer{after})
+			wantRows("after the rename", openStopEpisodes, 1)
+			wantRows("after the rename", openVehicleEpisodes, 1)
+
+			// The next tick continues the same episodes, and a new problem is
+			// filed under the same server, which takes the new name.
+			record(after, start.Add(time.Minute), "s1", "s2")
+			wantRows("after the next tick", stopEpisodes, 2)
+			wantRows("after the next tick", openStopEpisodes, 2)
+			wantRows("after the next tick", vehicleEpisodes, 1)
+			wantRows("after the next tick", openVehicleEpisodes, 1)
+			wantRows("after the next tick", `SELECT count(*) FROM onebusaway_server`, 1)
+			wantRows("after the next tick", `SELECT count(*) FROM onebusaway_server WHERE display_name = 'new'`, 1)
+		})
+	}
 }
