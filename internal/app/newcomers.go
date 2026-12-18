@@ -9,7 +9,7 @@ import (
 )
 
 // KnownServerSet is Watchdog's memory of the configurations it has seen. It
-// holds two of them, because the two questions a refresh asks need different
+// holds two spans of them, because the questions a refresh asks need different
 // spans of history:
 //
 //   - keys and staticFeeds: the identities and static-feed configuration of
@@ -19,16 +19,28 @@ import (
 //     never forgotten. That is what makes "which series must not be on
 //     /metrics?" answerable on *every* refresh rather than only on the one
 //     that happened to see a store key disappear — see DepartedURLs.
+//   - everConfiguredNames: every server_name and agency_name each entry has
+//     had, accumulated the same way. Names are Prometheus labels but not part
+//     of an entry's identity, so this is what tells which series a rename left
+//     behind — see RetiredNames.
 //
 // It is written from the --config-url refresh goroutine while the collection
 // goroutine reads the stores, so it is mutex-guarded like the other shared
 // stores.
 type KnownServerSet struct {
-	mu                 sync.RWMutex
-	keys               map[string]bool
-	staticFeeds        map[string][]string
-	staticNames        map[string]string
-	everConfiguredURLs map[string]bool
+	mu                  sync.RWMutex
+	keys                map[string]bool
+	staticFeeds         map[string][]string
+	staticNames         map[string]string
+	everConfiguredURLs  map[string]bool
+	everConfiguredNames map[string]map[entryNames]bool
+}
+
+// entryNames is the pair of display names one config entry carries. Both are
+// metric labels; neither is part of the entry's ServerKey.
+type entryNames struct {
+	serverName string
+	agencyName string
 }
 
 // NewKnownServerSet creates a set seeded with the given servers. Seeding it
@@ -38,10 +50,11 @@ type KnownServerSet struct {
 // and dropped before Watchdog ever recorded a config of its own.
 func NewKnownServerSet(servers []models.ObaServer) *KnownServerSet {
 	set := &KnownServerSet{
-		keys:               make(map[string]bool, len(servers)),
-		staticFeeds:        make(map[string][]string, len(servers)),
-		staticNames:        make(map[string]string, len(servers)),
-		everConfiguredURLs: make(map[string]bool, len(servers)),
+		keys:                make(map[string]bool, len(servers)),
+		staticFeeds:         make(map[string][]string, len(servers)),
+		staticNames:         make(map[string]string, len(servers)),
+		everConfiguredURLs:  make(map[string]bool, len(servers)),
+		everConfiguredNames: make(map[string]map[entryNames]bool, len(servers)),
 	}
 	set.Diff(servers)
 	return set
@@ -52,7 +65,7 @@ func NewKnownServerSet(servers []models.ObaServer) *KnownServerSet {
 // identities given here. An entry repeated within one config is reported at
 // most once.
 //
-// It also folds this configuration's base URLs into the accumulating
+// It also folds this configuration's base URLs and names into the accumulating
 // ever-configured memory, so recording a configuration by either entry point
 // leaves the set complete.
 func (s *KnownServerSet) Diff(servers []models.ObaServer) []models.ObaServer {
@@ -60,6 +73,7 @@ func (s *KnownServerSet) Diff(servers []models.ObaServer) []models.ObaServer {
 	defer s.mu.Unlock()
 
 	s.rememberURLs(servers)
+	s.rememberNames(servers)
 
 	current := make(map[string]bool, len(servers))
 	currentStaticFeeds := make(map[string][]string, len(servers))
@@ -102,6 +116,11 @@ func (s *KnownServerSet) Diff(servers []models.ObaServer) []models.ObaServer {
 // one is exactly what re-opens the race — so the set grows only when an
 // operator configures a base URL that has never been configured before, and
 // is bounded in practice by the size of the deployment's server roster.
+//
+// TODO: if long-lived processes ever make this memory matter, add a cleanup
+// method that forgets URLs absent from the config for a long time. That needs
+// a last-configured time per URL, and the cutoff must be far longer than a
+// collection tick so an in-flight tick cannot re-create a forgotten series.
 func (s *KnownServerSet) DepartedURLs(servers []models.ObaServer) []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -133,6 +152,116 @@ func (s *KnownServerSet) rememberURLs(servers []models.ObaServer) {
 			s.everConfiguredURLs[serverURL] = true
 		}
 	}
+}
+
+// rememberNames adds each entry's names to the accumulating memory. The caller
+// must hold s.mu.
+func (s *KnownServerSet) rememberNames(servers []models.ObaServer) {
+	for _, server := range servers {
+		key := server.ServerKey()
+		if s.everConfiguredNames[key] == nil {
+			s.everConfiguredNames[key] = make(map[entryNames]bool)
+		}
+		s.everConfiguredNames[key][entryNames{server.ServerName, server.AgencyName}] = true
+	}
+}
+
+// retiredNames lists the names that configured base URLs no longer use, split
+// by how much of the server's series each one covers.
+type retiredNames struct {
+	// servers are server names no entry on the base URL uses any more.
+	servers []retiredServerName
+	// entries are server names one entry gave up while another entry on the
+	// same base URL still uses them, so only that entry's own series are old.
+	entries []retiredEntryName
+	// agencies are agency names an agency-scoped entry gave up.
+	agencies []retiredAgencyName
+}
+
+type retiredServerName struct {
+	serverURL  string
+	serverName string
+}
+
+type retiredEntryName struct {
+	server     models.ObaServer // the entry as configured now
+	serverName string
+}
+
+type retiredAgencyName struct {
+	serverURL  string
+	agencyID   string
+	agencyName string
+}
+
+// RetiredNames records the names in the given configuration and returns every
+// name it has replaced on a base URL that is still configured. Base URLs that
+// left the configuration are DepartedURLs' concern, and agencies that left are
+// retired by their removed store keys.
+//
+// Like DepartedURLs it answers from an accumulating memory on every refresh,
+// because a collection tick already running when a rename lands can write the
+// old name again after its series were deleted. A name that comes back into
+// use is no longer reported. Memory is bounded by the distinct names each
+// entry is ever given.
+func (s *KnownServerSet) RetiredNames(servers []models.ObaServer) retiredNames {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.rememberNames(servers)
+
+	namesOnURL := make(map[string]map[string]bool)
+	entries := make(map[string][]models.ObaServer, len(servers))
+	for _, server := range servers {
+		serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
+		if namesOnURL[serverURL] == nil {
+			namesOnURL[serverURL] = make(map[string]bool)
+		}
+		namesOnURL[serverURL][server.ServerName] = true
+		entries[server.ServerKey()] = append(entries[server.ServerKey()], server)
+	}
+
+	serverNames := make(map[retiredServerName]bool)
+	var retired retiredNames
+	for key, names := range s.everConfiguredNames {
+		serverURL, agencyID, ok := models.ParseServerKey(key)
+		if !ok || namesOnURL[serverURL] == nil {
+			continue
+		}
+		configured := entries[key]
+		oldServerNames := make(map[string]bool)
+		oldAgencyNames := make(map[string]bool)
+		for name := range names {
+			if !namesOnURL[serverURL][name.serverName] {
+				serverNames[retiredServerName{serverURL, name.serverName}] = true
+			} else if !slices.ContainsFunc(configured, func(server models.ObaServer) bool {
+				return server.ServerName == name.serverName
+			}) {
+				oldServerNames[name.serverName] = true
+			}
+			if !slices.ContainsFunc(configured, func(server models.ObaServer) bool {
+				return server.AgencyName == name.agencyName
+			}) {
+				oldAgencyNames[name.agencyName] = true
+			}
+		}
+		if len(configured) == 0 {
+			continue
+		}
+		for name := range oldServerNames {
+			retired.entries = append(retired.entries, retiredEntryName{configured[0], name})
+		}
+		if agencyID == "" {
+			continue
+		}
+		for name := range oldAgencyNames {
+			retired.agencies = append(retired.agencies, retiredAgencyName{serverURL, agencyID, name})
+		}
+	}
+	for name := range serverNames {
+		retired.servers = append(retired.servers, name)
+	}
+	return retired
 }
 
 // NewlyAddedServers returns the entries of a freshly loaded configuration that

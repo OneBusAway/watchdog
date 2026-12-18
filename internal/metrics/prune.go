@@ -96,6 +96,45 @@ func DeleteSeriesForServerScope(serverURL string) int {
 	return deleted
 }
 
+// DeleteSeriesForServerName retires every series filed under a server_name that
+// no entry on the base URL uses any more. The server itself is still
+// configured and keeps reporting under its new name.
+func DeleteSeriesForServerName(serverName, serverURL string) int {
+	return deleteMatching(prometheus.Labels{"server_name": serverName, "server_url": serverURL})
+}
+
+// DeleteServerScopeSeriesForName is DeleteSeriesForServerScope limited to one
+// server_name: a server-scoped entry was renamed while an agency-scoped entry
+// on the same base URL still uses its old name.
+func DeleteServerScopeSeriesForName(serverName, serverURL string) int {
+	labels := prometheus.Labels{"server_name": serverName, "server_url": serverURL}
+	deleted := deleteMatching(prometheus.Labels{"server_name": serverName, "server_url": serverURL, "agency_id": ""})
+	deleted += GtfsRtUnattributedVehicles.DeletePartialMatch(labels)
+	deleted += GtfsRtUnattributedVehiclesByReason.DeletePartialMatch(labels)
+	return deleted
+}
+
+// DeleteSeriesForAgencyName retires the series an agency-scoped entry wrote
+// under an agency_name its configuration no longer uses.
+//
+// The vectors skipped here take agency_name from the static feed's agency.txt,
+// which may still use the name the configuration dropped. They are written only
+// when a bundle is published, so a deletion would not be repaired on the next
+// tick, and each is already replaced by its own writer.
+func DeleteSeriesForAgencyName(serverURL, agencyID, agencyName string) int {
+	labels := prometheus.Labels{"server_url": serverURL, "agency_id": agencyID, "agency_name": agencyName}
+	deleted := 0
+	for _, vec := range trackedVectors {
+		switch vec {
+		case vectorDeleter(AgenciesTrackedInfo), vectorDeleter(GtfsStaticFeedAgencyMappingInfo),
+			vectorDeleter(GtfsStaticStopsCount), vectorDeleter(GtfsStaticRoutesCount):
+			continue
+		}
+		deleted += vec.DeletePartialMatch(labels)
+	}
+	return deleted
+}
+
 func deleteMatching(labels prometheus.Labels) int {
 	deleted := 0
 	for _, vec := range trackedVectors {
