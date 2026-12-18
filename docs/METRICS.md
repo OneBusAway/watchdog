@@ -52,6 +52,8 @@ Recording history never stops collection: a failed write is logged, reported to 
 | ---------------- | ----- | ------------------------- | ------------- | ------------------------------------------------------------------ |
 | `oba_api_status` | Gauge | `server_name`, `server_url` | boolean (0/1) | Status of the OneBusAway API Server (0 = not working, 1 = working). One series per server: the ping targets `/api/where/current-time.json`, which takes no agency parameter, so this metric carries no `agency_id` and `server_url` is the bare sanitized base URL — the same value every per-agency metric uses, so the two join. |
 
+Changing an entry's `server_name` or `agency_name` in a `--config-url` configuration starts new series under the new name and retires the old ones on the next refresh. Counters restart from zero, so sum `rate()` or `increase()` without the name label to span a rename.
+
 **Interpretation Guide:**  
 - **Normal:** Always `1` (working).  
 - **Investigate if:** Any server drops to `0` for more than 1–2 scrape intervals.  
