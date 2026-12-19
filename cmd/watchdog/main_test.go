@@ -76,6 +76,7 @@ func TestStartupValidationRejectsInvalidHistoryRetentionDays(t *testing.T) {
 	}{
 		{name: "zero", value: "0", exitCode: 1, wantMsg: "--history-retention-days must be greater than zero"},
 		{name: "negative", value: "-1", exitCode: 1, wantMsg: "--history-retention-days must be greater than zero"},
+		{name: "overflow", value: "106752", exitCode: 1, wantMsg: "--history-retention-days must be at most 106751"},
 		{name: "non-integer", value: "abc", exitCode: 2, wantMsg: `invalid value "abc" for flag -history-retention-days`},
 	}
 

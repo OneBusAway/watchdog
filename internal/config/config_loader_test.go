@@ -337,24 +337,24 @@ func TestValidateHistoryRetentionDays(t *testing.T) {
 	tests := []struct {
 		days        int
 		expectError bool
+		wantMsg     string
 	}{
 		{days: 1, expectError: false},
 		{days: 90, expectError: false},
 		{days: 180, expectError: false},
-		{days: 0, expectError: true},
-		{days: -1, expectError: true},
-		{days: -90, expectError: true},
+		{days: MaxHistoryRetentionDays, expectError: false},
+		{days: 0, expectError: true, wantMsg: "--history-retention-days must be greater than zero"},
+		{days: -1, expectError: true, wantMsg: "--history-retention-days must be greater than zero"},
+		{days: -90, expectError: true, wantMsg: "--history-retention-days must be greater than zero"},
+		{days: MaxHistoryRetentionDays + 1, expectError: true, wantMsg: "--history-retention-days must be at most 106751"},
 	}
 	for _, tt := range tests {
 		err := ValidateHistoryRetentionDays(tt.days)
 		if (err != nil) != tt.expectError {
 			t.Errorf("ValidateHistoryRetentionDays(%d) error = %v, expectError = %v", tt.days, err, tt.expectError)
 		}
-		if tt.expectError && err != nil {
-			expected := "--history-retention-days must be greater than zero"
-			if !strings.Contains(err.Error(), expected) {
-				t.Errorf("ValidateHistoryRetentionDays(%d) error = %q, expected substring %q", tt.days, err.Error(), expected)
-			}
+		if tt.expectError && err != nil && !strings.Contains(err.Error(), tt.wantMsg) {
+			t.Errorf("ValidateHistoryRetentionDays(%d) error = %q, expected substring %q", tt.days, err.Error(), tt.wantMsg)
 		}
 	}
 }
