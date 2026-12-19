@@ -333,6 +333,32 @@ func TestValidateFetchInterval(t *testing.T) {
 	}
 }
 
+func TestValidateHistoryRetentionDays(t *testing.T) {
+	tests := []struct {
+		days        int
+		expectError bool
+	}{
+		{days: 1, expectError: false},
+		{days: 90, expectError: false},
+		{days: 180, expectError: false},
+		{days: 0, expectError: true},
+		{days: -1, expectError: true},
+		{days: -90, expectError: true},
+	}
+	for _, tt := range tests {
+		err := ValidateHistoryRetentionDays(tt.days)
+		if (err != nil) != tt.expectError {
+			t.Errorf("ValidateHistoryRetentionDays(%d) error = %v, expectError = %v", tt.days, err, tt.expectError)
+		}
+		if tt.expectError && err != nil {
+			expected := "--history-retention-days must be greater than zero"
+			if !strings.Contains(err.Error(), expected) {
+				t.Errorf("ValidateHistoryRetentionDays(%d) error = %q, expected substring %q", tt.days, err.Error(), expected)
+			}
+		}
+	}
+}
+
 func TestRefreshConfig(t *testing.T) {
 	obaServer := models.NewObaServer(
 		"Test Server",

@@ -40,6 +40,16 @@ func ValidateFetchInterval(fetchInterval int) error {
 	return nil
 }
 
+const DefaultHistoryRetentionDays = 90
+
+// ValidateHistoryRetentionDays ensures that --history-retention-days is a positive whole number of days.
+func ValidateHistoryRetentionDays(days int) error {
+	if days <= 0 {
+		return fmt.Errorf("--history-retention-days must be greater than zero")
+	}
+	return nil
+}
+
 // refreshConfig periodically fetches configuration from a remote URL and updates
 // the application's list of OBA servers. It blocks until ctx is canceled --
 // callers run it with `go` (see cmd/watchdog/main.go); it spawns nothing itself.
