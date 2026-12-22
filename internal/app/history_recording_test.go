@@ -1217,3 +1217,94 @@ func TestFlushRemovedServerHistory_SharedToServerScopedRetriesFailedFlush(t *tes
 		t.Errorf("agency_removed episodes after retry = %d, want 1", got)
 	}
 }
+
+func TestOnStaticPublicationReconcileHistory_RetriesVehicleEpisodes(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	feedURL := "https://departed-vehicle-pub.example.org/vehicles.pb"
+	departed := models.ObaServer{
+		ObaBaseURL: "https://departed-vehicle-pub.example.org",
+		ServerName: "Departed",
+		AgencyID:   "d",
+		AgencyName: "Departed",
+		GtfsRTFeeds: []models.GtfsRTFeed{{
+			VehiclePositionURL: feedURL,
+		}},
+	}
+	const baseURL = "https://kept-pub.example.org"
+	kept := models.ObaServer{ObaBaseURL: baseURL, ServerName: "Kept"}
+
+	lat, lon := float32(0), float32(0)
+	at := time.Now().UTC().Add(-time.Minute)
+	sourceTime := at.Add(-10 * time.Second)
+	status := gtfsrt.VehiclePosition_IN_TRANSIT_TO
+	snapshot := &models.RealtimeData{
+		ObservationAt: at,
+		Vehicles: []models.RealtimeVehicle{{
+			FeedID: "0",
+			Vehicle: remoteGtfs.Vehicle{
+				ID:                &remoteGtfs.VehicleID{ID: "bus-pub-1"},
+				Position:          &remoteGtfs.Position{Latitude: &lat, Longitude: &lon},
+				Timestamp:         &sourceTime,
+				CurrentStatus:     &status,
+				Trip:              &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: "trip-pub-1", RouteID: "route-pub-1"}},
+				IsEntityInMessage: true,
+			},
+		}},
+		Feeds: []models.RealtimeFeed{{
+			FeedID:             "0",
+			FeedURL:            feedURL,
+			FullDataset:        true,
+			SourceKey:          models.FeedSourceKey(feedURL),
+			ReportedVehicleIDs: map[string]struct{}{"bus-pub-1": {}},
+		}},
+	}
+	boxes := geo.NewBoundingBoxStore()
+	boxes.Set(departed.ServerKey(), geo.BoundingBox{MinLat: 47, MaxLat: 48, MinLon: -123, MaxLon: -122})
+	history.NewHistoryService(pool, logger, "test", nil).RecordVehiclePositions(ctx, departed, snapshot, metrics.NewVehicleAttributor(departed, nil, nil), boxes, nil)
+
+	servers := []models.ObaServer{kept}
+	cfg := config.NewConfig(4000, "testing", servers)
+	app := New(ctx, cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+
+	// Inject a failure hook for vehicle reconciliation so startup leaves it pending.
+	app.reconcileVehicleEpisodesHook = func(_ context.Context, s []models.ObaServer) bool {
+		failed, cancel := context.WithCancel(ctx)
+		cancel()
+		return app.HistoryService.ReconcileOpenVehicleEpisodes(failed, s)
+	}
+	app.ReconcileHistoryAtStartup(ctx, servers)
+
+	const openVehicleEpisodes = `SELECT count(*) FROM vehicle_anomaly_episode WHERE closing_response_id IS NULL`
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 1 {
+		t.Fatalf("open vehicle episodes after failed startup pass = %d, want 1", got)
+	}
+	if !app.historyStartupPending {
+		t.Fatal("historyStartupPending = false after failed vehicle startup pass, want true")
+	}
+
+	// Prepare static data for the server-scoped entry.
+	app.GtfsService.StaticStore.Set(models.ServerKey(baseURL, "k"), &models.StaticData{})
+	app.GtfsService.RouteAgencyIndex.Replace(kept.ServerKey(), nil, nil, map[string]string{"k": "Agency k"})
+
+	// Publication occurs while the vehicle pass still fails: historyStartupPending must remain true.
+	app.GtfsService.VersionObserver(gtfs.StaticVersionPublication{Server: kept})
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 1 {
+		t.Errorf("open vehicle episodes while vehicle hook failing = %d, want 1", got)
+	}
+	if !app.historyStartupPending {
+		t.Error("historyStartupPending = false after publication with failing vehicle pass, want true")
+	}
+
+	// Clear the failure hook: next static publication retries vehicle reconciliation,
+	// closes the departed episode, and clears historyStartupPending.
+	app.reconcileVehicleEpisodesHook = nil
+	app.GtfsService.VersionObserver(gtfs.StaticVersionPublication{Server: kept})
+	if got := dbtest.ID(t, pool, openVehicleEpisodes); got != 0 {
+		t.Errorf("open vehicle episodes after successful publication pass = %d, want 0", got)
+	}
+	if app.historyStartupPending {
+		t.Error("historyStartupPending = true after successful publication pass, want false")
+	}
+}
