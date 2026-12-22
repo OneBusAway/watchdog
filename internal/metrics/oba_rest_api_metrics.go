@@ -44,6 +44,23 @@ type OBAMetrics struct {
 	} `json:"data"`
 }
 
+// ValidateAgencyCoverage checks the parts of an OBA metrics response that
+// must be present before its agency list can be used to retire agency state.
+// A non-nil empty AgencyIDs slice is valid; nil means the field was omitted or
+// explicitly set to null and must not be interpreted as an empty agency set.
+func (m *OBAMetrics) ValidateAgencyCoverage() error {
+	if m == nil {
+		return fmt.Errorf("OBA metrics response is nil")
+	}
+	if m.Code != http.StatusOK {
+		return fmt.Errorf("unexpected OBA metrics response code: %d", m.Code)
+	}
+	if m.Data.Entry.AgencyIDs == nil {
+		return fmt.Errorf("OBA metrics response is missing data.entry.agencyIDs")
+	}
+	return nil
+}
+
 // fetchObaAPIMetrics retrieves and records metrics from the OneBusAway metrics
 // API for a given agency on a given server and updates corresponding
 // Prometheus metrics.
@@ -187,6 +204,19 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 
 		prefetchedMetrics = &metrics
 		receivedAt = time.Now().UTC()
+	}
+
+	// Do not let an incomplete response flow into per-agency metrics or
+	// investigation history. In particular, a nil AgencyIDs slice is not the
+	// same as an explicitly empty agency list: only the latter is authoritative
+	// enough to indicate that no agencies are reported.
+	if err := prefetchedMetrics.ValidateAgencyCoverage(); err != nil {
+		err = fmt.Errorf("invalid metrics response from %s: %w", sanitizedURL, err)
+		reportUnlessCanceled(ctx, err, report.SentryReportOptions{
+			Tags:         map[string]string{"agency_id": agencyID, "agency_name": agencyName, "server_name": serverName},
+			ExtraContext: map[string]interface{}{"url": sanitizedURL},
+		})
+		return nil, time.Time{}, err
 	}
 
 	if fetchTime, ok := staticStore.GetFetchTime(serverKey); ok {
