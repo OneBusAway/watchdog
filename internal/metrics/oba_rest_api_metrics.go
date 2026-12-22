@@ -2,7 +2,6 @@ package metrics
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -173,8 +172,8 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 			return nil, time.Time{}, wrappedErr
 		}
 
-		var metrics OBAMetrics
-		if err := json.NewDecoder(resp.Body).Decode(&metrics); err != nil {
+		decoded, err := DecodeOBAMetricsResponse(resp)
+		if err != nil {
 			err = utils.SanitizeErrorURL(fmt.Errorf("failed to decode metrics from %s: %v", sanitizedURL, err), serverBaseUrl, apiKey)
 			reportUnlessCanceled(ctx, err, report.SentryReportOptions{
 				Tags: map[string]string{"agency_id": agencyID, "agency_name": agencyName, "server_name": serverName},
@@ -185,7 +184,7 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 			return nil, time.Time{}, err
 		}
 
-		prefetchedMetrics = &metrics
+		prefetchedMetrics = &decoded
 		receivedAt = time.Now().UTC()
 	}
 
