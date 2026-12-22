@@ -178,19 +178,45 @@ func retryableWriteError(err error) bool {
 
 // timeoutWriteError reports whether a retryable failure is the write running
 // out of time, as opposed to the database being unreachable. A connection
-// attempt that times out counts as unreachable.
+// attempt that times out counts as unreachable, whether pgconn reports it as
+// *pgconn.ConnectError or pgxpool hits the context deadline while dialing or
+// waiting for a free pool connection in Begin. A server-side statement_timeout
+// (SQLSTATE 57014) counts as a timeout, even if returned during Begin.
 func timeoutWriteError(err error) bool {
 	var connectErr *pgconn.ConnectError
 	if errors.As(err, &connectErr) {
 		return false
 	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "57014" {
+		return true
+	}
+	var beginErr *beginTxError
+	if errors.As(err, &beginErr) {
+		return false
+	}
 	return errors.Is(err, context.DeadlineExceeded) || pgconn.Timeout(err)
+}
+
+// beginTxError marks a failure from db.Begin so timeoutWriteError classifies
+// a deadline spent dialing or acquiring a pool connection as unreachable, while
+// still letting server-side SQLSTATE 57014 count as a timeout.
+type beginTxError struct {
+	err error
+}
+
+func (e *beginTxError) Error() string {
+	return "begin transaction: " + e.err.Error()
+}
+
+func (e *beginTxError) Unwrap() error {
+	return e.err
 }
 
 func runInTx(ctx context.Context, db txBeginner, fn func(*dbgen.Queries) error) error {
 	tx, err := db.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("begin transaction: %w", err)
+		return &beginTxError{err: err}
 	}
 	// Rollback after a successful Commit is a no-op. Use a short bounded timeout
 	// on a detached context so a non-responsive DB cannot hang past writeTimeout.
