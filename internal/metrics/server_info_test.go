@@ -55,3 +55,79 @@ func TestReportServerInfo(t *testing.T) {
 		t.Fatalf("legacy config emitted %d watchdog_server_info series, want none", len(got))
 	}
 }
+
+func TestReportServerInfoSharedBaseURL(t *testing.T) {
+	service := &MetricsService{}
+	const sharedURL = "https://shared-identity.example.com"
+	t.Cleanup(func() {
+		WatchdogServerInfo.DeletePartialMatch(prometheus.Labels{"server_url": sharedURL})
+	})
+
+	completePrimary := models.ObaServer{
+		ServerName:   "Shared Transit A",
+		AgencyID:     "agency-a",
+		ObaBaseURL:   sharedURL,
+		ServiceSlug:  "shared-transit-api",
+		Environment:  "production",
+		Organization: "Shared Transit",
+	}
+	incompleteSibling := models.ObaServer{
+		ServerName: "Shared Transit B",
+		AgencyID:   "agency-b",
+		ObaBaseURL: sharedURL,
+	}
+	completeSecondary := models.ObaServer{
+		ServerName:   "Shared Transit C",
+		AgencyID:     "agency-c",
+		ObaBaseURL:   sharedURL,
+		ServiceSlug:  "shared-transit-alt",
+		Environment:  "staging",
+		Organization: "Other Org",
+	}
+
+	wantPrimary := map[string]string{
+		"server_url":   sharedURL,
+		"service_slug": "shared-transit-api",
+		"environment":  "production",
+		"organization": "Shared Transit",
+	}
+
+	// An incomplete sibling later in the slice must not wipe out the earlier
+	// entry's identity series for the same server_url.
+	service.ReportServerInfo([]models.ObaServer{completePrimary, incompleteSibling})
+	if got := seriesMatching(WatchdogServerInfo, map[string]string{"server_url": sharedURL}); len(got) != 1 {
+		t.Fatalf("got %d series after [complete, incomplete], want 1", len(got))
+	}
+	if !seriesExists(WatchdogServerInfo, prometheus.Labels(wantPrimary)) {
+		t.Fatal("expected primary identity series to survive trailing incomplete sibling")
+	}
+
+	// Emitting an identity series must not depend on slice ordering.
+	service.ReportServerInfo([]models.ObaServer{incompleteSibling, completePrimary})
+	if got := seriesMatching(WatchdogServerInfo, map[string]string{"server_url": sharedURL}); len(got) != 1 {
+		t.Fatalf("got %d series after [incomplete, complete], want 1", len(got))
+	}
+	if !seriesExists(WatchdogServerInfo, prometheus.Labels(wantPrimary)) {
+		t.Fatal("expected primary identity series when incomplete sibling precedes it")
+	}
+
+	// When multiple entries on the same URL carry complete metadata, keep the
+	// first complete entry deterministically rather than emitting duplicates.
+	service.ReportServerInfo([]models.ObaServer{completePrimary, completeSecondary})
+	if got := seriesMatching(WatchdogServerInfo, map[string]string{"server_url": sharedURL}); len(got) != 1 {
+		t.Fatalf("got %d series when two complete entries share URL, want 1", len(got))
+	}
+	if !seriesExists(WatchdogServerInfo, prometheus.Labels(wantPrimary)) {
+		t.Fatal("expected first complete entry to win across shared server_url")
+	}
+
+	// If all entries for the URL later drop their identity fields, retire it.
+	service.ReportServerInfo([]models.ObaServer{incompleteSibling, {
+		ServerName: "Shared Transit D",
+		AgencyID:   "agency-d",
+		ObaBaseURL: sharedURL,
+	}})
+	if got := seriesMatching(WatchdogServerInfo, map[string]string{"server_url": sharedURL}); len(got) != 0 {
+		t.Fatalf("got %d series after all siblings omit metadata, want 0", len(got))
+	}
+}
