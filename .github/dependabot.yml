@@ -1,0 +1,31 @@
+
+version: 2
+
+updates:
+  # Go module dependencies
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+
+  # Dockerfiles
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /tools/feedsim
+    schedule:
+      interval: weekly
+
+  # Docker Compose images
+  - package-ecosystem: docker-compose
+    directories:
+      - /
+      - /test/e2e
+    schedule:
+      interval: weekly
+
+  # GitHub Actions
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
