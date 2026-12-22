@@ -442,6 +442,7 @@ type rawTrip struct {
 	first     rawEndpoint
 	last      rawEndpoint
 	hasStops  bool
+	flexOnly  bool
 	frequency []scheduleWindow
 	sequences map[int]struct{}
 }
@@ -487,6 +488,9 @@ func compileRawSchedule(server models.ObaServer, feed rawScheduleFeed, retainTri
 		service := feed.services[trip.serviceID]
 		if service == nil {
 			return nil, fmt.Errorf("trip %q references unknown service %q", tripID, trip.serviceID)
+		}
+		if trip.flexOnly && !trip.hasStops {
+			continue
 		}
 		if !trip.hasStops || !trip.first.valid || !trip.last.valid {
 			return nil, fmt.Errorf("trip %q has missing or invalid first/last stop times", tripID)
@@ -962,6 +966,14 @@ func parseRawStopTimes(files map[string]csvTable, result *rawScheduleFeed) error
 			return fmt.Errorf("stop_times row references unknown trip %q", tripID)
 		}
 		stopID := cell(row, table.index["stop_id"])
+		if stopID == "" {
+			locIdx, hasLoc := table.index["location_id"]
+			grpIdx, hasGrp := table.index["location_group_id"]
+			if (hasLoc && cell(row, locIdx) != "") || (hasGrp && cell(row, grpIdx) != "") {
+				trip.flexOnly = true
+				return nil
+			}
+		}
 		if _, ok := result.stops[stopID]; !ok {
 			return fmt.Errorf("trip %q references unknown stop %q", tripID, stopID)
 		}
