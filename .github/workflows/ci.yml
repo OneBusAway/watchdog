@@ -43,13 +43,17 @@ jobs:
           # explicitly instead, keyed per job.
           cache: false
 
+      - name: Resolve Go version for cache key
+        id: go-cache
+        run: echo "version=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ github.job }}-${{ hashFiles('**/go.sum') }}
-          restore-keys: ${{ runner.os }}-go-${{ github.job }}-
+          key: ${{ runner.os }}-${{ runner.arch }}-go-${{ steps.go-cache.outputs.version }}-${{ github.job }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-go-${{ steps.go-cache.outputs.version }}-${{ github.job }}-
 
       - name: Check formatting
         run: make fmt-check
@@ -108,13 +112,17 @@ jobs:
           check-latest: true
           cache: false
 
+      - name: Resolve Go version for cache key
+        id: go-cache
+        run: echo "version=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ github.job }}-${{ hashFiles('**/go.sum') }}
-          restore-keys: ${{ runner.os }}-go-${{ github.job }}-
+          key: ${{ runner.os }}-${{ runner.arch }}-go-${{ steps.go-cache.outputs.version }}-${{ github.job }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-go-${{ steps.go-cache.outputs.version }}-${{ github.job }}-
 
       # Watchdog is one collection goroutine per tick over mutex-guarded stores
       # shared by every service, so -race is the only automated check that
@@ -146,13 +154,17 @@ jobs:
           check-latest: true
           cache: false
 
+      - name: Resolve Go version for cache key
+        id: go-cache
+        run: echo "version=$(go env GOVERSION)" >> "$GITHUB_OUTPUT"
+
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cache/go-build
             ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ github.job }}-${{ hashFiles('**/go.sum') }}
-          restore-keys: ${{ runner.os }}-go-${{ github.job }}-
+          key: ${{ runner.os }}-${{ runner.arch }}-go-${{ steps.go-cache.outputs.version }}-${{ github.job }}-${{ hashFiles('**/go.mod', '**/go.sum') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-go-${{ steps.go-cache.outputs.version }}-${{ github.job }}-
 
       # make e2e builds and starts the stack, waits until every container is
       # healthy, then runs the suite. It prints any check that passed only
