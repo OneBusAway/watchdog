@@ -227,6 +227,11 @@ func (ms *MetricsService) RetireInactiveVehicleAgency(server models.ObaServer) {
 	InvalidVehicleTimestampsGauge.WithLabelValues(labels...).Set(0)
 	AgencyActiveVehiclesGauge.DeleteLabelValues(labels...)
 	ObaVehiclesLastSuccessfulFetch.DeleteLabelValues(labels...)
+
+	// In server mode FetchObaAPIMetrics is not called for an agency OBA has
+	// stopped listing, so nothing else would ever clear the metrics.json
+	// series it wrote while the agency was still reported.
+	RetireDelistedAgencyAPIMetrics(server.ServerName, utils.SanitizeServerURL(server.ObaBaseURL), server.AgencyID)
 }
 
 // StaticBundleExpired reports whether the entry's retained static bundle no
