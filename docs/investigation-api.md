@@ -723,7 +723,7 @@ This section describes every endpoint listed in [Section 1](#1-supported-endpoin
 | E24 | `/v1/vehicle-anomaly-episodes` | Vehicle anomaly episodes. Filters below. | `vehicle_anomaly_episode_view` (D29) |
 | E25 | `/v1/vehicle-anomaly-episodes/{episode_id}` | One episode: type, rule version, `opened_at`, `closed_at`, `close_reason`, `previous_episode_count`, `previous_closed_at` (D28). | as E24 |
 | E26 | `/v1/vehicle-anomaly-episodes/{episode_id}/evidence` | Opening, meaningful-change and resolution evidence in time order, each with its `evidence_role`. A `meaningful_change` row exists only where the trip changed (D14). | `vehicle_anomaly_episode_evidence`, `vehicle_position_evidence` |
-| E27 | `/v1/vehicle-position-evidence/{evidence_id}` | One evidence record with every stored value. | `vehicle_position_evidence` |
+| E27 | `/v1/vehicle-position-evidence/{evidence_id}` | One evidence record with every stored value, except that `NaN` and `Infinity` are returned as `null`. A `null` speed can therefore also mean the feed sent an invalid value. | `vehicle_position_evidence` |
 | E28 | `/v1/vehicle-position-responses/{response_id}` | A stored feed response: `observed_at`, `source_header_time`, `incrementality`, `payload_sha256`. | `vehicle_position_response` |
 | E29 | `/v1/bounding-box-versions/{bounding_box_version_id}` | The four limits actually applied, with scope (server-wide or agency) and static version. | `bounding_box_version` |
 | E30 | `/v1/vehicle-anomaly-types` | Anomaly types: `stale_source_timestamp`, `invalid_coordinate`, `stopped_out_of_bounds`, `invalid_timestamp`. | `vehicle_anomaly_type` |

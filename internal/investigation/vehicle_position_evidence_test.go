@@ -241,6 +241,37 @@ func TestGetVehiclePositionEvidence_RawCoordinates(t *testing.T) {
 	}
 }
 
+// TestGetVehiclePositionEvidence_NonFiniteValuesAreNull stores NaN and Infinity,
+// which DOUBLE PRECISION accepts. They must encode as null, not fail the
+// response, and the validation reason must still be returned.
+func TestGetVehiclePositionEvidence_NonFiniteValuesAreNull(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	f := newEvidenceFixture(t, pool)
+	id := dbtest.ID(t, pool,
+		`INSERT INTO vehicle_position_evidence
+		 (vehicle_position_response_id, position_valid, position_validation_reason, latitude, longitude,
+		  reported_speed_mps, computed_speed_mps, speed_discrepancy_ratio)
+		 VALUES ($1, false, 'non_finite_coordinate', 'NaN'::float8, '-Infinity'::float8,
+		         'Infinity'::float8, 'NaN'::float8, 'NaN'::float8) RETURNING vehicle_position_evidence_id`,
+		f.responseID)
+	router := newVehiclePositionEvidenceRouter(t, pool)
+
+	rec := doGet(t, router, fmt.Sprintf("%s/%d", vehiclePositionEvidencePath, id), nil)
+	wantStatus(t, rec, http.StatusOK)
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode: %v; body %s", err, rec.Body)
+	}
+	for _, key := range []string{"latitude", "longitude", "reported_speed_mps", "computed_speed_mps", "speed_discrepancy_ratio"} {
+		if v, ok := body[key]; !ok || v != nil {
+			t.Errorf("%s = %v (present %t), want null", key, v, ok)
+		}
+	}
+	if body["position_validation_reason"] != "non_finite_coordinate" {
+		t.Errorf("position_validation_reason = %v, want non_finite_coordinate", body["position_validation_reason"])
+	}
+}
+
 // TestGetVehiclePositionEvidence_TripStartDateFormat checks trip_start_date is YYYY-MM-DD.
 func TestGetVehiclePositionEvidence_TripStartDateFormat(t *testing.T) {
 	pool := dbtest.NewMigratedPool(t)

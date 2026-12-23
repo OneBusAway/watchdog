@@ -1283,10 +1283,10 @@ func TestEpisodeEvidenceLoader(t *testing.T) {
 	}
 }
 
-// TestListVehicleAnomalyEpisodeEvidence_NonFiniteCoordinatesAreNull stores NaN and
+// TestListVehicleAnomalyEpisodeEvidence_NonFiniteValuesAreNull stores NaN and
 // Infinity, which DOUBLE PRECISION accepts. They must encode as null, not fail the
 // response, and the validation reason must still be returned.
-func TestListVehicleAnomalyEpisodeEvidence_NonFiniteCoordinatesAreNull(t *testing.T) {
+func TestListVehicleAnomalyEpisodeEvidence_NonFiniteValuesAreNull(t *testing.T) {
 	pool := dbtest.NewMigratedPool(t)
 	vc, _ := newEpisodeEvidenceVehicle(t, pool)
 	ep := vc.episode(t, "invalid_coordinate", episodesNow.Add(-time.Hour), time.Time{}, nil, nil)
@@ -1296,8 +1296,10 @@ func TestListVehicleAnomalyEpisodeEvidence_NonFiniteCoordinatesAreNull(t *testin
 		vc.endpointID, episodesNow.Add(-time.Hour))
 	evidenceID := dbtest.ID(t, pool,
 		`INSERT INTO vehicle_position_evidence
-		 (vehicle_position_response_id, vehicle_entity_id, position_valid, position_validation_reason, latitude, longitude)
-		 VALUES ($1, $2, false, 'non_finite_coordinate', 'NaN'::float8, 'Infinity'::float8) RETURNING vehicle_position_evidence_id`,
+		 (vehicle_position_response_id, vehicle_entity_id, position_valid, position_validation_reason, latitude, longitude,
+		  reported_speed_mps, computed_speed_mps, speed_discrepancy_ratio)
+		 VALUES ($1, $2, false, 'non_finite_coordinate', 'NaN'::float8, 'Infinity'::float8,
+		         'NaN'::float8, '-Infinity'::float8, 'Infinity'::float8) RETURNING vehicle_position_evidence_id`,
 		respID, vc.vehicleEntity)
 	if err := dbtest.Exec(pool,
 		`INSERT INTO vehicle_anomaly_episode_evidence (vehicle_anomaly_episode_id, vehicle_position_evidence_id, evidence_role)
@@ -1309,8 +1311,10 @@ func TestListVehicleAnomalyEpisodeEvidence_NonFiniteCoordinatesAreNull(t *testin
 	rec := doGet(t, router, episodeEvidencePath(ep), nil)
 	wantStatus(t, rec, http.StatusOK)
 	item := decodeEpisodeBody(t, rec)["items"].([]any)[0].(map[string]any)
-	if item["latitude"] != nil || item["longitude"] != nil {
-		t.Errorf("latitude = %v, longitude = %v, want both null", item["latitude"], item["longitude"])
+	for _, key := range []string{"latitude", "longitude", "reported_speed_mps", "computed_speed_mps", "speed_discrepancy_ratio"} {
+		if v, ok := item[key]; !ok || v != nil {
+			t.Errorf("%s = %v (present %t), want null", key, v, ok)
+		}
 	}
 	if item["position_validation_reason"] != "non_finite_coordinate" {
 		t.Errorf("position_validation_reason = %v, want non_finite_coordinate", item["position_validation_reason"])
