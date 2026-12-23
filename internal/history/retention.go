@@ -16,14 +16,15 @@ import (
 )
 
 // Retention follows D16 in docs/investigation-api.md: closed episodes are
-// deleted 90 days after closed_at, and open episodes of configured servers 90
-// days after their last observation. Episodes of a removed server or feed are
+// deleted after the configured retention period (default 90 days) past
+// closed_at, and open episodes of configured servers after the same period
+// past their last observation. Episodes of a removed server or feed are
 // closed when it leaves the configuration, so the closed rule covers them.
 // Rows nothing references any more are deleted afterwards.
 const (
-	retentionPeriod    = 90 * 24 * time.Hour
-	retentionBatchSize = 1000
-	retentionTxTimeout = time.Minute
+	defaultRetentionPeriod = 90 * 24 * time.Hour
+	retentionBatchSize     = 1000
+	retentionTxTimeout     = time.Minute
 )
 
 // retentionWindow is what one retention run deletes against.
@@ -53,13 +54,26 @@ func configuredServerURLs(servers []models.ObaServer) []string {
 	return configured
 }
 
-func newRetentionWindow(now time.Time, servers []models.ObaServer, batchSize int32) retentionWindow {
+func newRetentionWindow(now time.Time, servers []models.ObaServer, batchSize int32, period time.Duration) retentionWindow {
+	if period <= 0 {
+		period = defaultRetentionPeriod
+	}
 	return retentionWindow{
 		startedAt:  now,
-		cutoff:     now.Add(-retentionPeriod),
+		cutoff:     now.Add(-period),
 		configured: configuredServerURLs(servers),
 		batchSize:  batchSize,
 	}
+}
+
+// SetRetentionPeriod configures how long investigation history is kept.
+// Values <= 0 fall back to defaultRetentionPeriod.
+func (h *HistoryService) SetRetentionPeriod(period time.Duration) {
+	if period <= 0 {
+		h.retentionPeriod = defaultRetentionPeriod
+		return
+	}
+	h.retentionPeriod = period
 }
 
 // retentionCounts records the rows one run deleted per table, in the order
@@ -412,7 +426,7 @@ func (h *HistoryService) retainWith(ctx context.Context, servers []models.ObaSer
 	if ctx.Err() != nil {
 		return
 	}
-	window := newRetentionWindow(time.Now().UTC(), servers, retentionBatchSize)
+	window := newRetentionWindow(time.Now().UTC(), servers, retentionBatchSize, h.retentionPeriod)
 	window.refreshConfigured = refreshConfigured
 	window.logger = h.logger
 	if h.unmatched != nil {

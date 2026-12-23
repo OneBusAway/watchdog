@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -36,6 +37,25 @@ func ValidateConfigFlags(configFile, configURL *string) error {
 func ValidateFetchInterval(fetchInterval int) error {
 	if fetchInterval <= 0 {
 		return fmt.Errorf("--fetch-interval must be greater than zero")
+	}
+	return nil
+}
+
+const (
+	DefaultHistoryRetentionDays = 90
+	// MaxHistoryRetentionDays is the largest whole number of days representable
+	// as a time.Duration without overflowing int64 nanoseconds (106751 days).
+	MaxHistoryRetentionDays = int(math.MaxInt64 / int64(24*time.Hour))
+)
+
+// ValidateHistoryRetentionDays ensures that --history-retention-days is a positive
+// whole number of days that fits in a time.Duration.
+func ValidateHistoryRetentionDays(days int) error {
+	if days <= 0 {
+		return fmt.Errorf("--history-retention-days must be greater than zero")
+	}
+	if days > MaxHistoryRetentionDays {
+		return fmt.Errorf("--history-retention-days must be at most %d", MaxHistoryRetentionDays)
 	}
 	return nil
 }

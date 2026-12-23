@@ -183,7 +183,7 @@ func (f *retentionFixture) exists(table, column string, id int64) bool {
 
 func (f *retentionFixture) run(servers []models.ObaServer, batchSize int32) retentionCounts {
 	f.t.Helper()
-	counts, err := runRetention(context.Background(), f.pool, newRetentionWindow(retentionNow, servers, batchSize))
+	counts, err := runRetention(context.Background(), f.pool, newRetentionWindow(retentionNow, servers, batchSize, defaultRetentionPeriod))
 	if err != nil {
 		f.t.Fatalf("runRetention: %v", err)
 	}
@@ -628,7 +628,7 @@ func TestRetention_StaticVersionPublishedDuringCleanup(t *testing.T) {
 		published = f.staticVersion(server, daysAgo(1), true)
 		publishedBox = f.boundingBox(published, server)
 	}
-	if _, err := runRetention(context.Background(), db, newRetentionWindow(retentionNow, configuredServers, retentionBatchSize)); err != nil {
+	if _, err := runRetention(context.Background(), db, newRetentionWindow(retentionNow, configuredServers, retentionBatchSize, defaultRetentionPeriod)); err != nil {
 		t.Fatalf("runRetention: %v", err)
 	}
 
@@ -694,7 +694,7 @@ func TestRetention_InvalidatesInMemoryOpenEpisodes(t *testing.T) {
 	vehicleEntry.open[vehicleEpisodeKey{vehicleID: "bus-91", anomaly: anomalyStaleSourceTimestamp}] = &openVehicleEpisode{episodeID: expiredVehicle}
 	vehicleEntry.open[vehicleEpisodeKey{vehicleID: "bus-89", anomaly: anomalyStaleSourceTimestamp}] = &openVehicleEpisode{episodeID: keptVehicle}
 
-	window := newRetentionWindow(retentionNow, configuredServers, retentionBatchSize)
+	window := newRetentionWindow(retentionNow, configuredServers, retentionBatchSize, defaultRetentionPeriod)
 	window.onDeleteStops = stops.dropStopEpisodes
 	window.onDeleteVehicles = vehicles.dropEpisodes
 
@@ -751,7 +751,7 @@ func TestRetention_ReReadsConfiguredServersBeforeStaticStep(t *testing.T) {
 	reusedVersion := f.staticVersion(reAddedServer, daysAgo(30), true)
 	reusedBox := f.boundingBox(reusedVersion, reAddedServer)
 
-	window := newRetentionWindow(retentionNow, configuredServers, retentionBatchSize)
+	window := newRetentionWindow(retentionNow, configuredServers, retentionBatchSize, defaultRetentionPeriod)
 	window.refreshConfigured = func() []string {
 		return configuredServerURLs([]models.ObaServer{
 			{ServerName: "configured", ObaBaseURL: configuredBaseURL},
@@ -823,5 +823,56 @@ func TestRetention_KeepsNewestDistinctHashVersionForReplacedLookup(t *testing.T)
 		GtfsStaticFeeds: []string{src2URL},
 	}, strings.Repeat("d", 64)); got != strings.Repeat("c", 64) {
 		t.Errorf("src2 ReplacedStaticHash = %q, want %q", got, strings.Repeat("c", 64))
+	}
+}
+
+func TestRetention_CustomPeriod(t *testing.T) {
+	f := newRetentionFixture(t)
+	server := f.server(configuredBaseURL)
+	agency := f.agency(server, "1")
+	endpoint := f.endpoint(server, "https://configured.example.com/vehicles")
+
+	// Closed episodes (rule 1): 31 days ago deleted, 29 days ago kept.
+	expiredClosedStop := f.stopEpisode(agency, "stop-closed-31", daysAgo(40), ptr(daysAgo(31)), daysAgo(31))
+	keptClosedStop := f.stopEpisode(agency, "stop-closed-29", daysAgo(40), ptr(daysAgo(29)), daysAgo(29))
+	expiredClosedTrip := f.tripEpisode(agency, "trip-closed-31", daysAgo(40), ptr(daysAgo(31)), daysAgo(31))
+	keptClosedTrip := f.tripEpisode(agency, "trip-closed-29", daysAgo(40), ptr(daysAgo(29)), daysAgo(29))
+	expiredClosedVehicle := f.vehicleEpisode(endpoint, "bus-closed-31", daysAgo(40), ptr(daysAgo(31)), daysAgo(35))
+	keptClosedVehicle := f.vehicleEpisode(endpoint, "bus-closed-29", daysAgo(40), ptr(daysAgo(29)), daysAgo(35))
+
+	// Open episodes of a configured server (rule 2): 31 days ago deleted, 29 days ago kept.
+	expiredOpenStop := f.stopEpisode(agency, "stop-open-31", daysAgo(50), nil, daysAgo(31))
+	keptOpenStop := f.stopEpisode(agency, "stop-open-29", daysAgo(50), nil, daysAgo(29))
+	expiredOpenTrip := f.tripEpisode(agency, "trip-open-31", daysAgo(50), nil, daysAgo(31))
+	keptOpenTrip := f.tripEpisode(agency, "trip-open-29", daysAgo(50), nil, daysAgo(29))
+	expiredOpenVehicle := f.vehicleEpisode(endpoint, "bus-open-31", daysAgo(31), nil)
+	keptOpenVehicle := f.vehicleEpisode(endpoint, "bus-open-29", daysAgo(29), nil)
+
+	customPeriod := 30 * 24 * time.Hour
+	if _, err := runRetention(context.Background(), f.pool, newRetentionWindow(retentionNow, configuredServers, retentionBatchSize, customPeriod)); err != nil {
+		t.Fatalf("runRetention: %v", err)
+	}
+
+	for _, c := range []struct {
+		name, table, column string
+		id                  int64
+		want                bool
+	}{
+		{"closed stop 31d", "unmatched_stop_episode", "unmatched_stop_episode_id", expiredClosedStop, false},
+		{"closed stop 29d", "unmatched_stop_episode", "unmatched_stop_episode_id", keptClosedStop, true},
+		{"closed trip 31d", "unmatched_trip_episode", "unmatched_trip_episode_id", expiredClosedTrip, false},
+		{"closed trip 29d", "unmatched_trip_episode", "unmatched_trip_episode_id", keptClosedTrip, true},
+		{"closed vehicle 31d", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", expiredClosedVehicle, false},
+		{"closed vehicle 29d", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", keptClosedVehicle, true},
+		{"open stop 31d", "unmatched_stop_episode", "unmatched_stop_episode_id", expiredOpenStop, false},
+		{"open stop 29d", "unmatched_stop_episode", "unmatched_stop_episode_id", keptOpenStop, true},
+		{"open trip 31d", "unmatched_trip_episode", "unmatched_trip_episode_id", expiredOpenTrip, false},
+		{"open trip 29d", "unmatched_trip_episode", "unmatched_trip_episode_id", keptOpenTrip, true},
+		{"open vehicle 31d", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", expiredOpenVehicle, false},
+		{"open vehicle 29d", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", keptOpenVehicle, true},
+	} {
+		if got := f.exists(c.table, c.column, c.id); got != c.want {
+			t.Errorf("%s: exists = %v, want %v", c.name, got, c.want)
+		}
 	}
 }
