@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db/dbtest"
 )
 
 // values parses a raw query string such as "a=1&b=2".
@@ -170,6 +171,57 @@ func TestNotFuture(t *testing.T) {
 	notFuture("open_at", &future, now, &bad)
 	if want := (invalidParams{{Name: "open_at", Reason: "must not be in the future"}}); !reflect.DeepEqual(bad, want) {
 		t.Errorf("invalid = %+v, want %+v", bad, want)
+	}
+}
+
+func TestParamString_RejectsTextPostgresCannotStore(t *testing.T) {
+	for _, raw := range []string{"\x00", "stop\x00id", "\xff\xfe"} {
+		var bad invalidParams
+		v := url.Values{"stop_id": {raw}}
+
+		if got := paramString(v, "stop_id", &bad); got != nil {
+			t.Errorf("%q: got %q, want nil", raw, *got)
+		}
+		want := invalidParams{{Name: "stop_id", Reason: "must be valid UTF-8 with no NUL character"}}
+		if !reflect.DeepEqual(bad, want) {
+			t.Errorf("%q: invalid = %+v, want %+v", raw, bad, want)
+		}
+	}
+}
+
+// TestTextParams_NotServerErrors sends a NUL byte and invalid UTF-8 to text
+// query parameters and text path segments. PostgreSQL rejects both as text, so
+// before they were checked each request failed the query and returned 500.
+func TestTextParams_NotServerErrors(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	s, router := newTestService(t)
+	s.Pool = pool
+	auth := map[string]string{"Authorization": "Bearer " + testToken}
+
+	for _, bad := range []string{"%00", "a%00b", "%FF%FE"} {
+		queries := map[string]string{ // path?query → the parameter named in the 400
+			"/v1/reported-stops?agency_id=1&stop_id=" + bad:                                         "stop_id",
+			"/v1/reported-trips?agency_id=1&trip_id=" + bad:                                         "trip_id",
+			"/v1/vehicles?server_id=1&vehicle_id=" + bad:                                            "vehicle_id",
+			"/v1/unmatched-stop-episodes?scheme_version=" + bad:                                     "scheme_version",
+			"/v1/unmatched-trip-episodes?agency_id=1&route_id=" + bad:                               "route_id",
+			"/v1/vehicle-anomaly-episodes?server_id=1&vehicle_id=" + bad:                            "vehicle_id",
+			"/v1/unmatched-stop-clusters?server_id=1&at=2026-12-01T00:00:00Z&scheme_version=" + bad: "scheme_version",
+		}
+		for target, param := range queries {
+			t.Run(target, func(t *testing.T) {
+				wantInvalidParam(t, doGet(t, router, target, auth), param)
+			})
+		}
+		for _, target := range []string{
+			"/v1/vehicle-anomaly-types/" + bad,
+			"/v1/vehicle-anomaly-types/" + bad + "/rule-versions",
+			"/v1/cluster-schemes/" + bad,
+		} {
+			t.Run(target, func(t *testing.T) {
+				wantNotFound(t, doGet(t, router, target, auth))
+			})
+		}
 	}
 }
 
