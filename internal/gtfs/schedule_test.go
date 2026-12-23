@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"testing"
 	"time"
+
 	// The binary embeds tzdata in main; tests embed it too so legacy links
 	// like US/Pacific load on hosts without tzdata-legacy.
 	_ "time/tzdata"
@@ -127,6 +128,26 @@ func TestCompileSchedulesAcceptsSingleDigitHourTimes(t *testing.T) {
 	store, key := classifyStore(t, basicScheduleFiles("UTC", "8:00:00", "9:00:00"))
 	if available, active := store.Evaluate(key, utc(2026, 9, 9, 8, 30)); !available || !active {
 		t.Fatalf("trip from 8:00:00 to 9:00:00 should be active at 08:30: available=%t active=%t", available, active)
+	}
+}
+
+func TestCompileSchedulesSkipsFlexStopTimes(t *testing.T) {
+	files := basicScheduleFiles("UTC", "12:00:00", "13:00:00")
+	files["trips.txt"] += "R,WK,FLEX\n"
+	files["stop_times.txt"] = "trip_id,arrival_time,departure_time,stop_id,stop_sequence,location_id\n" +
+		"T,12:00:00,12:00:00,S1,1,\n" +
+		"T,13:00:00,13:00:00,S2,2,\n" +
+		"FLEX,,,,1,zone-A\n"
+
+	server := scheduleServer("A", "https://flex.zip")
+	snapshots, err := compileSchedules(server, downloadedStaticFeed{url: server.GtfsStaticFeeds[0], data: makeScheduleZip(t, files)})
+	if err != nil {
+		t.Fatalf("compile feed with Flex rows: %v", err)
+	}
+	store := NewScheduleStore()
+	store.Replace(server, snapshots)
+	if available, active := store.Evaluate(server.ServerKey(), time.Date(2026, 9, 9, 12, 30, 0, 0, time.UTC)); !available || !active {
+		t.Fatalf("fixed trip should stay active at 12:30: available=%t active=%t", available, active)
 	}
 }
 
