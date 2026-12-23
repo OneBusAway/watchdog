@@ -855,7 +855,8 @@
           "refId": "A",
           "datasource": {
             "name": "Prometheus"
-          }
+          },
+          "instant": true
         },
         {
           "expr": "sum(gtfs_static_agency_reported_by_oba{agency_id=~\"$agency_id\",server_url=~\"$server_url\"} and on (server_name, server_url) ((time() - max by (server_name, server_url) (oba_metrics_last_successful_fetch_timestamp_seconds{server_url=~\"$server_url\"})) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))) and on() ((time() - watchdog_collection_last_completed_timestamp_seconds) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))",
@@ -863,7 +864,8 @@
           "refId": "B",
           "datasource": {
             "name": "Prometheus"
-          }
+          },
+          "instant": true
         }
       ],
       "title": "4.3 Coverage Summary",
