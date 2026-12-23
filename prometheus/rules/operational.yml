@@ -17,6 +17,27 @@ groups:
           description: >-
             The OneBusAway API at {{ $labels.server_url }} has reported
             unavailable for 2m+ (oba_api_status={{ $value }}).
+      - alert: ObaMetricsStale
+        expr: |
+          (
+            (time() - oba_metrics_last_successful_fetch_timestamp_seconds)
+            > on() group_left watchdog:collection_freshness_window_seconds
+          )
+          and on()
+          (
+            (time() - watchdog_collection_last_completed_timestamp_seconds)
+            < on() group_left watchdog:collection_freshness_window_seconds
+          )
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "No current OBA metrics.json data for {{ $labels.agency_name }} ({{ $labels.agency_id }})"
+          description: >-
+            {{ $labels.server_url }} has not returned a metrics.json response listing
+            {{ $labels.agency_id }} for {{ $value | humanizeDuration }}: the request is failing,
+            or OBA no longer lists the agency. LowTripMatchRatio, LowStopMatchRatio
+            and FeedStale stay silent for it until the data is current again.
       - alert: GTFSBundleExpiringSoon
         expr: |
           (gtfs_bundle_days_until_latest_expiration < 3)

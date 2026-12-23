@@ -2,7 +2,18 @@ groups:
   - name: prediction-quality
     rules:
       - alert: LowTripMatchRatio
-        expr: oba_realtime_trip_match_ratio < 0.8
+        expr: |
+          (oba_realtime_trip_match_ratio < 0.8)
+          and on (agency_id, agency_name, server_name, server_url)
+          (
+            (time() - oba_metrics_last_successful_fetch_timestamp_seconds)
+            < on() group_left watchdog:collection_freshness_window_seconds
+          )
+          and on()
+          (
+            (time() - watchdog_collection_last_completed_timestamp_seconds)
+            < on() group_left watchdog:collection_freshness_window_seconds
+          )
         for: 10m
         labels:
           severity: warning
@@ -13,7 +24,18 @@ groups:
             is {{ $value }}, below the 0.8 floor for 10m+.
 
       - alert: LowStopMatchRatio
-        expr: oba_stop_match_ratio < 0.8
+        expr: |
+          (oba_stop_match_ratio < 0.8)
+          and on (agency_id, agency_name, server_name, server_url)
+          (
+            (time() - oba_metrics_last_successful_fetch_timestamp_seconds)
+            < on() group_left watchdog:collection_freshness_window_seconds
+          )
+          and on()
+          (
+            (time() - watchdog_collection_last_completed_timestamp_seconds)
+            < on() group_left watchdog:collection_freshness_window_seconds
+          )
         for: 10m
         labels:
           severity: warning

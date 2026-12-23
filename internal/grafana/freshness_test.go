@@ -96,6 +96,7 @@ func TestPanelFreshnessExpressions(t *testing.T) {
 	// remove it from the check. Ref IDs survive reordering within the panel.
 	required := []panelTarget{
 		{301, "A"}, {301, "B"}, {301, "C"}, {301, "F"}, {301, "G"}, {301, "H"}, {301, "I"},
+		{401, "A"}, {401, "B"}, {401, "C"}, {401, "D"}, {402, "A"}, {402, "B"}, {402, "C"}, {403, "A"}, {403, "B"},
 		{501, "A"}, {502, "A"}, {502, "B"}, {503, "A"}, {503, "B"}, {504, "A"},
 	}
 	for _, target := range required {
