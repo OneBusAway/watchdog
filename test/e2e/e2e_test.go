@@ -62,9 +62,17 @@ type Case struct {
 	// a case whose steps don't build on each other, such as api-basics,
 	// where each step checks another part of the API against the same
 	// phase, so one failure shouldn't hide whether the rest works.
-	IndependentSteps bool   `yaml:"independent_steps"`
-	Steps            []Step `yaml:"steps"`
-	file             string
+	IndependentSteps bool `yaml:"independent_steps"`
+	// RunsAlone runs the case's scenario on its own, before the scenarios
+	// that run in parallel. It is for a case with a phase that makes every
+	// collection cycle run into its deadline. Such a cycle doesn't advance the
+	// completed-collection gauge, and the gauge covers every server, so while
+	// the phase is active, the other cases couldn't see their own collections
+	// complete; see waitCompleted. #588 makes the wait per server, and then
+	// this is no longer needed.
+	RunsAlone bool   `yaml:"runs_alone"`
+	Steps     []Step `yaml:"steps"`
+	file      string
 }
 
 type Step struct {
@@ -79,7 +87,13 @@ type Step struct {
 	// as served, the same as a slow success, so without this a delay longer
 	// than Watchdog's timeout can't be told from one it waited out.
 	ClientGaveUp []string `yaml:"client_gave_up"`
-	Checks       []Check  `yaml:"checks"`
+	// SkipCompletedCollection runs the checks once Watchdog has fetched the
+	// phase, without waiting for a collection to complete after it; see
+	// waitCompleted. It is for a phase that makes every collection cycle run
+	// into its deadline, which never advances the gauge the wait reads. The
+	// case should say what shows Watchdog processed the phase instead.
+	SkipCompletedCollection bool    `yaml:"skip_completed_collection"`
+	Checks                  []Check `yaml:"checks"`
 }
 
 type Check struct {
@@ -151,11 +165,19 @@ func loadCases(t *testing.T) []*Case {
 // TestCases runs every case. Cases on different scenarios run in parallel;
 // cases that share a scenario run one after another, since they share its
 // phase.
+//
+// A scenario with a case that sets runs_alone runs on its own instead. Its
+// subtest doesn't call t.Parallel, so it runs to the end before any of the
+// parallel subtests start: those wait until TestCases itself returns.
 func TestCases(t *testing.T) {
 	waitReady(t)
 	byScenario := map[string][]*Case{}
+	alone := map[string]bool{}
 	for _, c := range loadCases(t) {
 		byScenario[c.Scenario] = append(byScenario[c.Scenario], c)
+		if c.RunsAlone {
+			alone[c.Scenario] = true
+		}
 	}
 	names := make([]string, 0, len(byScenario))
 	for n := range byScenario {
@@ -165,7 +187,9 @@ func TestCases(t *testing.T) {
 	for _, scenario := range names {
 		cases := byScenario[scenario]
 		t.Run(scenario, func(t *testing.T) {
-			t.Parallel()
+			if !alone[scenario] {
+				t.Parallel()
+			}
 			for _, c := range cases {
 				t.Run(c.file, func(t *testing.T) { runCase(t, c) })
 			}
@@ -263,9 +287,10 @@ func (r *runner) execute() {
 	for i, step := range r.c.Steps {
 		label := stepLabel(i, step)
 		// A step that switches phase waits until Watchdog has fetched the
-		// new phase's data before checking anything. Without this, a check
-		// could pass on the previous phase's data, and the case could move on
-		// before Watchdog ever saw the phase.
+		// new phase's data, then until it has completed a collection after
+		// that, before checking anything. Without this, a check could pass on
+		// the previous phase's data, and the case could move on before
+		// Watchdog ever saw the phase or processed it.
 		r.collection = "this step doesn't switch phase, so nothing waited for a collection"
 		r.activation = ""
 		collectWithin, err := parseCollectWithin(step)
@@ -290,7 +315,8 @@ func (r *runner) execute() {
 				break
 			}
 			r.activation = id
-			if !r.waitCollected(label, id, collectWithin) {
+			servedAt, ok := r.waitCollected(label, id, collectWithin)
+			if !ok {
 				if r.failStep(i, label+": every check, because Watchdog didn't fetch the phase") {
 					continue
 				}
@@ -298,6 +324,12 @@ func (r *runner) execute() {
 			}
 			if !r.checkGaveUp(label, id, step.ClientGaveUp) {
 				if r.failStep(i, label+": every check, because Watchdog didn't give up on the slow response") {
+					continue
+				}
+				break
+			}
+			if !step.SkipCompletedCollection && !r.waitCompleted(label, servedAt, defaultCompletedWithin) {
+				if r.failStep(i, label+": every check, because Watchdog didn't complete a collection after fetching the phase") {
 					continue
 				}
 				break
@@ -370,9 +402,15 @@ func (r *runner) checkGaveUp(label, id string, resources []string) bool {
 // on a step without phase is an error rather than being ignored: such a step
 // doesn't wait for a collection, so the value would have no effect, and the
 // case author most likely meant to put it on another step.
+//
+// It rejects client_gave_up and skip_completed_collection on such a step for
+// the same reason.
 func parseCollectWithin(step Step) (time.Duration, error) {
 	if step.Phase == "" && len(step.ClientGaveUp) > 0 {
 		return 0, fmt.Errorf("client_gave_up has no effect, because the step doesn't switch phase")
+	}
+	if step.Phase == "" && step.SkipCompletedCollection {
+		return 0, fmt.Errorf("skip_completed_collection has no effect, because the step doesn't switch phase")
 	}
 	if step.CollectWithin == "" {
 		return defaultCollectWithin, nil
@@ -418,7 +456,7 @@ func (r *runner) cleanUp() {
 			r.t.Errorf("the scenario may still be in a faulty phase for the next case:\n%s: %v", label, err)
 			return
 		}
-		if !r.waitCollected(label, id, timeout) {
+		if _, ok := r.waitCollected(label, id, timeout); !ok {
 			// Report it even for a pending case, since it can make the
 			// next case fail.
 			msg := r.fail[len(r.fail)-1]
@@ -619,9 +657,11 @@ func (r *runner) runCheck(step, name string, c Check) {
 	}
 
 	// When the processing timeout runs out, the check gets one extension of
-	// the same length, with the phase still active. There's no signal for
-	// when Watchdog has finished processing, so a fixed timeout can't tell a
-	// slow machine from a missing result. The extension lets a slow run pass,
+	// the same length, with the phase still active. A completed collection
+	// shows that Watchdog processed what it collected, but not work Watchdog
+	// does outside the collection cycle, such as downloading a static bundle,
+	// and a step can skip that wait. So a fixed timeout still can't always
+	// tell a slow machine from a missing result. The extension lets a slow run pass,
 	// and reporting the check as slow keeps a regression that makes Watchdog
 	// slower from hiding. Pending cases are expected to fail, so they don't
 	// get one.
@@ -1011,6 +1051,14 @@ const (
 	// never extended: a resource Watchdog hasn't fetched by then points at a
 	// problem with fetching, not at a slow machine.
 	defaultCollectWithin = 30 * time.Second
+	// defaultCompletedWithin is how long a step waits, once Watchdog has
+	// fetched the phase, for a collection that completed after the fetch; see
+	// waitCompleted. A cycle's deadline is twice the 5-second interval, so the
+	// cycle that fetched the phase ends within 10 seconds, and the next one
+	// starts within 5 seconds and ends within 10 more. Unlike the processing
+	// timeout, this doesn't depend on how fast the machine is, so it is never
+	// extended.
+	defaultCompletedWithin = 30 * time.Second
 	// defaultWithin is how long a check waits for Watchdog to process the
 	// data once collection is done. A check overrides it with within.
 	defaultWithin = 30 * time.Second
@@ -1033,15 +1081,34 @@ type collectionStatus struct {
 		Requests   int    `json:"requests"`
 		LastStatus int    `json:"last_status"`
 		LastError  string `json:"last_error"`
+		// LastAt is when feedsim finished answering the resource's latest
+		// request.
+		LastAt time.Time `json:"last_at"`
 	} `json:"resources"`
+}
+
+// servedAt is when feedsim served the last of the phase's required resources:
+// the latest LastAt among them. A resource fetched again since then only moves
+// it later, which makes waitCompleted wait for a later cycle, never an earlier
+// one.
+func servedAt(st collectionStatus) time.Time {
+	var at time.Time
+	for _, name := range st.Requires {
+		if t := st.Resources[name].LastAt; t.After(at) {
+			at = t
+		}
+	}
+	return at
 }
 
 // waitCollected waits until feedsim reports that Watchdog has been served
 // every resource the activation's phase requires. It long-polls feedsim's
 // requests status, so it learns about each request as soon as it is served
 // instead of asking on an interval. A served response proves Watchdog received
-// the data, not that it processed it; the checks that follow verify that.
-func (r *runner) waitCollected(step, id string, timeout time.Duration) bool {
+// the data, not that it processed it; waitCompleted waits for that.
+//
+// It returns when feedsim served the last required resource; see servedAt.
+func (r *runner) waitCollected(step, id string, timeout time.Duration) (time.Time, bool) {
 	start := time.Now()
 	deadline := start.Add(timeout)
 	label := step + " / collection"
@@ -1049,17 +1116,24 @@ func (r *runner) waitCollected(step, id string, timeout time.Duration) bool {
 	for {
 		st, ok := r.requestStatus(label, id, version, time.Until(deadline))
 		if !ok {
-			return false
+			return time.Time{}, false
 		}
 		if st.Complete {
 			took := time.Since(start).Round(100 * time.Millisecond)
 			r.collection = fmt.Sprintf("collection completed after %s (%s served)", took, strings.Join(st.Requires, ", "))
 			r.t.Logf("ok   %s  %s served after %s", label, strings.Join(st.Requires, ", "), took)
-			return true
+			at := servedAt(st)
+			if at.IsZero() {
+				// Every served resource has a time, so this only happens
+				// with a feedsim that doesn't report it. Now is later than
+				// any serve, so it is still safe, only slower.
+				at = time.Now()
+			}
+			return at, true
 		}
 		if time.Until(deadline) <= 0 {
 			r.fail = append(r.fail, collectionFailure(label, id, timeout, st))
-			return false
+			return time.Time{}, false
 		}
 		version = st.Version
 	}
