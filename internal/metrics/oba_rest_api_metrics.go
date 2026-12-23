@@ -248,6 +248,12 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 				"reported_agency_ids": entry.AgencyIDs,
 			},
 		})
+		// ValidateAgencyCoverage above has confirmed the response carries a
+		// real agency list, so this agency is genuinely omitted: the values from
+		// the last tick it was listed are stale rather than merely unrefreshed.
+		// Retire them instead of leaving them frozen on /metrics for alerts to
+		// keep reading.
+		RetireDelistedAgencyAPIMetrics(serverName, serverURL, agencyID)
 		return prefetchedMetrics, receivedAt, nil
 	}
 
