@@ -797,6 +797,13 @@ func (app *Application) probeReportedAgencies(ctx context.Context, server models
 	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
 		return nil, nil, time.Time{}, fmt.Errorf("decode /metrics.json: %w", err)
 	}
+	// A body without a usable agency list (an error envelope, a missing
+	// entry, null) decodes cleanly but would read as "no agency is covered"
+	// and retire every agency on the server. It means coverage is unknown, so
+	// fail the probe the same way a non-200 status does.
+	if !decoded.ReportsAgencyList() {
+		return nil, nil, time.Time{}, fmt.Errorf("/metrics.json response has no agency list (code %d)", decoded.Code)
+	}
 	receivedAt := time.Now().UTC()
 
 	out := make(map[string]bool, len(decoded.Data.Entry.AgencyIDs))

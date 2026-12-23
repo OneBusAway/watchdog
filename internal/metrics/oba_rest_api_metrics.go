@@ -44,6 +44,15 @@ type OBAMetrics struct {
 	} `json:"data"`
 }
 
+// ReportsAgencyList reports whether the response is a successful OBA envelope
+// that carries an agencyIDs list. Only such a response can say an agency is no
+// longer listed. An HTTP 200 whose body is an error envelope, lacks the entry,
+// or is null still decodes without error, but leaves AgencyIDs nil: coverage is
+// unknown, not empty. An explicit empty list is a real answer and counts.
+func (m *OBAMetrics) ReportsAgencyList() bool {
+	return m != nil && m.Code == http.StatusOK && m.Data.Entry.AgencyIDs != nil
+}
+
 // fetchObaAPIMetrics retrieves and records metrics from the OneBusAway metrics
 // API for a given agency on a given server and updates corresponding
 // Prometheus metrics.
@@ -217,11 +226,14 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 				"reported_agency_ids": entry.AgencyIDs,
 			},
 		})
-		// The response parsed and genuinely omits this agency, so the values
-		// from the last tick it was listed are stale rather than merely
-		// unrefreshed. Retire them instead of leaving them frozen on /metrics
-		// for alerts to keep reading.
-		RetireDelistedAgencyAPIMetrics(serverName, serverURL, agencyID)
+		// Retire only when the response carries an agency list that omits this
+		// agency: the values from the last tick it was listed are then stale
+		// rather than merely unrefreshed, and leaving them frozen on /metrics
+		// lets alerts keep reading them. A body without a usable list says
+		// nothing about the agency, so it keeps them.
+		if prefetchedMetrics.ReportsAgencyList() {
+			RetireDelistedAgencyAPIMetrics(serverName, serverURL, agencyID)
+		}
 		return prefetchedMetrics, receivedAt, nil
 	}
 

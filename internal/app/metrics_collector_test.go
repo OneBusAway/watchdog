@@ -865,3 +865,46 @@ func TestProbeReportedAgencies_RedirectDoesNotForwardAPIKey(t *testing.T) {
 		t.Fatalf("cross-origin URL query %q contains the API key", gotRawQuery)
 	}
 }
+
+// A 200 whose body has no usable agency list decodes cleanly, but reading it
+// as an empty set would retire every agency on the server. The probe must fail
+// instead, so the caller keeps the prior state as it does for a failed request.
+// An explicit empty list is a real answer and is returned as one.
+func TestProbeReportedAgencies_RequiresAgencyList(t *testing.T) {
+	for name, tc := range map[string]struct {
+		body    string
+		wantErr bool
+	}{
+		"null body":           {body: `null`, wantErr: true},
+		"error envelope":      {body: `{"code":500,"text":"failure"}`, wantErr: true},
+		"no entry":            {body: `{"code":200,"data":{}}`, wantErr: true},
+		"null agency IDs":     {body: `{"code":200,"data":{"entry":{"agencyIDs":null}}}`, wantErr: true},
+		"explicit empty list": {body: `{"code":200,"data":{"entry":{"agencyIDs":[]}}}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				// #nosec G104
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer ts.Close()
+
+			app := &Application{
+				MetricsService: &metrics.MetricsService{Client: &http.Client{Timeout: 5 * time.Second}},
+			}
+			reported, decoded, _, err := app.probeReportedAgencies(context.Background(), models.ObaServer{ObaBaseURL: ts.URL})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got reported=%v", reported)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("probe: %v", err)
+			}
+			if decoded == nil || len(reported) != 0 {
+				t.Fatalf("reported = %v, decoded nil = %v; want an empty set", reported, decoded == nil)
+			}
+		})
+	}
+}

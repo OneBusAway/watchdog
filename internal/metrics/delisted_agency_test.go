@@ -39,8 +39,13 @@ func seedDelistedAgencyGauges(labels map[string]string) {
 		"station_id": "station-1", "cluster_id": "cluster-1", "cluster_lat": "47.6", "cluster_lon": "-122.3",
 	})).Set(2)
 
-	ObaMetricsLastSuccessfulFetch.With(labels).Set(1_700_000_000)
+	ObaMetricsLastSuccessfulFetch.With(labels).Set(seededLastSuccessfulFetch)
 }
+
+// seededLastSuccessfulFetch is the timestamp the kept series must still hold:
+// retirement must neither refresh nor zero it, or its age stops meaning
+// anything.
+const seededLastSuccessfulFetch = 1_700_000_000
 
 // withLabels returns base extended with extra, leaving base untouched.
 func withLabels(base, extra map[string]string) map[string]string {
@@ -68,6 +73,11 @@ func assertKeptSeries(t *testing.T, labels map[string]string) {
 	for name, vec := range kept {
 		if got := len(seriesMatching(vec, labels)); got != 1 {
 			t.Errorf("%s: expected the series to be kept, found %d", name, got)
+		}
+	}
+	if series := seriesMatching(ObaMetricsLastSuccessfulFetch, labels); len(series) == 1 {
+		if got := series[0].GetGauge().GetValue(); got != seededLastSuccessfulFetch {
+			t.Errorf("oba_metrics_last_successful_fetch_timestamp_seconds: expected %d to be kept, got %v", seededLastSuccessfulFetch, got)
 		}
 	}
 }
@@ -156,6 +166,86 @@ func TestFetchObaAPIMetricsKeepsSeriesWhenRequestFails(t *testing.T) {
 			t.Errorf("%s: expected the series to survive a failed request, found %d", name, got)
 		}
 	}
+}
+
+// TestFetchObaAPIMetricsKeepsSeriesWithoutAgencyList covers an HTTP 200 whose
+// body decodes but carries no usable agency list. It says nothing about the
+// agency, so it must not be read as the agency having been delisted.
+func TestFetchObaAPIMetricsKeepsSeriesWithoutAgencyList(t *testing.T) {
+	for name, body := range map[string]string{
+		"null body":       `null`,
+		"error envelope":  `{"code":500,"text":"failure"}`,
+		"no entry":        `{"code":200,"data":{}}`,
+		"null agency IDs": `{"code":200,"data":{"entry":{"agencyIDs":null}}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			const (
+				agencyName = "No List Agency"
+				serverName = "test-server"
+			)
+			agencyID := "no-list-" + name
+
+			server := setupObaServer(t, body, http.StatusOK)
+			defer server.Close()
+
+			serverURL := utils.SanitizeServerURL(server.URL)
+			labels := map[string]string{
+				"agency_id": agencyID, "agency_name": agencyName,
+				"server_name": serverName, "server_url": serverURL,
+			}
+			seedDelistedAgencyGauges(labels)
+
+			_, _, _ = fetchObaAPIMetrics(
+				context.Background(), agencyID, agencyName, serverName, server.URL, "key",
+				&http.Client{Timeout: 10 * time.Second}, gtfs.NewStaticStore(),
+				slog.New(slog.NewTextHandler(io.Discard, nil)), NewUnmatchedStopTracker(), nil, time.Time{}, false,
+			)
+
+			for gauge, count := range delistedAgencyGauges {
+				if got := count(labels); got != 1 {
+					t.Errorf("%s: expected the series to survive a body without an agency list, found %d", gauge, got)
+				}
+			}
+			assertKeptSeries(t, labels)
+		})
+	}
+}
+
+// TestFetchObaAPIMetricsRetiresOnExplicitEmptyAgencyList checks that an
+// explicit empty list is still an answer: the server lists no agencies, so the
+// configured one is delisted.
+func TestFetchObaAPIMetricsRetiresOnExplicitEmptyAgencyList(t *testing.T) {
+	const (
+		agencyID   = "empty-list-agency"
+		agencyName = "Empty List Agency"
+		serverName = "test-server"
+	)
+
+	server := setupObaServer(t, `{"code":200,"data":{"entry":{"agencyIDs":[]}}}`, http.StatusOK)
+	defer server.Close()
+
+	serverURL := utils.SanitizeServerURL(server.URL)
+	labels := map[string]string{
+		"agency_id": agencyID, "agency_name": agencyName,
+		"server_name": serverName, "server_url": serverURL,
+	}
+	seedDelistedAgencyGauges(labels)
+
+	_, _, err := fetchObaAPIMetrics(
+		context.Background(), agencyID, agencyName, serverName, server.URL, "key",
+		&http.Client{Timeout: 10 * time.Second}, gtfs.NewStaticStore(),
+		slog.New(slog.NewTextHandler(io.Discard, nil)), NewUnmatchedStopTracker(), nil, time.Time{}, false,
+	)
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+
+	for gauge, count := range delistedAgencyGauges {
+		if got := count(labels); got != 0 {
+			t.Errorf("%s: expected the series to be retired, still found %d", gauge, got)
+		}
+	}
+	assertKeptSeries(t, labels)
 }
 
 // TestRetireInactiveVehicleAgencyRetiresAPIMetrics covers server mode, where
