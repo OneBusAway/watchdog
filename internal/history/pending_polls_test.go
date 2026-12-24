@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
@@ -293,7 +294,7 @@ func TestLastReported_FailedSaveRetriedNextPoll(t *testing.T) {
 // is recorded by RetryStaticVersion and becomes current.
 func TestStaticVersion_FailedWriteRetried(t *testing.T) {
 	pool := newMigratedPool(t)
-	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	down, cancel := context.WithCancel(ctx)
 	cancel()
 
@@ -318,7 +319,7 @@ func TestStaticVersion_FailedWriteRetried(t *testing.T) {
 // that commits makes the older failed one moot.
 func TestStaticVersion_NewerPublicationReplacesPending(t *testing.T) {
 	pool := newMigratedPool(t)
-	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	down, cancel := context.WithCancel(ctx)
 	cancel()
 	now := time.Now().UTC()
@@ -343,7 +344,7 @@ func TestStaticVersion_NewerPublicationReplacesPending(t *testing.T) {
 // refuses would fail on every tick, so it is not kept.
 func TestStaticVersion_RejectedWriteNotRetried(t *testing.T) {
 	pool := newMigratedPool(t)
-	h := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	// A latitude outside [-90, 90] fails the schema's CHECK constraint.
 	failing := testPublication("feed-v1", time.Now().UTC())
 	failing.BoundingBoxes[models.ServerKey(testServer.ObaBaseURL, "1")] = geo.BoundingBox{MinLat: 0, MaxLat: 123.4, MinLon: 0, MaxLon: 1}

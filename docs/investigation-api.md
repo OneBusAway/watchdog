@@ -519,7 +519,7 @@ The following cannot be established from the stored data. The API must not prese
 | `405 Method Not Allowed` | Any method other than `GET`, `HEAD`, `OPTIONS`. Includes `Allow`. |
 | `406 Not Acceptable` | The most specific `Accept` media range matching `application/json` (`application/json`, `application/*`, or `*/*`) has `q=0`, or no range matches (equally specific ranges resolve to the highest `q`). |
 | `500 Internal Server Error` | Unexpected failure; reported to Sentry. |
-| `503 Service Unavailable` | The investigation database is disabled or was unavailable at startup (`Application.InvestigationDB` is nil), or the request's queries exceeded the 5-second timeout (D4). |
+| `503 Service Unavailable` | The investigation database is disabled or not connected (yet, or after Watchdog stopped retrying), or the request's queries exceeded the 5-second timeout (D4). |
 
 ### Media types and errors
 

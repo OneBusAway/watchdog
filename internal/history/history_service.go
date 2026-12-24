@@ -13,10 +13,12 @@ package history
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/models"
@@ -26,13 +28,17 @@ import (
 // methods are thin wrappers over the package-private functions, which take
 // their dependencies as explicit parameters so tests can call them directly.
 type HistoryService struct {
-	// pool is nil when investigation storage is disabled. Every method
-	// returns straight away in that case.
-	pool     *pgxpool.Pool
-	logger   *slog.Logger
-	version  string
-	resolver *ServerNameResolver
-	static   *currentStatic
+	// pool is nil when investigation storage is disabled, and empty until
+	// the database connects. Read it through db().
+	pool *db.PoolRef
+	// abandonMu guards abandoned, and is held while a publication is kept for
+	// a database that has not connected, so none is kept after giving up.
+	abandonMu sync.Mutex
+	abandoned bool
+	logger    *slog.Logger
+	version   string
+	resolver  *ServerNameResolver
+	static    *currentStatic
 	// pendingStatic holds publications whose write failed, retried each
 	// tick by RetryStaticVersion.
 	pendingStatic *pendingStatic
@@ -76,7 +82,7 @@ type HistoryService struct {
 // be nil), the logger, the Watchdog build version, and configured servers for
 // canonical display name resolution. The version is recorded with history that
 // depends on how Watchdog parsed its input.
-func NewHistoryService(pool *pgxpool.Pool, logger *slog.Logger, version string, servers []models.ObaServer) *HistoryService {
+func NewHistoryService(pool *db.PoolRef, logger *slog.Logger, version string, servers []models.ObaServer) *HistoryService {
 	return &HistoryService{
 		pool:          pool,
 		shutdownCtx:   context.Background(),
@@ -90,6 +96,21 @@ func NewHistoryService(pool *pgxpool.Pool, logger *slog.Logger, version string, 
 		rules:         &vehicleRuleVersions{},
 		startedAt:     time.Now().UTC(),
 	}
+}
+
+// db returns the investigation pool, or nil while there is none. Every
+// method returns straight away in that case.
+func (h *HistoryService) db() *pgxpool.Pool {
+	return h.pool.Load()
+}
+
+// AbandonDatabase gives up on a database that has not connected and drops the
+// static publications kept for it.
+func (h *HistoryService) AbandonDatabase() {
+	h.abandonMu.Lock()
+	defer h.abandonMu.Unlock()
+	h.abandoned = true
+	h.pendingStatic.prune(nil)
 }
 
 // SetStaticStore sets the static GTFS store that stop metadata is read from.

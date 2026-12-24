@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 )
@@ -19,7 +20,7 @@ import (
 func newOBAMetricsRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	router := httprouter.New()
 	router.GET("/v1/oba-metrics-responses/:response_id", s.getOBAMetricsResponse)
 	router.HEAD("/v1/oba-metrics-responses/:response_id", s.getOBAMetricsResponse)
@@ -184,7 +185,7 @@ func TestOBAMetricsResponseLoader(t *testing.T) {
 	router := newOBAMetricsRouter(t, pool)
 
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	var loaded map[int64]any
 	err := s.read(context.Background(), func(ctx context.Context, q *dbgen.Queries) error {
 		var err error

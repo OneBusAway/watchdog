@@ -8,9 +8,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"watchdog.onebusaway.org/internal/backup"
 	"watchdog.onebusaway.org/internal/config"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/history"
@@ -40,10 +40,10 @@ type Application struct {
 	// BundleExpiry reports each entry's static bundle expiring and recovering once.
 	BundleExpiry *BundleExpiryReporter
 	// InvestigationDB is the PostgreSQL pool for durable investigation
-	// history, already migrated. It is nil when DATABASE_URL is unset or the
-	// database was unreachable at startup: PostgreSQL is optional, and every
-	// user must treat nil as "investigation storage disabled".
-	InvestigationDB *pgxpool.Pool
+	// history (ADR 0001). It is nil when DATABASE_URL is unset, and holds no
+	// pool until the database connects: PostgreSQL is optional, and every
+	// user must treat no pool as "investigation storage disabled".
+	InvestigationDB *db.PoolRef
 	// InvestigationService serves the read-only Investigation API over
 	// InvestigationDB. Routes registers its routes only when it is enabled,
 	// which is when INVESTIGATION_API_TOKEN is set.
@@ -56,10 +56,10 @@ type Application struct {
 	// and main.go starts it only when non-nil.
 	BackupService *backup.Service
 	// obaMetricsHistory records each successful OBA metrics response. It is
-	// HistoryService when InvestigationDB is set, and nil otherwise.
+	// HistoryService when InvestigationDB is non-nil, and nil otherwise.
 	obaMetricsHistory obaMetricsRecorder
 	// vehicleHistory records the vehicle anomalies of each realtime
-	// snapshot. It is HistoryService when InvestigationDB is set, and nil
+	// snapshot. It is HistoryService when InvestigationDB is non-nil, and nil
 	// otherwise.
 	vehicleHistory vehiclePositionRecorder
 	Logger         *slog.Logger
@@ -113,7 +113,7 @@ type Application struct {
 //
 // backupCfg configures the sidecar backup freshness check, from
 // backup.ConfigFromEnv. nil disables it.
-func New(ctx context.Context, cfg *config.Config, logger *slog.Logger, client *http.Client, version string, droppedStore *config.DroppedServersStore, investigationDB *pgxpool.Pool, investigationTokens []string, backupCfg *backup.Config) *Application {
+func New(ctx context.Context, cfg *config.Config, logger *slog.Logger, client *http.Client, version string, droppedStore *config.DroppedServersStore, investigationDB *db.PoolRef, investigationTokens []string, backupCfg *backup.Config) *Application {
 
 	staticStore := gtfs.NewStaticStore()
 	staticStore.SetConfiguredServers(cfg.GetServers())

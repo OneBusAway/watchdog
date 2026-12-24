@@ -7,6 +7,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/gtfs"
@@ -377,7 +378,7 @@ func TestPruneStaleServersPrunesHistoryStaticVersions(t *testing.T) {
 	gone := models.ObaServer{ServerName: "gone", AgencyID: "agency-b", AgencyName: "Gone", ObaBaseURL: "https://gone.example.com"}
 
 	app.GtfsService.StaticStore.SetConfiguredServers([]models.ObaServer{kept, gone})
-	app.HistoryService = history.NewHistoryService(pool, app.Logger, "test", []models.ObaServer{kept, gone})
+	app.HistoryService = history.NewHistoryService(db.NewPoolRef(pool), app.Logger, "test", []models.ObaServer{kept, gone})
 	app.HistoryService.SetStaticStore(app.GtfsService.StaticStore)
 
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)

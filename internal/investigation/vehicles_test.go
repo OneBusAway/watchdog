@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 )
@@ -25,7 +26,7 @@ import (
 func newVehiclesRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	router := httprouter.New()
 	router.GET("/v1/vehicles", s.listVehicles)
 	router.HEAD("/v1/vehicles", s.listVehicles)
@@ -261,7 +262,7 @@ func TestVehicleItems_Representation(t *testing.T) {
 func newVehicleEndpointRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	router := httprouter.New()
 	router.GET("/v1/vehicles", s.listVehicles)
 	router.GET("/v1/vehicles/:vehicle_entity_id", s.getVehicle)
@@ -312,7 +313,7 @@ func TestListVehicles_IncludeEndpoint(t *testing.T) {
 func newVehicleDetailRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	router := httprouter.New()
 	router.GET("/v1/vehicles/:vehicle_entity_id", s.getVehicle)
 	router.HEAD("/v1/vehicles/:vehicle_entity_id", s.getVehicle)
@@ -437,7 +438,7 @@ func TestGetVehicle_IncludeCacheControl(t *testing.T) {
 	id := insertVehicle(t, pool, endpointID, "8049")
 
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	// Replace the endpoint loader with a stub, so this test checks only the
 	// cache headers and not the endpoint's representation.
 	delete(s.loaders, kindEndpoint)
@@ -512,7 +513,7 @@ func TestVehicleLoader(t *testing.T) {
 	}
 
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	detail := newVehicleDetailRouter(t, pool)
 
 	// One query is structural rather than asserted here: loadVehicles makes a
@@ -554,7 +555,7 @@ func TestVehicleLoader(t *testing.T) {
 func newVehicleEpisodesRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	s.now = func() time.Time { return episodesNow }
 	router := httprouter.New()
 	router.GET("/v1/vehicles/:vehicle_entity_id/anomaly-episodes", s.listVehicleAnomalyEpisodesForVehicle)

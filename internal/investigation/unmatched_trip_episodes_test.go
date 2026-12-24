@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 )
@@ -25,7 +26,7 @@ var tripEpisodesNow = time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)
 func newTripEpisodesRouter(t *testing.T, pool *pgxpool.Pool, kinds ...resourceKind) (http.Handler, fakeLoaders) {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	calls := fakeLoaders{}
 	for _, kind := range kinds {
 		s.loaders[kind] = func(_ context.Context, _ *dbgen.Queries, ids []int64) (map[int64]any, error) {
@@ -302,7 +303,7 @@ func TestGetUnmatchedTripEpisode_NoIncludedKeyByDefault(t *testing.T) {
 func newTripStaticRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	s.now = func() time.Time { return episodesNow }
 	router := httprouter.New()
 	router.GET("/v1/unmatched-trip-episodes/:episode_id/static-contexts", s.listUnmatchedTripEpisodeStaticContexts)
@@ -500,7 +501,7 @@ func TestTripStaticContextsLoader(t *testing.T) {
 	router := newTripStaticRouter(t, pool)
 
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	var loaded map[int64]any
 	err := s.read(context.Background(), func(ctx context.Context, q *dbgen.Queries) error {
 		var err error
@@ -533,7 +534,7 @@ func TestGetUnmatchedTripEpisode_IncludeStaticContexts(t *testing.T) {
 	id := tr.episode(t, episodesNow.Add(-2*time.Hour), episodesNow.Add(-time.Hour))
 	tr.linkStatic(t, id, episodesNow.Add(-3*time.Hour), true)
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	s.now = func() time.Time { return episodesNow }
 	router := httprouter.New()
 	router.GET("/v1/unmatched-trip-episodes/:episode_id", s.getUnmatchedTripEpisode)
@@ -552,7 +553,7 @@ const tripEpisodesPath = "/v1/unmatched-trip-episodes"
 func newTripEpisodeListRouter(t *testing.T, pool *pgxpool.Pool, kinds ...resourceKind) (http.Handler, fakeLoaders) {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	s.now = func() time.Time { return tripEpisodesNow }
 	calls := fakeLoaders{}
 	for _, kind := range kinds {

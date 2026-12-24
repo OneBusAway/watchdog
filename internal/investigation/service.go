@@ -10,15 +10,16 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/models"
 )
 
 // InvestigationService holds the dependencies the investigation handlers
 // share.
 type InvestigationService struct {
-	// Pool is the investigation database. It is nil when investigation
-	// storage is disabled or was unavailable at startup.
-	Pool *pgxpool.Pool
+	// Pool is the investigation database. It holds no pool when investigation
+	// storage is disabled or not connected. Read it through pool().
+	Pool *db.PoolRef
 	// Servers returns the current configuration (cfg.GetServers), read on
 	// every call so a --config-url refresh is visible.
 	Servers func() []models.ObaServer
@@ -39,7 +40,7 @@ type InvestigationService struct {
 
 // NewInvestigationService builds the service. pool may be nil. tokens are the
 // accepted bearer tokens; empty values are ignored.
-func NewInvestigationService(pool *pgxpool.Pool, servers func() []models.ObaServer, tokens []string, logger *slog.Logger) *InvestigationService {
+func NewInvestigationService(pool *db.PoolRef, servers func() []models.ObaServer, tokens []string, logger *slog.Logger) *InvestigationService {
 	accepted := make([][]byte, 0, len(tokens))
 	for _, token := range tokens {
 		if token != "" {
@@ -56,6 +57,11 @@ func NewInvestigationService(pool *pgxpool.Pool, servers func() []models.ObaServ
 	}
 	s.fetchInterval.Store(int64(changingMaxAge))
 	return s
+}
+
+// pool returns the investigation pool, or nil while there is none.
+func (s *InvestigationService) pool() *pgxpool.Pool {
+	return s.Pool.Load()
 }
 
 // SetFetchInterval sets the collection interval used for short-cached responses.

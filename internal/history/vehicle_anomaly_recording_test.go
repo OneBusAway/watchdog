@@ -11,6 +11,7 @@ import (
 	gtfsrt "github.com/OneBusAway/go-gtfs/proto"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/gtfs"
@@ -362,7 +363,7 @@ func TestVehicle_QuietTickNoDatabase(t *testing.T) {
 	h, _, counter := newCountedHistory(t)
 	invalid := zeroCoordinates(testVehicle("bus-1", vehicleT0))
 	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0, invalid))
-	if episode := onlyVehicleEpisode(t, h.pool); episode.anomaly != string(anomalyInvalidCoordinate) {
+	if episode := onlyVehicleEpisode(t, h.db()); episode.anomaly != string(anomalyInvalidCoordinate) {
 		t.Fatalf("first tick opened %+v, want invalid_coordinate", episode)
 	}
 	counter.reset()
@@ -387,7 +388,7 @@ func TestVehicle_MeaningfulChangeSurvivesRestart(t *testing.T) {
 
 	// A restart loads the trip of the newest evidence, so the same trip is
 	// not a change.
-	restarted := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	restarted := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	t2 := vehicleT0.Add(time.Minute)
 	recordVehicles(restarted, ctx, vehicleServer, vehicleSnapshot(t2, onTrip(zeroCoordinates(testVehicle("bus-1", t2)), "trip-2")))
 	if links := onlyVehicleEpisode(t, pool).links; links[evidenceMeaningfulChange] != 1 {
@@ -451,7 +452,7 @@ func TestRuleVersion_CreatedOnceAndOnChange(t *testing.T) {
 	}
 
 	// The same rules after a restart reuse the stored versions.
-	same := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	same := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	same.SetFetchInterval(30 * time.Second)
 	recordVehicles(same, ctx, vehicleServer, vehicleSnapshot(vehicleT0.Add(time.Minute), zeroCoordinates(testVehicle("bus-2", vehicleT0))))
 	if n := count(t, pool, "vehicle_anomaly_rule_version"); n != len(vehicleAnomalyTypes) {
@@ -459,7 +460,7 @@ func TestRuleVersion_CreatedOnceAndOnChange(t *testing.T) {
 	}
 
 	// A new fetch interval changes only the stale threshold.
-	changed := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	changed := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	changed.startedAt = vehicleT0.Add(time.Hour)
 	changed.SetFetchInterval(10 * time.Second)
 	recordVehicles(changed, ctx, vehicleServer, vehicleSnapshot(vehicleT0.Add(2*time.Minute), zeroCoordinates(testVehicle("bus-3", vehicleT0))))
@@ -479,7 +480,7 @@ func TestRuleVersion_BumpOneTypeLeavesOthersAlone(t *testing.T) {
 	}
 
 	// Bump only invalid_coordinate from 1 to 2.
-	bumped := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	bumped := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	bumped.startedAt = vehicleT0.Add(time.Hour)
 	bumped.SetFetchInterval(30 * time.Second)
 	bumped.ruleLogicVersion = func(anomaly vehicleAnomalyType) int32 {
@@ -537,7 +538,7 @@ func TestRecordVehiclePositions_HandoffBetweenAgenciesSharingAFeed(t *testing.T)
 		t.Fatalf("the handoff closed the episode: %+v", episode)
 	}
 
-	restarted := NewHistoryService(pool, logger, "test-build", nil)
+	restarted := NewHistoryService(db.NewPoolRef(pool), logger, "test-build", nil)
 	t2 := vehicleT0.Add(time.Minute)
 	recordVehicles(restarted, ctx, vehicleServer, filteredSnapshot(t2, []string{"bus-1"}))
 	recordVehicles(restarted, ctx, agencyB, filteredSnapshot(t2, nil, testVehicle("bus-1", t2)))
@@ -710,7 +711,7 @@ func TestRuleVersion_RecordedWhenARunOnlyCloses(t *testing.T) {
 	h.SetFetchInterval(30 * time.Second)
 	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0, zeroCoordinates(testVehicle("bus-1", vehicleT0))))
 
-	restarted := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	restarted := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	restarted.startedAt = vehicleT0.Add(time.Hour)
 	restarted.SetFetchInterval(10 * time.Second)
 	t1 := vehicleT0.Add(30 * time.Second)
@@ -909,7 +910,7 @@ func TestRecordVehiclePositions_RestartWithOneSourceClosesOnAbsence(t *testing.T
 	h, pool, _ := newCountedHistory(t)
 	recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0, zeroCoordinates(testVehicle("bus-1", vehicleT0))))
 
-	restarted := NewHistoryService(pool, discardLogger(), "test-build", []models.ObaServer{vehicleServer})
+	restarted := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", []models.ObaServer{vehicleServer})
 	recordVehicles(restarted, ctx, vehicleServer, vehicleSnapshot(vehicleT0.Add(30*time.Second)))
 
 	if reason := onlyVehicleEpisode(t, pool).closeReason; reason == nil || *reason != string(closeNotPresentInFull) {
