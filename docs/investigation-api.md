@@ -579,7 +579,7 @@ The following cannot be established from the stored data. The API must not prese
 ### Hypermedia links
 
 Every representation has a `links` object of absolute-path URIs:
-- `self` always.
+- `self` on every resource and collection. Items without a URL of their own don't have one: static contexts, a static source's versions, clusters and episode counts.
 - `next` on paged collections.
 - Related resources by name, for example `server`, `agency`, `reported_stop`, `reported_trip`, `opening_response`, `closing_response`, `static_contexts`, `evidence`, `opening_evidence`, `vehicle`, `endpoint`, `rule_version`, `bounding_box_version`, `gtfs_static_version`.
 
@@ -599,9 +599,9 @@ Rules:
 
 - **Include names are link names.** Each name in `include` must be a link the resource's representation can carry.
 - **Which links can be included follows from the kind of link** (D1):
-  - every to-one link, on single resources and on collections, for example `reported_stop`, `agency`, `server`, `opening_response`, `closing_response`, `vehicle`, `endpoint`, `rule_version`, `gtfs_static_version`, `bounding_box_version` and `episode`;
+  - every to-one link, on single resources and on collections, for example `reported_stop`, `agency`, `server`, `opening_response`, `closing_response`, `vehicle`, `endpoint`, `rule_version`, `gtfs_static_version` and `bounding_box_version`;
   - the two to-many links bounded by one episode: `static_contexts` and `evidence` (both unpaginated, D22). Other to-many links, such as a server's `agencies`, cannot be included;
-  - never `self` or `next`.
+  - never `self`, `next`, or the `episode` link that static contexts and evidence lists have. To get an episode together with either, request the episode and include `static_contexts` or `evidence`.
 
   A name that cannot be included on the endpoint, a repeated name, or an empty name returns `400`.
 - **One `included` object per response.** Its keys are link URLs. Each value is exactly the representation a `GET` on that URL returns, without that representation's own `included`. A URL appears once, however many items link to it, so a page of episodes opened by one poll embeds that response once. Clients read `included[item.links.<name>]`.
@@ -661,7 +661,7 @@ These carry over from the ADR and the schema document:
 
 ## 4. Endpoint reference
 
-This section describes every endpoint listed in [Section 1](#1-supported-endpoints), using the same identifiers. The **Source tables** column names the tables in `internal/db/migrations/00001_create_investigation_schema.sql`. Collection endpoints accept `page_size` and `cursor` in addition to the filters listed. Which links an endpoint can include follows from [Including related resources](#including-related-resources): every to-one link in its representation, plus `static_contexts` or `evidence` where it has them. Episode endpoints read the episode views added in migration `00002` (D29).
+This section describes every endpoint listed in [Section 1](#1-supported-endpoints), using the same identifiers. The **Source tables** column names the tables in `internal/db/migrations/00001_create_investigation_schema.sql`. Paginated collections (D22) accept `page_size` and `cursor` in addition to the filters listed. Which links an endpoint can include follows from [Including related resources](#including-related-resources): every to-one link in its representation except `episode`, plus `static_contexts` or `evidence` where it has them. Episode endpoints read the episode views added in migration `00002` (D29).
 
 ### 4.1 Entry point
 
@@ -686,10 +686,10 @@ This section describes every endpoint listed in [Section 1](#1-supported-endpoin
 |---|---|---|---|
 | E08 | `/v1/reported-stops` | Looks up a reported stop. Requires `agency_id` and `stop_id`. | `reported_stop` |
 | E09 | `/v1/reported-stops/{reported_stop_id}` | One reported stop identity. | `reported_stop` |
-| E10 | `/v1/reported-stops/{reported_stop_id}/unmatched-stop-episodes` | Every retained episode for the stop: its recurrence history. Accepts `status`, `active_from`, `active_to`. | `unmatched_stop_episode` |
+| E10 | `/v1/reported-stops/{reported_stop_id}/unmatched-stop-episodes` | Every retained episode for the stop: its recurrence history. Accepts `status`, `active_from`, `active_to`. | `unmatched_stop_episode_view` (D29) |
 | E11 | `/v1/reported-trips` | Looks up a reported trip. Requires `agency_id` and `trip_id`. | `reported_trip` |
 | E12 | `/v1/reported-trips/{reported_trip_id}` | One reported trip identity. | `reported_trip` |
-| E13 | `/v1/reported-trips/{reported_trip_id}/unmatched-trip-episodes` | Every retained episode for the trip. Accepts `status`, `active_from`, `active_to`. | `unmatched_trip_episode` |
+| E13 | `/v1/reported-trips/{reported_trip_id}/unmatched-trip-episodes` | Every retained episode for the trip. Accepts `status`, `active_from`, `active_to`. | `unmatched_trip_episode_view` (D29) |
 | E14 | `/v1/unmatched-stop-episodes` | Unmatched-stop episodes. Filters below. | `unmatched_stop_episode_view` (D29) |
 | E15 | `/v1/unmatched-stop-episodes/{episode_id}` | One episode: boundaries, `last_reported_at` (up to 10 minutes behind while the episode is open, D31), `close_reason`, `previous_episode_count`, `previous_closed_at` (D28), links. | as E14 |
 | E16 | `/v1/unmatched-stop-episodes/{episode_id}/static-contexts` | Static context items in time order: `static_stop_found`, stop name, coordinates, parent station, location type, `applies_from`, `applies_until`. | `unmatched_stop_episode_metadata`, `stop_metadata_version`, `gtfs_static_version` |
@@ -719,7 +719,7 @@ This section describes every endpoint listed in [Section 1](#1-supported-endpoin
 |---|---|---|---|
 | E21 | `/v1/vehicles` | Looks up a vehicle by its feed vehicle ID. Requires `vehicle_id` and either `endpoint_id` or `server_id`. | `vehicle_entity` |
 | E22 | `/v1/vehicles/{vehicle_entity_id}` | One vehicle identity, linked to its endpoint. | `vehicle_entity` |
-| E23 | `/v1/vehicles/{vehicle_entity_id}/anomaly-episodes` | Every retained anomaly episode for the vehicle. Accepts `anomaly_type`, `status`, `active_from`, `active_to`. | `vehicle_anomaly_episode` |
+| E23 | `/v1/vehicles/{vehicle_entity_id}/anomaly-episodes` | Every retained anomaly episode for the vehicle. Accepts `anomaly_type`, `status`, `active_from`, `active_to`. | `vehicle_anomaly_episode_view` (D29) |
 | E24 | `/v1/vehicle-anomaly-episodes` | Vehicle anomaly episodes. Filters below. | `vehicle_anomaly_episode_view` (D29) |
 | E25 | `/v1/vehicle-anomaly-episodes/{episode_id}` | One episode: type, rule version, `opened_at`, `closed_at`, `close_reason`, `previous_episode_count`, `previous_closed_at` (D28). | as E24 |
 | E26 | `/v1/vehicle-anomaly-episodes/{episode_id}/evidence` | Opening, meaningful-change and resolution evidence in time order, each with its `evidence_role`. A `meaningful_change` row exists only where the trip changed (D14). | `vehicle_anomaly_episode_evidence`, `vehicle_position_evidence` |
@@ -1066,7 +1066,7 @@ These decisions are final. Implementation issues quote them by identifier, and c
 
 | ID | Decision |
 |---|---|
-| D1 | **Related resources** are embedded with `?include=`, following the rules in [Including related resources](#including-related-resources). Every to-one link can be included, and so can the to-many links `static_contexts` and `evidence`; no other to-many link can. Each target endpoint registers one batched loader for its resource, and every endpoint linking to it then accepts that include. The response has one top-level `included` object keyed by link URL, with each URL once. There are no per-endpoint include lists. |
+| D1 | **Related resources** are embedded with `?include=`, following the rules in [Including related resources](#including-related-resources). Every to-one link except `episode` can be included, and so can the to-many links `static_contexts` and `evidence`; no other to-many link can. Each target endpoint registers one batched loader for its resource, and every endpoint linking to it then accepts that include. The response has one top-level `included` object keyed by link URL, with each URL once. There are no per-endpoint include lists. |
 | D2 | **Code layout.** Handlers live in a new package `internal/investigation`, in an `InvestigationService` that follows the Service pattern in `CLAUDE.md`: exported methods are thin and delegate to private functions with explicit parameters. `app.Routes` registers the routes. Handlers are named `get<Resource>` and `list<Resources>`. sqlc queries are named `Get<Resource>` and `List<Resources>` and live in `internal/db/queries/<resource>.sql`. |
 | D3 | **Filters in SQL.** Each list endpoint is one sqlc query whose optional filters use nullable parameters, in the form `(sqlc.narg('agency_id')::bigint IS NULL OR e.agency_id = sqlc.narg('agency_id'))`. No SQL is built by string concatenation. |
 | D4 | **Database access per request.** Each request's reads run in one `REPEATABLE READ READ ONLY` transaction, under a 5-second context timeout. A timeout returns `503` with problem+json `title: "Query timeout"`. |
@@ -1096,7 +1096,7 @@ These decisions are final. Implementation issues quote them by identifier, and c
 | D19 | **Collections scoped to one identity have no default window.** E10, E13 and E23 return every retained episode of one stop, trip or vehicle, newest first, bounded by retention and pagination. E34 returns every retained static version. On these endpoints `active_from`/`active_to` (or `published_from`/`published_to` on E34) are optional and have no 31-day maximum. |
 | D20 | **Root stations are stored as values.** `stop_cluster_assignment` stores `root_station_id` and `root_station_name` (the top of the stop's `parent_station` chain) as text, both null when the stop has no station. |
 | D21 | **URL normalization.** Server base URLs, vehicle-position URLs and static source URLs are normalized with `utils.SanitizeServerURL` (scheme, host and path; query string and user credentials removed; scheme and host lowercased, because they are case-insensitive, while the path keeps its case) for display and for server and static-source identities. Vehicle-position *feed* identity is the exception (D11): its source key hashes the full configured URL, query string included, so two feeds that differ only by query string stay distinct. Legacy endpoints with no source key still use their normalized URL for the `configured` flag. The E02 `base_url` filter applies `SanitizeServerURL` to its input. |
-| D22 | **Collection paging and order.** Paginated by cursor (D6), ordered by primary key descending: E10, E13, E14, E17, E23, E24, E34, E37. Not paginated, because they are bounded by configuration or by one parent resource: E02 (by `server_id` ascending), E04 (`agency_id` ascending), E06 (`endpoint_id` ascending), E08 and E11 (at most one item), E21 (`vehicle_entity_id` ascending), E16 and E19 (`applies_from` ascending), E26 (response `observed_at` ascending, then evidence ID ascending), E30 (`anomaly_code` ascending), E32 (`effective_at` descending), E38 (`open_episode_count` descending, then `cell_id` ascending, unassigned group last), E39 (`created_at` descending), grouped E41 (`opened` descending, then `value` ascending; by time for `opened_hour` and `opened_day`; at most 200 groups). Unpaginated collections reject `page_size` and `cursor` with `400`. |
+| D22 | **Collection paging and order.** Paginated by cursor (D6), ordered by primary key descending: E10, E13, E14, E17, E23, E24, E34, E37. Not paginated, because they are bounded by configuration or by one parent resource: E02 (by `server_id` ascending), E04 (`agency_id` ascending), E06 (`endpoint_id` ascending), E08 and E11 (at most one item), E21 (`vehicle_entity_id` ascending), E16 and E19 (`applies_from` ascending), E26 (response `observed_at` ascending, then evidence ID ascending), E30 (`anomaly_code` ascending), E32 (`effective_at` descending), E38 (`open_episode_count` descending, then `cell_id` ascending, then the group with no root station, then `root_station_id` ascending; unassigned group last), E39 (`created_at` descending, then `scheme_version` descending), grouped E41 (`opened` descending, then `value` ascending; by time for `opened_hour` and `opened_day`; at most 200 groups). Unpaginated collections reject `page_size` and `cursor` with `400`. |
 | D23 | **Parameter edge cases.** A path ID that is not a positive integer returns `404`, because the URI identifies no resource. `active_from` and `active_to` must be given together or not at all; one alone returns `400`, as does `active_from` not earlier than `active_to`. The same applies to `published_from`/`published_to` (E34), `from`/`to` (E41) and `opened_from`/`opened_to`. E38's `at` and the lists' `open_at` must not be in the future. `group_by` without `episode_type`, for a dimension that applies to only some types, returns `400`, as does a dimension that does not apply to the given `episode_type`. |
 | D24 | **Trip index for unmatched-trip context.** The schedule compiler in `internal/gtfs/schedule.go` keeps, in each compiled `ScheduleSnapshot`, a map from `trip_id` to `{route_id, service_id, block_id}` read from `trips.txt` (`block_id` is empty when the column or value is absent, and is then stored as null). Recording reads it through `ScheduleStore.LookupTrip(serverKey, tripID)`. |
 | D25 | **Expected schedule state.** The schedule compiler also keeps each trip's first departure, last arrival and frequency windows, and `ScheduleStore.ClassifyTrip` implements the algorithm in the schema document's "Expected schedule classification" section. Until that exists, recording writes `expected_schedule_state`, `expected_schedule_reason` and the window as null. |
