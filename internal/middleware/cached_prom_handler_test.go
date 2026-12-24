@@ -321,3 +321,44 @@ func TestCachedPromHandler_WarmCacheHTTPNegotiationAndCompression(t *testing.T) 
 		}
 	})
 }
+
+func TestParseEncodingQ_RejectsNaN(t *testing.T) {
+	for _, params := range []string{"q=NaN", "q=nan", "q=-NaN", "q=+Inf", "q=-Inf"} {
+		q, ok := parseEncodingQ(params)
+		if ok {
+			t.Errorf("parseEncodingQ(%q) = (%v, true), want ok=false", params, q)
+		}
+	}
+}
+
+func TestPrefersGzip_IgnoresNaN(t *testing.T) {
+	tests := []struct {
+		name   string
+		header string
+		want   bool
+	}{
+		{"gzip NaN only", "gzip;q=NaN", false},
+		{"gzip NaN with valid gzip", "gzip;q=NaN, gzip;q=0.8", true},
+		{"identity NaN with valid gzip", "identity;q=NaN, gzip;q=0.5", true},
+		{"wildcard NaN only", "*;q=NaN", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := http.Header{}
+			h.Set("Accept-Encoding", tc.header)
+			if got := prefersGzip(h); got != tc.want {
+				t.Errorf("prefersGzip(%q) = %v, want %v", tc.header, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNewCachedPromHandler_NilLoggerDefaults(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	h := NewCachedPromHandler(ctx, newToggleGatherer(), time.Hour, nil)
+	if h.log == nil {
+		t.Fatal("expected NewCachedPromHandler to default nil logger")
+	}
+}
