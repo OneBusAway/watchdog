@@ -40,6 +40,9 @@ type CachedPromHandler struct {
 // NewCachedPromHandler starts a background refresh loop and returns a handler
 // that serves the cached exposition. log is used to record gather failures.
 func NewCachedPromHandler(ctx context.Context, gatherer prometheus.Gatherer, ttl time.Duration, log *slog.Logger) *CachedPromHandler {
+	if log == nil {
+		log = slog.Default()
+	}
 	c := &CachedPromHandler{
 		ttl: ttl,
 		h:   promhttp.HandlerFor(gatherer, promhttp.HandlerOpts{}),
@@ -233,7 +236,7 @@ func parseEncodingQ(params string) (float64, bool) {
 		}
 		if strings.EqualFold(strings.TrimSpace(key), "q") {
 			q, err := strconv.ParseFloat(strings.TrimSpace(val), 64)
-			if err != nil || q < 0 || q > 1 {
+			if err != nil || !(q >= 0 && q <= 1) {
 				return 0, false
 			}
 			return q, true
