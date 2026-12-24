@@ -569,8 +569,12 @@ func TestSharedRules_DependentParameters(t *testing.T) {
 	// Accepted requests go on to the database, which is unreachable here.
 	both := "?vehicle_id=v1&endpoint_id=1&server_id=1"
 	wantProblem(t, send(t, router, http.MethodGet, "/v1/vehicle-anomaly-episodes"+both, nil), http.StatusServiceUnavailable)
-	wantKnownFailure(t, "#691",
-		problemError(send(t, router, http.MethodGet, "/v1/vehicles"+both, nil), http.StatusServiceUnavailable))
+	rec := send(t, router, http.MethodGet, "/v1/vehicles"+both, nil)
+	err := problemError(rec, http.StatusServiceUnavailable)
+	wantKnownFailure(t, "#691", err)
+	if err != nil {
+		wantProblem(t, rec, http.StatusBadRequest)
+	}
 }
 
 func TestSharedRules_PathIDs(t *testing.T) {
@@ -647,11 +651,16 @@ func TestSharedRules_NoOmittedFields(t *testing.T) {
 	}
 }
 
-// statementLog records the SQL a pool runs.
-type statementLog struct{ statements []string }
+// statementLog records the SQL a pool runs, and the connection that ran each
+// statement.
+type statementLog struct {
+	statements []string
+	conns      []*pgx.Conn
+}
 
-func (l *statementLog) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+func (l *statementLog) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	l.statements = append(l.statements, data.SQL)
+	l.conns = append(l.conns, conn)
 	return ctx
 }
 
@@ -997,10 +1006,17 @@ func TestSharedRules_Paging(t *testing.T) {
 
 		var got []map[string]any
 		target := addQuery(c.url, "page_size=1")
-		for range len(want) + 1 {
+		for i := range want {
 			page, _ := getBody(t, router, target)
-			got = append(got, itemsOf(t, page)...)
+			items := itemsOf(t, page)
+			if len(items) != 1 {
+				t.Fatalf("page %d has %d items, want page_size=1 to give 1", i+1, len(items))
+			}
+			got = append(got, items...)
 			next, ok := linksOf(page)["next"]
+			if last := i == len(want)-1; ok == last {
+				t.Fatalf("page %d of %d: links.next = %q, want it on every page but the last", i+1, len(want), next)
+			}
 			if !ok {
 				break
 			}
@@ -1024,7 +1040,7 @@ func TestSharedRules_Transaction(t *testing.T) {
 		if len(c.include) > 0 {
 			target = includeAll(c)
 		}
-		log.statements = nil
+		log.statements, log.conns = nil, nil
 		getBody(t, router, target)
 		if path == "/v1/investigation" {
 			if len(log.statements) != 0 {
@@ -1042,6 +1058,11 @@ func TestSharedRules_Transaction(t *testing.T) {
 		for _, statement := range log.statements[1 : len(log.statements)-1] {
 			if strings.HasPrefix(statement, "begin") || statement == "commit" || statement == "rollback" {
 				t.Errorf("%q inside the request's transaction, want only queries", statement)
+			}
+		}
+		for i, conn := range log.conns {
+			if conn != log.conns[0] {
+				t.Errorf("%q ran on another connection, outside the request's transaction", log.statements[i])
 			}
 		}
 	})
