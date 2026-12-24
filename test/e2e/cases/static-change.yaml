@@ -7,7 +7,7 @@ scenario: static-change
 # seconds.
 #
 # cleared takes GHOST out of the bundle again and waits for that version too,
-# so the next run starts with a bundle without GHOST.
+# so a change that removes a stop is checked as well as one that adds it.
 steps:
   - name: healthy
     phase: healthy
