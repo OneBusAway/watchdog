@@ -37,15 +37,19 @@ func (s *FeedFreshnessStore) Observe(server models.ObaServer, observation gtfs.F
 	GtfsRtFeedDuplicateID.With(labels).Set(boolFloat(observation.DuplicateID))
 	serverKey := server.ServerKey()
 	feedKey := observation.FeedID + "|" + observation.FeedURL
-	s.mu.Lock()
-	if s.state[serverKey] == nil {
-		s.state[serverKey] = make(map[string]feedFreshnessState)
-	}
-	state, exists := s.state[serverKey][feedKey]
-	state.labels = labels
-	s.state[serverKey][feedKey] = state
-	s.mu.Unlock()
 	if !observation.Success {
+		s.mu.Lock()
+		if s.state == nil {
+			s.state = make(map[string]map[string]feedFreshnessState)
+		}
+		if s.state[serverKey] == nil {
+			s.state[serverKey] = make(map[string]feedFreshnessState)
+		}
+		state := s.state[serverKey][feedKey]
+		state.labels = labels
+		s.state[serverKey][feedKey] = state
+		s.mu.Unlock()
+
 		// Current-value metrics disappear rather than falsely reporting zero or
 		// retaining the last successful snapshot.
 		GtfsRtFeedSourceTimestamp.Delete(labels)
@@ -65,7 +69,14 @@ func (s *FeedFreshnessStore) Observe(server models.ObaServer, observation gtfs.F
 	}
 
 	s.mu.Lock()
-	state = s.state[serverKey][feedKey]
+	if s.state == nil {
+		s.state = make(map[string]map[string]feedFreshnessState)
+	}
+	if s.state[serverKey] == nil {
+		s.state[serverKey] = make(map[string]feedFreshnessState)
+	}
+	state, exists := s.state[serverKey][feedKey]
+	state.labels = labels
 	if !exists || state.payloadHash != observation.PayloadHash {
 		state.payloadHash = observation.PayloadHash
 		state.changedAt = observation.ObservedAt.Unix()
