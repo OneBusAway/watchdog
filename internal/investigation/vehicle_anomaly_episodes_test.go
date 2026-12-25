@@ -1032,6 +1032,36 @@ func TestListVehicleAnomalyEpisodeEvidence_Order(t *testing.T) {
 	}
 }
 
+func TestListVehicleAnomalyEpisodeEvidence_OrderSameEvidenceTwoRoles(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	vc, _ := newEpisodeEvidenceVehicle(t, pool)
+	base := time.Date(2026, 11, 1, 10, 0, 0, 0, time.UTC)
+	ep := vc.episode(t, "stale_source_timestamp", base, time.Time{}, nil, nil)
+
+	// One evidence row, two roles: same observed_at, same ID, tied on every
+	// sort key except the role.
+	shared := addEpisodeEvidence(t, vc, ep, "resolution", base, nil)
+	if err := dbtest.Exec(vc.pool,
+		`INSERT INTO vehicle_anomaly_episode_evidence (vehicle_anomaly_episode_id, vehicle_position_evidence_id, evidence_role)
+		 VALUES ($1, $2, 'opening')`,
+		ep, shared); err != nil {
+		t.Fatalf("link second role: %v", err)
+	}
+	other := addEpisodeEvidence(t, vc, ep, "meaningful_change", base.Add(time.Hour), nil)
+	router, _ := newEpisodeEvidenceRouter(t, pool)
+
+	rec := doGet(t, router, episodeEvidencePath(ep), nil)
+	wantStatus(t, rec, http.StatusOK)
+	want := []string{
+		fmt.Sprintf("opening:%d", shared),
+		fmt.Sprintf("resolution:%d", shared),
+		fmt.Sprintf("meaningful_change:%d", other),
+	}
+	if got := episodeEvidenceItems(t, rec); !reflect.DeepEqual(got, want) {
+		t.Errorf("items = %v, want %v", got, want)
+	}
+}
+
 // TestListVehicleAnomalyEpisodeEvidence_ReturnsRepresentation compares the whole
 // body for one opening record with every field set.
 func TestListVehicleAnomalyEpisodeEvidence_ReturnsRepresentation(t *testing.T) {
