@@ -356,6 +356,8 @@ During **production** (replace `<server-ip-or-domain>`):
 - Prometheus Query: `http://<server-ip-or-domain>:9090/query`
 - Alertmanager: `http://<server-ip-or-domain>:9093`
 
+The health check returns JSON with a `ready` flag and a `status` string that always agree. When at least one OBA server is configured, it answers `200` with `"ready": true, "status": "available"`. When there are none (possible with `--config-url` while the remote config is unreachable, invalid or empty), it answers `503` with `"ready": false, "status": "unavailable"` until a config refresh succeeds.
+
 ## Testing
 
 ### Unit Tests
