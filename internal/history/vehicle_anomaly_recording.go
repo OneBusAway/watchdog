@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	remoteGtfs "github.com/OneBusAway/go-gtfs"
 	gtfsrt "github.com/OneBusAway/go-gtfs/proto"
@@ -291,7 +294,14 @@ func (h *HistoryService) RecordVehiclePositions(ctx context.Context, server mode
 	if version, ok := h.static.currentVersion(server.ServerKey()); ok {
 		staticVersionID = &version.id
 	}
-	feeds, observations := vehicleObservations(server, snapshot, vehicleJudges{attributor: attributor, boxes: boxes, boxVersion: h.static.box, lastSeen: lastSeen})
+	feeds, observations, skippedIDs := vehicleObservations(server, snapshot, vehicleJudges{attributor: attributor, boxes: boxes, boxVersion: h.static.box, lastSeen: lastSeen})
+	if len(skippedIDs) > 0 {
+		h.logger.Warn("Skipped vehicles in investigation history: PostgreSQL cannot store their IDs",
+			"server_name", server.ServerName,
+			"agency_id", server.AgencyID,
+			"count", len(skippedIDs),
+			"first_vehicle_id", strconv.QuoteToASCII(skippedIDs[0]))
+	}
 	plan := planVehicleAnomalies(entry.open, entry.sightings, feeds, observations, threshold)
 	if plan.empty() {
 		noteSightings(entry, feeds, observations)
@@ -498,9 +508,11 @@ func (h *HistoryService) ensureRuleVersions(ctx context.Context, server models.O
 // vehicleObservations turns a realtime snapshot into the rules' input. A
 // vehicle the snapshot only knows from a trip update, with no position
 // entity, is not a position report and is left out, as is a vehicle with no
-// ID.
-func vehicleObservations(server models.ObaServer, snapshot *models.RealtimeData, judges vehicleJudges) ([]vehicleFeed, []vehicleObservation) {
-	feeds := make([]vehicleFeed, 0, len(snapshot.Feeds))
+// ID. A vehicle whose ID PostgreSQL cannot store is left out too, because it
+// would fail the write for every vehicle in the snapshot. skippedIDs holds
+// those IDs.
+func vehicleObservations(server models.ObaServer, snapshot *models.RealtimeData, judges vehicleJudges) (feeds []vehicleFeed, observations []vehicleObservation, skippedIDs []string) {
+	feeds = make([]vehicleFeed, 0, len(snapshot.Feeds))
 	sourceByFeedID := make(map[string]string, len(snapshot.Feeds))
 	for _, feed := range snapshot.Feeds {
 		feeds = append(feeds, vehicleFeed{
@@ -515,7 +527,7 @@ func vehicleObservations(server models.ObaServer, snapshot *models.RealtimeData,
 		sourceByFeedID[feed.FeedID] = feed.SourceKey
 	}
 
-	observations := make([]vehicleObservation, 0, len(snapshot.Vehicles))
+	observations = make([]vehicleObservation, 0, len(snapshot.Vehicles))
 	for _, realtimeVehicle := range snapshot.Vehicles {
 		vehicle := realtimeVehicle.Vehicle
 		source, ok := sourceByFeedID[realtimeVehicle.FeedID]
@@ -523,9 +535,13 @@ func vehicleObservations(server models.ObaServer, snapshot *models.RealtimeData,
 		if !ok || vehicleID == "" || !vehicle.IsEntityInMessage {
 			continue
 		}
+		if !storableText(vehicleID) {
+			skippedIDs = append(skippedIDs, vehicleID)
+			continue
+		}
 		observations = append(observations, observeVehicle(server, source, realtimeVehicle, judges))
 	}
-	return feeds, observations
+	return feeds, observations, skippedIDs
 }
 
 // observeVehicle judges one vehicle the way trackInvalidVehiclesAndStoppedOutOfBounds
@@ -561,7 +577,11 @@ func observeVehicle(server models.ObaServer, source string, realtimeVehicle mode
 		obs.facts.longitude = float32Ptr(vehicle.Position.Longitude)
 	}
 	if vehicle.Trip != nil {
-		obs.tripID = vehicle.Trip.ID.ID
+		// Compare trips by the ID as it is stored, so an unstorable ID, which
+		// is stored as null, does not look like a trip change after a restart.
+		if id := storableOrNil(vehicle.Trip.ID.ID); id != nil {
+			obs.tripID = *id
+		}
 		if vehicle.Trip.ID.HasStartDate {
 			obs.tripStartDate = vehicle.Trip.ID.StartDate.Format(gtfsDateLayout)
 		}
@@ -899,7 +919,7 @@ func (h *HistoryService) scheduleStore() *gtfs.ScheduleStore {
 func evidenceParams(obs vehicleObservation, observedAt time.Time, schedules *gtfs.ScheduleStore) dbgen.InsertVehiclePositionEvidenceParams {
 	vehicle := obs.facts.vehicle
 	params := dbgen.InsertVehiclePositionEvidenceParams{
-		FeedEntityID:          nonEmpty(obs.facts.feedEntityID),
+		FeedEntityID:          storableOrNil(obs.facts.feedEntityID),
 		VehicleSourceTime:     vehicle.Timestamp,
 		Latitude:              obs.facts.latitude,
 		Longitude:             obs.facts.longitude,
@@ -929,8 +949,8 @@ func evidenceParams(obs vehicleObservation, observedAt time.Time, schedules *gtf
 
 // fillTripEvidence copies the realtime trip descriptor into the evidence.
 func fillTripEvidence(params *dbgen.InsertVehiclePositionEvidenceParams, trip remoteGtfs.TripID) {
-	params.TripID = nonEmpty(trip.ID)
-	params.RouteID = nonEmpty(trip.RouteID)
+	params.TripID = storableOrNil(trip.ID)
+	params.RouteID = storableOrNil(trip.RouteID)
 	if trip.HasStartDate {
 		y, m, d := trip.StartDate.Date()
 		params.TripStartDate = pgtype.Date{Time: time.Date(y, m, d, 0, 0, 0, 0, time.UTC), Valid: true}
@@ -952,8 +972,12 @@ func fillScheduleEvidence(params *dbgen.InsertVehiclePositionEvidenceParams, obs
 		return
 	}
 	descriptor := gtfs.TripDescriptor{TripID: obs.tripID, StartDate: obs.tripStartDate}
-	if trip := obs.facts.vehicle.Trip; trip != nil && trip.ID.HasStartTime {
-		descriptor.StartTime = gtfsClock(trip.ID.StartTime)
+	if trip := obs.facts.vehicle.Trip; trip != nil {
+		// Classify the ID the feed sent, even when it is stored as null.
+		descriptor.TripID = trip.ID.ID
+		if trip.ID.HasStartTime {
+			descriptor.StartTime = gtfsClock(trip.ID.StartTime)
+		}
 	}
 	classification := schedules.ClassifyTrip(models.ServerKey(agency.ObaBaseURL, agency.AgencyID), descriptor, observedAt)
 	if !classification.ScheduleAvailable {
@@ -990,6 +1014,21 @@ func nonEmpty(s string) *string {
 		return nil
 	}
 	return &s
+}
+
+// storableText reports whether PostgreSQL can store s as text. It rejects
+// invalid UTF-8 and NUL, and GTFS-Realtime feeds can send both.
+func storableText(s string) bool {
+	return utf8.ValidString(s) && !strings.Contains(s, "\x00")
+}
+
+// storableOrNil is nonEmpty for text from a feed: nil when s is empty or
+// PostgreSQL cannot store it.
+func storableOrNil(s string) *string {
+	if !storableText(s) {
+		return nil
+	}
+	return nonEmpty(s)
 }
 
 // vehicleAnomalyCloseBatchSize bounds how many departed episodes close in one

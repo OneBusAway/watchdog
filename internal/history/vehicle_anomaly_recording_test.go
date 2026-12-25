@@ -1335,3 +1335,78 @@ func TestCloseOpenVehicleEpisodes_Batching(t *testing.T) {
 		t.Errorf("total responses = %d, want 2", totalResponses)
 	}
 }
+
+// PostgreSQL rejects NUL and invalid UTF-8 in text. A vehicle with such an ID
+// is skipped with a warning, and the other vehicles are still recorded.
+func TestRecordVehiclePositions_SkipsUnstorableVehicleIDs(t *testing.T) {
+	for name, badID := range map[string]string{"NUL": "bus\x00x", "invalid UTF-8": "bus\xff"} {
+		t.Run(name, func(t *testing.T) {
+			pool := newMigratedPool(t)
+			logger, logs := bufferLogger()
+			h := NewHistoryService(pool, logger, "test", nil)
+
+			recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0,
+				zeroCoordinates(testVehicle(badID, vehicleT0)),
+				zeroCoordinates(testVehicle("bus-1", vehicleT0))))
+
+			noWriteFailures(t, logs)
+			if ep := onlyVehicleEpisode(t, pool); ep.vehicleID != "bus-1" {
+				t.Errorf("episode is for vehicle %q, want bus-1", ep.vehicleID)
+			}
+			if got := strings.Count(logs.String(), "Skipped vehicles in investigation history"); got != 1 {
+				t.Errorf("got %d skip warnings, want 1:\n%s", got, logs)
+			}
+		})
+	}
+}
+
+// An unstorable trip, route or feed entity ID is stored as null, and the
+// vehicle is still recorded.
+func TestRecordVehiclePositions_StoresUnstorableEvidenceIDsAsNull(t *testing.T) {
+	const good = "ok"
+	for name, bad := range map[string]string{"NUL": "x\x00y", "invalid UTF-8": "x\xff"} {
+		for _, field := range []string{"trip_id", "route_id", "feed_entity_id"} {
+			t.Run(name+" "+field, func(t *testing.T) {
+				pool := newMigratedPool(t)
+				logger, logs := bufferLogger()
+				h := NewHistoryService(pool, logger, "test", nil)
+
+				values := map[string]string{"trip_id": good, "route_id": good, "feed_entity_id": good}
+				values[field] = bad
+				snapshotAt := func(at time.Time) *models.RealtimeData {
+					v := zeroCoordinates(testVehicle("bus-1", at))
+					v.Trip = &remoteGtfs.Trip{ID: remoteGtfs.TripID{ID: values["trip_id"], RouteID: values["route_id"]}}
+					snapshot := vehicleSnapshot(at, v)
+					snapshot.Vehicles[0].FeedEntityID = values["feed_entity_id"]
+					return snapshot
+				}
+				recordVehicles(h, ctx, vehicleServer, snapshotAt(vehicleT0))
+				noWriteFailures(t, logs)
+
+				stored := make(map[string]*string)
+				var trip, route, entity *string
+				if err := pool.QueryRow(ctx, `SELECT trip_id, route_id, feed_entity_id FROM vehicle_position_evidence`).Scan(&trip, &route, &entity); err != nil {
+					t.Fatalf("read evidence: %v", err)
+				}
+				stored["trip_id"], stored["route_id"], stored["feed_entity_id"] = trip, route, entity
+				for column, value := range stored {
+					switch {
+					case column == field && value != nil:
+						t.Errorf("%s = %q, want null", column, *value)
+					case column != field && (value == nil || *value != good):
+						t.Errorf("%s = %v, want %q", column, value, good)
+					}
+				}
+
+				// The same trip is not a change, even once a restart reloads
+				// the stored null.
+				restarted := NewHistoryService(pool, logger, "test", nil)
+				recordVehicles(restarted, ctx, vehicleServer, snapshotAt(vehicleT0.Add(30*time.Second)))
+				noWriteFailures(t, logs)
+				if ep := onlyVehicleEpisode(t, pool); ep.links[evidenceMeaningfulChange] != 0 {
+					t.Errorf("got %d change evidence rows, want 0", ep.links[evidenceMeaningfulChange])
+				}
+			})
+		}
+	}
+}
