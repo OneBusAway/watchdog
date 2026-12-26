@@ -85,7 +85,7 @@ func TestVehicles_Registered(t *testing.T) {
 
 func TestListVehicles_RejectsUnknownParameter(t *testing.T) {
 	router := newVehiclesRouter(t, nil)
-	rec := doGet(t, router, "/v1/vehicles?vehicle_id=1&endpoint_id=1&foo=1", nil)
+	rec := doGet(t, router, "/v1/vehicles?vehicle_id=1&vehicle_position_url_id=1&foo=1", nil)
 	wantInvalidParam(t, rec, "foo")
 }
 
@@ -93,7 +93,7 @@ func TestListVehicles_RequiresScope(t *testing.T) {
 	router := newVehiclesRouter(t, nil)
 	for _, query := range []string{
 		"/v1/vehicles?vehicle_id=1",
-		"/v1/vehicles?vehicle_id=1&endpoint_id=1&server_id=1",
+		"/v1/vehicles?vehicle_id=1&vehicle_position_url_id=1&server_id=1",
 	} {
 		if rec := doGet(t, router, query, nil); rec.Code != http.StatusBadRequest {
 			t.Errorf("%s: status = %d, want 400; body %s", query, rec.Code, rec.Body)
@@ -106,8 +106,8 @@ func TestListVehicles_RequiresVehicleID(t *testing.T) {
 	// An absent vehicle_id and an empty one are both rejected, so an empty
 	// value can never widen the query to every vehicle on the scope.
 	for _, query := range []string{
-		"/v1/vehicles?endpoint_id=1",
-		"/v1/vehicles?endpoint_id=1&vehicle_id=",
+		"/v1/vehicles?vehicle_position_url_id=1",
+		"/v1/vehicles?vehicle_position_url_id=1&vehicle_id=",
 	} {
 		rec := doGet(t, router, query, nil)
 		if rec.Code != http.StatusBadRequest {
@@ -120,8 +120,8 @@ func TestListVehicles_RequiresVehicleID(t *testing.T) {
 func TestListVehicles_RejectsMalformedScope(t *testing.T) {
 	router := newVehiclesRouter(t, nil)
 	for _, query := range []string{
-		"/v1/vehicles?vehicle_id=8049&endpoint_id=abc",
-		"/v1/vehicles?vehicle_id=8049&endpoint_id=0",
+		"/v1/vehicles?vehicle_id=8049&vehicle_position_url_id=abc",
+		"/v1/vehicles?vehicle_id=8049&vehicle_position_url_id=0",
 		"/v1/vehicles?vehicle_id=8049&server_id=-1",
 	} {
 		if rec := doGet(t, router, query, nil); rec.Code != http.StatusBadRequest {
@@ -139,22 +139,22 @@ func TestListVehicles_ByEndpoint(t *testing.T) {
 	insertVehicle(t, pool, second, "8049")
 
 	router := newVehiclesRouter(t, pool)
-	body := decodeVehiclesBody(t, doGet(t, router, "/v1/vehicles?vehicle_id=8049&endpoint_id="+strconv.FormatInt(first, 10), nil))
+	body := decodeVehiclesBody(t, doGet(t, router, "/v1/vehicles?vehicle_id=8049&vehicle_position_url_id="+strconv.FormatInt(first, 10), nil))
 	if got := vehicleEntityIDs(body); len(got) != 1 || got[0] != wanted {
 		t.Fatalf("ids = %v, want [%d]", got, wanted)
 	}
 	item := body.Items[0]
 	if item.EndpointID != first {
-		t.Errorf("endpoint_id = %d, want %d", item.EndpointID, first)
+		t.Errorf("vehicle_position_url_id = %d, want %d", item.EndpointID, first)
 	}
 	if item.VehicleID != "8049" {
 		t.Errorf("vehicle_id = %q, want %q", item.VehicleID, "8049")
 	}
 	self := "/v1/vehicles/" + strconv.FormatInt(wanted, 10)
 	want := links{
-		"self":             self,
-		"endpoint":         "/v1/vehicle-position-endpoints/" + strconv.FormatInt(first, 10),
-		"anomaly_episodes": self + "/anomaly-episodes",
+		"self":                 self,
+		"vehicle_position_url": "/v1/vehicle-position-urls/" + strconv.FormatInt(first, 10),
+		"anomaly_episodes":     self + "/anomaly-episodes",
 	}
 	for name, url := range want {
 		if item.Links[name] != url {
@@ -192,7 +192,7 @@ func TestListVehicles_NoMatchReturnsEmptyItems(t *testing.T) {
 	endpointID := insertVehicleEndpoint(t, pool, serverID, "https://example.com/vp.pb")
 
 	router := newVehiclesRouter(t, pool)
-	rec := doGet(t, router, "/v1/vehicles?vehicle_id=nosuch&endpoint_id="+strconv.FormatInt(endpointID, 10), nil)
+	rec := doGet(t, router, "/v1/vehicles?vehicle_id=nosuch&vehicle_position_url_id="+strconv.FormatInt(endpointID, 10), nil)
 	if body := decodeVehiclesBody(t, rec); len(body.Items) != 0 {
 		t.Errorf("items = %v, want none", body.Items)
 	}
@@ -208,7 +208,7 @@ func TestListVehicles_Head(t *testing.T) {
 	insertVehicle(t, pool, endpointID, "8049")
 
 	router := newVehiclesRouter(t, pool)
-	path := "/v1/vehicles?vehicle_id=8049&endpoint_id=" + strconv.FormatInt(endpointID, 10)
+	path := "/v1/vehicles?vehicle_id=8049&vehicle_position_url_id=" + strconv.FormatInt(endpointID, 10)
 	get := doGet(t, router, path, nil)
 
 	head := httptest.NewRecorder()
@@ -243,10 +243,10 @@ func TestVehicleItems_Representation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("encode: %v", err)
 	}
-	want := `[{"vehicle_entity_id":7,"endpoint_id":3,"vehicle_id":"8049","links":{` +
+	want := `[{"vehicle_entity_id":7,"vehicle_position_url_id":3,"vehicle_id":"8049","links":{` +
 		`"anomaly_episodes":"/v1/vehicles/7/anomaly-episodes",` +
-		`"endpoint":"/v1/vehicle-position-endpoints/3",` +
-		`"self":"/v1/vehicles/7"}}]` + "\n"
+		`"self":"/v1/vehicles/7",` +
+		`"vehicle_position_url":"/v1/vehicle-position-urls/3"}}]` + "\n"
 	if string(data) != want {
 		t.Errorf("items =\n%s\nwant\n%s", data, want)
 	}
@@ -265,12 +265,12 @@ func newVehicleEndpointRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	router := httprouter.New()
 	router.GET("/v1/vehicles", s.listVehicles)
 	router.GET("/v1/vehicles/:vehicle_entity_id", s.getVehicle)
-	router.GET("/v1/vehicle-position-endpoints/:endpoint_id", s.getVehiclePositionEndpoint)
+	router.GET("/v1/vehicle-position-urls/:vehicle_position_url_id", s.getVehiclePositionEndpoint)
 	return router
 }
 
 // wantIncludedEndpoint checks that a 200 body includes exactly the endpoint,
-// as GET /v1/vehicle-position-endpoints/{endpoint_id} returns it.
+// as GET /v1/vehicle-position-urls/{vehicle_position_url_id} returns it.
 func wantIncludedEndpoint(t *testing.T, router http.Handler, rec *httptest.ResponseRecorder, endpointID int64) {
 	t.Helper()
 	if rec.Code != http.StatusOK {
@@ -282,7 +282,7 @@ func wantIncludedEndpoint(t *testing.T, router http.Handler, rec *httptest.Respo
 	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
 		t.Fatalf("decode body: %v", err)
 	}
-	endpointURL := "/v1/vehicle-position-endpoints/" + strconv.FormatInt(endpointID, 10)
+	endpointURL := "/v1/vehicle-position-urls/" + strconv.FormatInt(endpointID, 10)
 	if len(body.Included) != 1 {
 		t.Fatalf("included has %d entries, want 1: %v", len(body.Included), body.Included)
 	}
@@ -302,7 +302,7 @@ func TestListVehicles_IncludeEndpoint(t *testing.T) {
 	insertVehicle(t, pool, endpointID, "8049")
 	router := newVehicleEndpointRouter(t, pool)
 
-	path := "/v1/vehicles?vehicle_id=8049&endpoint_id=" + strconv.FormatInt(endpointID, 10) + "&include=endpoint"
+	path := "/v1/vehicles?vehicle_id=8049&vehicle_position_url_id=" + strconv.FormatInt(endpointID, 10) + "&include=vehicle_position_url"
 	wantIncludedEndpoint(t, router, doGet(t, router, path, nil), endpointID)
 }
 
@@ -352,9 +352,9 @@ func TestGetVehicle_ReturnsRepresentation(t *testing.T) {
 	}
 	self := vehiclePath(id)
 	want := links{
-		"self":             self,
-		"endpoint":         "/v1/vehicle-position-endpoints/" + strconv.FormatInt(endpointID, 10),
-		"anomaly_episodes": self + "/anomaly-episodes",
+		"self":                 self,
+		"vehicle_position_url": "/v1/vehicle-position-urls/" + strconv.FormatInt(endpointID, 10),
+		"anomaly_episodes":     self + "/anomaly-episodes",
 	}
 	if !reflect.DeepEqual(got.Links, want) {
 		t.Errorf("links = %v, want %v", got.Links, want)
@@ -399,7 +399,7 @@ func TestGetVehicle_IncludeEndpoint(t *testing.T) {
 	id := insertVehicle(t, pool, endpointID, "8049")
 	router := newVehicleEndpointRouter(t, pool)
 
-	wantIncludedEndpoint(t, router, doGet(t, router, vehiclePath(id)+"?include=endpoint", nil), endpointID)
+	wantIncludedEndpoint(t, router, doGet(t, router, vehiclePath(id)+"?include=vehicle_position_url", nil), endpointID)
 }
 
 func TestGetVehicle_ETag(t *testing.T) {
@@ -444,7 +444,7 @@ func TestGetVehicle_IncludeCacheControl(t *testing.T) {
 	s.registerLoader(kindEndpoint, func(_ context.Context, _ *dbgen.Queries, ids []int64) (map[int64]any, error) {
 		reps := make(map[int64]any, len(ids))
 		for _, id := range ids {
-			reps[id] = map[string]any{"endpoint_id": id, "configured": true}
+			reps[id] = map[string]any{"vehicle_position_url_id": id, "configured": true}
 		}
 		return reps, nil
 	})
@@ -457,7 +457,7 @@ func TestGetVehicle_IncludeCacheControl(t *testing.T) {
 		want  string
 	}{
 		{"", "private, max-age=86400"},
-		{"?include=endpoint", "private, max-age=30"},
+		{"?include=vehicle_position_url", "private, max-age=30"},
 	} {
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
 			t.Run(method+tc.query, func(t *testing.T) {

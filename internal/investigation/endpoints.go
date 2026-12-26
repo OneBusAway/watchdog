@@ -13,13 +13,13 @@ import (
 )
 
 // kindEndpoint is the include kind of a vehicle-position endpoint (E07).
-// Every link named endpoint points to one.
-const kindEndpoint resourceKind = "endpoint"
+// Every link named vehicle_position_url points to one.
+const kindEndpoint resourceKind = "vehicle_position_url"
 
 // vehiclePositionEndpoint is one vehicle-position feed URL in a response
 // (E06, E07).
 type vehiclePositionEndpoint struct {
-	EndpointID                   int64   `json:"endpoint_id"`
+	EndpointID                   int64   `json:"vehicle_position_url_id"`
 	ServerID                     int64   `json:"server_id"`
 	NormalizedVehiclePositionURL string  `json:"normalized_vehicle_position_url"`
 	CreatedAt                    apiTime `json:"created_at"`
@@ -43,9 +43,9 @@ type vehiclePositionEndpointList struct {
 var endpointIncludable = map[string]resourceKind{"server": kindServer}
 
 // listServerVehiclePositionEndpoints serves
-// GET /v1/servers/:server_id/vehicle-position-endpoints: every
-// vehicle-position feed URL recorded for one server, by endpoint_id
-// ascending, including URLs no longer configured. An unknown server is a
+// GET /v1/servers/:server_id/vehicle-position-urls: every
+// vehicle-position feed URL recorded for one server, by
+// vehicle_position_url_id ascending, including URLs no longer configured. An unknown server is a
 // 404, not an empty list.
 func (s *InvestigationService) listServerVehiclePositionEndpoints(w http.ResponseWriter, r *http.Request, ps httprouter.Params) {
 	serverID, ok := pathID(ps, "server_id")
@@ -157,7 +157,7 @@ func endpointLinks(row dbgen.VehiclePositionEndpoint) itemLinks {
 		"self": {
 			Kind: kindEndpoint,
 			ID:   row.EndpointID,
-			URL:  "/v1/vehicle-position-endpoints/" + strconv.FormatInt(row.EndpointID, 10),
+			URL:  "/v1/vehicle-position-urls/" + strconv.FormatInt(row.EndpointID, 10),
 		},
 		"server": {
 			Kind: kindServer,
@@ -172,7 +172,7 @@ func endpointLinks(row dbgen.VehiclePositionEndpoint) itemLinks {
 func endpointRepresentation(row dbgen.VehiclePositionEndpoint, l itemLinks, configured configuredEndpoints) vehiclePositionEndpoint {
 	out := l.links()
 	out["vehicle_anomaly_episodes"] = linkWithQuery("/v1/vehicle-anomaly-episodes",
-		url.Values{"endpoint_id": {strconv.FormatInt(row.EndpointID, 10)}})
+		url.Values{"vehicle_position_url_id": {strconv.FormatInt(row.EndpointID, 10)}})
 	isConfigured := false
 	if row.FeedSourceKey != nil {
 		// The full URL, including its query string, decides identity now:
@@ -200,10 +200,10 @@ type vehiclePositionEndpointBody struct {
 }
 
 // getVehiclePositionEndpoint serves
-// GET /v1/vehicle-position-endpoints/:endpoint_id: one vehicle-position feed
+// GET /v1/vehicle-position-urls/:vehicle_position_url_id: one vehicle-position feed
 // URL, and whether its server's current configuration still fetches it.
 func (s *InvestigationService) getVehiclePositionEndpoint(w http.ResponseWriter, r *http.Request, ps httprouter.Params) {
-	id, ok := pathID(ps, "endpoint_id")
+	id, ok := pathID(ps, "vehicle_position_url_id")
 	if !ok {
 		writeNotFound(w)
 		return

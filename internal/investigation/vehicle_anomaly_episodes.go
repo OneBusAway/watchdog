@@ -27,13 +27,13 @@ var vehicleAnomalyCodes = []string{
 
 // vehicleAnomalyEpisodeIncludable uses kindVehicleResponse for both responses, the kind the vehicle-position-response endpoint registers.
 var vehicleAnomalyEpisodeIncludable = map[string]resourceKind{
-	"vehicle":          kindVehicleEntityVehicle,
-	"endpoint":         kindEndpoint,
-	"rule_version":     kindVehicleAnomalyRuleVersion,
-	"opening_response": kindVehicleResponse,
-	"closing_response": kindVehicleResponse,
-	"opening_evidence": kindVehiclePositionEvidence,
-	"evidence":         kindVehicleAnomalyEpisodeEvidence,
+	"vehicle":              kindVehicleEntityVehicle,
+	"vehicle_position_url": kindEndpoint,
+	"rule_version":         kindVehicleAnomalyRuleVersion,
+	"opening_response":     kindVehicleResponse,
+	"closing_response":     kindVehicleResponse,
+	"opening_evidence":     kindVehiclePositionEvidence,
+	"evidence":             kindVehicleAnomalyEpisodeEvidence,
 }
 
 // vehicleAnomalyEpisode is the representation of one vehicle anomaly episode (E25).
@@ -74,10 +74,10 @@ func vehicleAnomalyEpisodeLinks(row dbgen.VehicleAnomalyEpisodeView, openingEvid
 			ID:   row.VehicleEntityID,
 			URL:  "/v1/vehicles/" + strconv.FormatInt(row.VehicleEntityID, 10),
 		},
-		"endpoint": {
+		"vehicle_position_url": {
 			Kind: kindEndpoint,
 			ID:   row.EndpointID,
-			URL:  "/v1/vehicle-position-endpoints/" + strconv.FormatInt(row.EndpointID, 10),
+			URL:  "/v1/vehicle-position-urls/" + strconv.FormatInt(row.EndpointID, 10),
 		},
 		"rule_version": {
 			Kind: kindVehicleAnomalyRuleVersion,
@@ -227,7 +227,7 @@ var vehicleExpectedScheduleStates = []string{
 // listVehicleAnomalyEpisodes serves GET /v1/vehicle-anomaly-episodes.
 func (s *InvestigationService) listVehicleAnomalyEpisodes(w http.ResponseWriter, r *http.Request, _ httprouter.Params) {
 	var bad invalidParams
-	values := parseQuery(r, &bad, "server_id", "agency_id", "endpoint_id", "vehicle_id", "anomaly_type", "status",
+	values := parseQuery(r, &bad, "server_id", "agency_id", "vehicle_position_url_id", "vehicle_id", "anomaly_type", "status",
 		"active_from", "active_to", "opened_from", "opened_to", "open_at", "opening_response_id", "closing_response_id",
 		"gtfs_static_version_id", "recurrence", "route_id", "rule_version_id", "bounding_box_version_id",
 		"position_validation_reason", "attribution_reason", "expected_schedule_state",
@@ -249,7 +249,7 @@ func (s *InvestigationService) listVehicleAnomalyEpisodes(w http.ResponseWriter,
 		ServerID:                 paramID(values, "server_id", &bad),
 		AgencyID:                 agencyID,
 		AgencyNone:               agencyNone,
-		EndpointID:               paramID(values, "endpoint_id", &bad),
+		EndpointID:               paramID(values, "vehicle_position_url_id", &bad),
 		ExternalVehicleID:        paramString(values, "vehicle_id", &bad),
 		AnomalyCode:              paramEnum(values, "anomaly_type", vehicleAnomalyCodes, &bad),
 		Status:                   paramEnum(values, "status", []string{"open", "closed"}, &bad),
@@ -268,8 +268,8 @@ func (s *InvestigationService) listVehicleAnomalyEpisodes(w http.ResponseWriter,
 	// A feed vehicle ID is only unique within one endpoint, so it needs a scope.
 	// An empty vehicle_id is already reported by paramString, so it is not
 	// reported a second time here.
-	if params.ExternalVehicleID != nil && !values.Has("endpoint_id") && !values.Has("server_id") {
-		bad.add("vehicle_id", "requires endpoint_id or server_id")
+	if params.ExternalVehicleID != nil && !values.Has("vehicle_position_url_id") && !values.Has("server_id") {
+		bad.add("vehicle_id", "requires vehicle_position_url_id or server_id")
 	}
 	hasOpenedWindow := values.Has("opened_from") || values.Has("opened_to")
 	hasOpenAt := values.Has("open_at")

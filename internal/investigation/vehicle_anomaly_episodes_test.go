@@ -119,14 +119,14 @@ func TestGetVehicleAnomalyEpisode_ReturnsRepresentation(t *testing.T) {
 		"previous_episode_count":     float64(1),
 		"previous_closed_at":         "2026-10-01T01:00:00Z",
 		"links": map[string]any{
-			"self":             self,
-			"vehicle":          fmt.Sprintf("/v1/vehicles/%d", vc.vehicleEntity),
-			"endpoint":         fmt.Sprintf("/v1/vehicle-position-endpoints/%d", vc.endpointID),
-			"rule_version":     fmt.Sprintf("/v1/vehicle-anomaly-rule-versions/%d", ruleVersionID),
-			"opening_response": fmt.Sprintf("/v1/vehicle-position-responses/%d", openingResponseID),
-			"closing_response": fmt.Sprintf("/v1/vehicle-position-responses/%d", closingResponseID),
-			"opening_evidence": fmt.Sprintf("/v1/vehicle-position-evidence/%d", evidenceID),
-			"evidence":         self + "/evidence",
+			"self":                 self,
+			"vehicle":              fmt.Sprintf("/v1/vehicles/%d", vc.vehicleEntity),
+			"vehicle_position_url": fmt.Sprintf("/v1/vehicle-position-urls/%d", vc.endpointID),
+			"rule_version":         fmt.Sprintf("/v1/vehicle-anomaly-rule-versions/%d", ruleVersionID),
+			"opening_response":     fmt.Sprintf("/v1/vehicle-position-responses/%d", openingResponseID),
+			"closing_response":     fmt.Sprintf("/v1/vehicle-position-responses/%d", closingResponseID),
+			"opening_evidence":     fmt.Sprintf("/v1/vehicle-position-evidence/%d", evidenceID),
+			"evidence":             self + "/evidence",
 		},
 	}
 	if got := decodeEpisodeBody(t, doGet(t, router, self, nil)); !reflect.DeepEqual(got, want) {
@@ -160,12 +160,12 @@ func TestGetVehicleAnomalyEpisode_OpenEpisodeRepresentation(t *testing.T) {
 		"previous_episode_count":     float64(0),
 		"previous_closed_at":         nil,
 		"links": map[string]any{
-			"self":             self,
-			"vehicle":          fmt.Sprintf("/v1/vehicles/%d", vc.vehicleEntity),
-			"endpoint":         fmt.Sprintf("/v1/vehicle-position-endpoints/%d", vc.endpointID),
-			"rule_version":     fmt.Sprintf("/v1/vehicle-anomaly-rule-versions/%d", ruleVersionID),
-			"opening_response": fmt.Sprintf("/v1/vehicle-position-responses/%d", openingResponseID),
-			"evidence":         self + "/evidence",
+			"self":                 self,
+			"vehicle":              fmt.Sprintf("/v1/vehicles/%d", vc.vehicleEntity),
+			"vehicle_position_url": fmt.Sprintf("/v1/vehicle-position-urls/%d", vc.endpointID),
+			"rule_version":         fmt.Sprintf("/v1/vehicle-anomaly-rule-versions/%d", ruleVersionID),
+			"opening_response":     fmt.Sprintf("/v1/vehicle-position-responses/%d", openingResponseID),
+			"evidence":             self + "/evidence",
 		},
 	}
 	if got := decodeEpisodeBody(t, doGet(t, router, self, nil)); !reflect.DeepEqual(got, want) {
@@ -249,9 +249,9 @@ func TestGetVehicleAnomalyEpisode_IncludeEach(t *testing.T) {
 	id := closedAnomalyEpisode(t, vc, episodesNow.Add(-2*time.Hour), episodesNow.Add(-time.Hour), &agencyID)
 	router, calls := newVehicleAnomalyEpisodesRouter(t, pool, allVehicleAnomalyEpisodeKinds...)
 
-	names := []string{"vehicle", "endpoint", "rule_version", "opening_response", "closing_response", "opening_evidence", "evidence"}
+	names := []string{"vehicle", "vehicle_position_url", "rule_version", "opening_response", "closing_response", "opening_evidence", "evidence"}
 	body := decodeEpisodeBody(t, doGet(t, router,
-		vehicleAnomalyEpisodePath(id)+"?include=vehicle,endpoint,rule_version,opening_response,closing_response,opening_evidence,evidence", nil))
+		vehicleAnomalyEpisodePath(id)+"?include=vehicle,vehicle_position_url,rule_version,opening_response,closing_response,opening_evidence,evidence", nil))
 	got := body["included"].(map[string]any)
 	l := body["links"].(map[string]any)
 	if len(got) != len(names) {
@@ -413,15 +413,15 @@ func TestListVehicleAnomalyEpisodes_Filter_server_id(t *testing.T) {
 	wantVehicleEpisodeIDs(t, router, fmt.Sprintf("%s?server_id=%d", vehicleAnomalyEpisodesPath, other.serverID), otherID)
 }
 
-func TestListVehicleAnomalyEpisodes_Filter_endpoint_id(t *testing.T) {
+func TestListVehicleAnomalyEpisodes_Filter_vehicle_position_url_id(t *testing.T) {
 	pool := dbtest.NewMigratedPool(t)
 	vc := newAnomalyVehicle(t, pool)
 	other := otherEndpointVehicle(t, vc)
 	id := openAnomalyEpisode(t, vc, episodesNow.Add(-time.Hour))
 	otherID := openAnomalyEpisode(t, other, episodesNow.Add(-time.Hour))
 	router, _ := newVehicleAnomalyEpisodesRouter(t, pool)
-	wantVehicleEpisodeIDs(t, router, fmt.Sprintf("%s?endpoint_id=%d", vehicleAnomalyEpisodesPath, vc.endpointID), id)
-	wantVehicleEpisodeIDs(t, router, fmt.Sprintf("%s?endpoint_id=%d", vehicleAnomalyEpisodesPath, other.endpointID), otherID)
+	wantVehicleEpisodeIDs(t, router, fmt.Sprintf("%s?vehicle_position_url_id=%d", vehicleAnomalyEpisodesPath, vc.endpointID), id)
+	wantVehicleEpisodeIDs(t, router, fmt.Sprintf("%s?vehicle_position_url_id=%d", vehicleAnomalyEpisodesPath, other.endpointID), otherID)
 }
 
 // TestListVehicleAnomalyEpisodes_Filter_vehicle_id checks that vehicle_id
@@ -435,7 +435,7 @@ func TestListVehicleAnomalyEpisodes_Filter_vehicle_id(t *testing.T) {
 	openAnomalyEpisode(t, vc.withVehicle(t, "veh-2"), episodesNow.Add(-time.Hour))
 	router, _ := newVehicleAnomalyEpisodesRouter(t, pool)
 	wantVehicleEpisodeIDs(t, router,
-		fmt.Sprintf("%s?vehicle_id=veh-1&endpoint_id=%d", vehicleAnomalyEpisodesPath, vc.endpointID), id)
+		fmt.Sprintf("%s?vehicle_id=veh-1&vehicle_position_url_id=%d", vehicleAnomalyEpisodesPath, vc.endpointID), id)
 	wantVehicleEpisodeIDs(t, router,
 		fmt.Sprintf("%s?vehicle_id=veh-1&server_id=%d", vehicleAnomalyEpisodesPath, vc.serverID), elsewhereID, id)
 }

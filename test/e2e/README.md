@@ -146,4 +146,4 @@ Watchdog keeps history between runs until `make e2e-down`. To stay independent o
 
 ## Notes
 
-- Watchdog writes to the database only on a tick where an episode opens, changes or closes. A healthy agency therefore has no vehicles, vehicle-position endpoints or responses in the API.
+- Watchdog writes to the database only on a tick where an episode opens, changes or closes. A healthy agency therefore has no vehicles, vehicle-position URLs or responses in the API.

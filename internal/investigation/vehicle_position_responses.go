@@ -14,13 +14,13 @@ import (
 // vehiclePositionResponseIncludable maps each link that can be included (E28) to
 // its kind. The endpoint loader comes from #221.
 var vehiclePositionResponseIncludable = map[string]resourceKind{
-	"endpoint": kindEndpoint,
+	"vehicle_position_url": kindEndpoint,
 }
 
 // vehiclePositionResponse is the representation of one stored feed response (E28).
 type vehiclePositionResponse struct {
 	VehiclePositionResponseID int64    `json:"vehicle_position_response_id"`
-	EndpointID                int64    `json:"endpoint_id"`
+	EndpointID                int64    `json:"vehicle_position_url_id"`
 	ObservedAt                apiTime  `json:"observed_at"`
 	SourceHeaderTime          *apiTime `json:"source_header_time"`
 	Incrementality            string   `json:"incrementality"`
@@ -39,10 +39,10 @@ type vehiclePositionResponseBody struct {
 func vehiclePositionResponseLinks(row dbgen.VehiclePositionResponse) itemLinks {
 	return itemLinks{
 		"self": {URL: "/v1/vehicle-position-responses/" + strconv.FormatInt(row.VehiclePositionResponseID, 10)},
-		"endpoint": {
+		"vehicle_position_url": {
 			Kind: kindEndpoint,
 			ID:   row.EndpointID,
-			URL:  "/v1/vehicle-position-endpoints/" + strconv.FormatInt(row.EndpointID, 10),
+			URL:  "/v1/vehicle-position-urls/" + strconv.FormatInt(row.EndpointID, 10),
 		},
 	}
 }

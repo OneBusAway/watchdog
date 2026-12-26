@@ -60,14 +60,14 @@ func TestGetVehiclePositionResponse_ReturnsRepresentation(t *testing.T) {
 	}
 	want := fmt.Sprintf(`{
 		"vehicle_position_response_id": %d,
-		"endpoint_id": %d,
+		"vehicle_position_url_id": %d,
 		"observed_at": "2026-11-01T10:00:00Z",
 		"source_header_time": "2026-11-01T09:59:59Z",
 		"incrementality": "FULL_DATASET",
 		"payload_sha256": %q,
 		"links": {
 			"self": "/v1/vehicle-position-responses/%d",
-			"endpoint": "/v1/vehicle-position-endpoints/%d"
+			"vehicle_position_url": "/v1/vehicle-position-urls/%d"
 		}
 	}`, id, endpointID, responseSHA, id, endpointID)
 	assertJSONEqual(t, want, rec.Body.Bytes())
@@ -188,7 +188,7 @@ func TestGetVehiclePositionResponse_CacheControl(t *testing.T) {
 
 	for _, tc := range []struct{ path, cacheControl string }{
 		{path, "private, max-age=86400"},
-		{path + "?include=endpoint", "private, max-age=30"},
+		{path + "?include=vehicle_position_url", "private, max-age=30"},
 	} {
 		rec := doGet(t, router, tc.path, nil)
 		if rec.Code != http.StatusOK {
@@ -213,7 +213,7 @@ func TestGetVehiclePositionResponse_IncludeEndpoint(t *testing.T) {
 	id, endpointID := insertResponseFull(t, pool)
 	router := newVehiclePositionResponsesRouter(t, pool)
 
-	rec := doGet(t, router, fmt.Sprintf("%s/%d?include=endpoint", vehiclePositionResponsesPath, id), nil)
+	rec := doGet(t, router, fmt.Sprintf("%s/%d?include=vehicle_position_url", vehiclePositionResponsesPath, id), nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body %s", rec.Code, rec.Body)
 	}
@@ -223,7 +223,7 @@ func TestGetVehiclePositionResponse_IncludeEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	endpointURL := fmt.Sprintf("/v1/vehicle-position-endpoints/%d", endpointID)
+	endpointURL := fmt.Sprintf("/v1/vehicle-position-urls/%d", endpointID)
 	if _, ok := body.Included[endpointURL]; !ok {
 		t.Errorf("included has no %s; keys = %v", endpointURL, body.Included)
 	}
