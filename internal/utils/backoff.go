@@ -89,7 +89,7 @@ func NextBackoffDelayWithCap(backoffDelay, maxBackoff time.Duration) time.Durati
 	if backoffDelay <= 0 {
 		return 0
 	}
-	if backoffDelay >= maxBackoff/BackoffFactor {
+	if backoffDelay > maxBackoff/BackoffFactor {
 		return maxBackoff
 	}
 	return backoffDelay * BackoffFactor
