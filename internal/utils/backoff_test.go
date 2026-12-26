@@ -3,6 +3,7 @@ package utils
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -127,4 +128,38 @@ type roundTripperFunc func(req *http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func TestNextRetryAtWithCap_NoOverflow(t *testing.T) {
+	maxBackoff := time.Duration(math.MaxInt64)
+
+	before := time.Now().UTC()
+	got := NextRetryAtWithCap(maxBackoff-1, maxBackoff)
+	after := time.Now().UTC()
+	if got.Before(before) {
+		t.Fatalf("NextRetryAtWithCap(MaxInt64-1, MaxInt64) = %v, expected not before %v", got, before)
+	}
+	if got.After(after.Add(maxBackoff)) {
+		t.Fatalf("NextRetryAtWithCap(MaxInt64-1, MaxInt64) = %v, expected not after %v", got, after.Add(maxBackoff))
+	}
+
+	before = time.Now().UTC()
+	got = NextRetryAtWithCap(maxBackoff, maxBackoff)
+	if got.Before(before) {
+		t.Fatalf("NextRetryAtWithCap(MaxInt64, MaxInt64) = %v, expected not before %v", got, before)
+	}
+
+	before = time.Now().UTC()
+	got = NextRetryAtWithCap(-time.Second, maxBackoff)
+	after = time.Now().UTC()
+	if got.Before(before) || got.After(after) {
+		t.Fatalf("NextRetryAtWithCap(-1s, MaxInt64) = %v, expected within [%v, %v]", got, before, after)
+	}
+
+	before = time.Now().UTC()
+	got = NextRetryAtWithCap(time.Second, 0)
+	after = time.Now().UTC()
+	if got.Before(before) || got.After(after) {
+		t.Fatalf("NextRetryAtWithCap(1s, 0) = %v, expected within [%v, %v]", got, before, after)
+	}
 }

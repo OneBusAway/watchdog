@@ -64,12 +64,20 @@ func CalculateNextRetryAt(backoff time.Duration) time.Time {
 
 // NextRetryAtWithCap is CalculateNextRetryAt with an explicit cap.
 func NextRetryAtWithCap(backoff, maxBackoff time.Duration) time.Time {
-	jitter := time.Duration(rand.Float64() * float64(backoff) * JitterFactor)
-	backoff += jitter
-	if backoff > maxBackoff {
-		backoff = maxBackoff
+	now := time.Now().UTC()
+	if maxBackoff <= 0 || backoff <= 0 {
+		return now
 	}
-	return time.Now().Add(backoff).UTC()
+	if backoff >= maxBackoff {
+		return now.Add(maxBackoff)
+	}
+	jitter := time.Duration(rand.Float64() * float64(backoff) * JitterFactor)
+	if jitter > maxBackoff-backoff {
+		backoff = maxBackoff
+	} else {
+		backoff += jitter
+	}
+	return now.Add(backoff)
 }
 
 // CalculateNewBackoffDelay increases the given backoff delay by BackoffFactor.
