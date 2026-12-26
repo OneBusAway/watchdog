@@ -52,6 +52,17 @@ func decodeEpisodeCounts(t *testing.T, rec *httptest.ResponseRecorder) episodeCo
 	return body
 }
 
+func decodeEpisodeCountsRaw(t *testing.T, rec *httptest.ResponseRecorder) map[string]json.RawMessage {
+	t.Helper()
+
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode raw body: %v", err)
+	}
+
+	return body
+}
+
 type trip struct {
 	pool                               *pgxpool.Pool
 	serverID, agencyID, reportedTripID int64
@@ -196,6 +207,19 @@ func TestGetEpisodeCounts_AllTypesPresent(t *testing.T) {
 
 	rec := doGet(t, router, "/v1/episode-counts?from=2026-10-17T00:00:00Z&to=2026-10-24T00:00:00Z", nil)
 	body := decodeEpisodeCounts(t, rec)
+	rawBody := decodeEpisodeCountsRaw(t, rec)
+
+	if value, exists := rawBody["episode_type"]; !exists || string(value) != "null" {
+		t.Errorf("episode_type = %s, want null", value)
+	}
+
+	if value, exists := rawBody["group_by"]; !exists || string(value) != "null" {
+		t.Errorf("group_by = %s, want null", value)
+	}
+
+	if value, exists := rawBody["groups_truncated"]; !exists || string(value) != "false" {
+		t.Errorf("groups_truncated = %s, want false", value)
+	}
 
 	if got := rec.Header().Get("Content-Type"); got != "application/json" {
 		t.Errorf("Content-Type = %q, want application/json", got)
@@ -644,6 +668,19 @@ func TestGetEpisodeCounts_EpisodeTypeOnly(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200", rec.Code)
 	}
+	rawBody := decodeEpisodeCountsRaw(t, rec)
+
+	if value, exists := rawBody["episode_type"]; !exists || string(value) != `"unmatched_stop"` {
+		t.Errorf("episode_type = %s, want %q", value, "unmatched_stop")
+	}
+
+	if value, exists := rawBody["group_by"]; !exists || string(value) != "null" {
+		t.Errorf("group_by = %s, want null", value)
+	}
+
+	if value, exists := rawBody["groups_truncated"]; !exists || string(value) != "false" {
+		t.Errorf("groups_truncated = %s, want false", value)
+	}
 	var body map[string]any
 	json.Unmarshal(rec.Body.Bytes(), &body)
 	if body["episode_type"] != "unmatched_stop" {
@@ -698,6 +735,20 @@ func TestGetEpisodeCounts_GroupLinks(t *testing.T) {
 	rec := doGet(t, router, "/v1/episode-counts?from=2026-10-17T00:00:00Z&to=2026-10-24T00:00:00Z&episode_type=unmatched_stop&group_by=static_found", map[string]string{"Authorization": "Bearer " + testToken})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body %s", rec.Code, rec.Body)
+	}
+	rawBody := decodeEpisodeCountsRaw(t, rec)
+
+	if value, exists := rawBody["episode_type"]; !exists || string(value) != `"unmatched_stop"` {
+		t.Errorf("episode_type = %s, want %q", value, "unmatched_stop")
+	}
+
+	if value, exists := rawBody["group_by"]; !exists || string(value) != `"static_found"` {
+		t.Errorf("group_by = %s, want %q", value, "static_found")
+
+	}
+
+	if value, exists := rawBody["groups_truncated"]; !exists || string(value) != "false" {
+		t.Errorf("groups_truncated = %s, want false", value)
 	}
 	var body map[string]any
 	json.Unmarshal(rec.Body.Bytes(), &body)
@@ -1062,6 +1113,19 @@ func TestGetEpisodeCounts_EntityMixedTypes(t *testing.T) {
 	rec := doGet(t, router, "/v1/episode-counts?from=2026-10-17T00:00:00Z&to=2026-10-24T00:00:00Z&group_by=entity", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body %s", rec.Code, rec.Body)
+	}
+	rawBody := decodeEpisodeCountsRaw(t, rec)
+
+	if value, exists := rawBody["episode_type"]; !exists || string(value) != "null" {
+		t.Errorf("episode_type = %s, want null", value)
+	}
+
+	if value, exists := rawBody["group_by"]; !exists || string(value) != `"entity"` {
+		t.Errorf("group_by = %s, want %q", value, "entity")
+	}
+
+	if value, exists := rawBody["groups_truncated"]; !exists || string(value) != "false" {
+		t.Errorf("groups_truncated = %s, want false", value)
 	}
 	var body map[string]any
 	json.Unmarshal(rec.Body.Bytes(), &body)
