@@ -236,7 +236,7 @@ func TestServerItems_Representation(t *testing.T) {
 		`"agencies":"/v1/servers/7/agencies",` +
 		`"gtfs_static_versions":"/v1/gtfs-static-versions?server_id=7",` +
 		`"self":"/v1/servers/7",` +
-		`"vehicle_position_endpoints":"/v1/servers/7/vehicle-position-endpoints"}}]` + "\n"
+		`"vehicle_position_urls":"/v1/servers/7/vehicle-position-urls"}}]` + "\n"
 	if string(data) != want {
 		t.Errorf("body =\n%s\nwant\n%s", data, want)
 	}
@@ -280,7 +280,7 @@ func TestGetServer_ReturnsRepresentation(t *testing.T) {
 		`"agencies":"/v1/servers/7/agencies",` +
 		`"gtfs_static_versions":"/v1/gtfs-static-versions?server_id=7",` +
 		`"self":"/v1/servers/7",` +
-		`"vehicle_position_endpoints":"/v1/servers/7/vehicle-position-endpoints"}}` + "\n"
+		`"vehicle_position_urls":"/v1/servers/7/vehicle-position-urls"}}` + "\n"
 	if got := rec.Body.String(); got != want {
 		t.Errorf("body =\n%s\nwant\n%s", got, want)
 	}

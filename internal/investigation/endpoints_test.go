@@ -33,10 +33,10 @@ func newEndpointsRouter(t *testing.T, pool *pgxpool.Pool, servers ...models.ObaS
 	s.Servers = func() []models.ObaServer { return servers }
 
 	router := httprouter.New()
-	router.GET("/v1/servers/:server_id/vehicle-position-endpoints", s.listServerVehiclePositionEndpoints)
-	router.HEAD("/v1/servers/:server_id/vehicle-position-endpoints", s.listServerVehiclePositionEndpoints)
-	router.GET("/v1/vehicle-position-endpoints/:endpoint_id", s.getVehiclePositionEndpoint)
-	router.HEAD("/v1/vehicle-position-endpoints/:endpoint_id", s.getVehiclePositionEndpoint)
+	router.GET("/v1/servers/:server_id/vehicle-position-urls", s.listServerVehiclePositionEndpoints)
+	router.HEAD("/v1/servers/:server_id/vehicle-position-urls", s.listServerVehiclePositionEndpoints)
+	router.GET("/v1/vehicle-position-urls/:vehicle_position_url_id", s.getVehiclePositionEndpoint)
+	router.HEAD("/v1/vehicle-position-urls/:vehicle_position_url_id", s.getVehiclePositionEndpoint)
 	router.GET("/v1/servers/:server_id", s.getServer)
 	return router
 }
@@ -51,7 +51,7 @@ func insertEndpoint(t *testing.T, pool *pgxpool.Pool, serverID int64, normalized
 }
 
 func endpointsPath(serverID int64) string {
-	return "/v1/servers/" + strconv.FormatInt(serverID, 10) + "/vehicle-position-endpoints"
+	return "/v1/servers/" + strconv.FormatInt(serverID, 10) + "/vehicle-position-urls"
 }
 
 // configuredServer is a configuration entry for baseURL fetching the given
@@ -67,7 +67,7 @@ func configuredServer(baseURL string, vehiclePositionURLs ...string) models.ObaS
 // endpointListBody is the E06 body as a client decodes it.
 type endpointListBody struct {
 	Items []struct {
-		EndpointID int64             `json:"endpoint_id"`
+		EndpointID int64             `json:"vehicle_position_url_id"`
 		Configured bool              `json:"configured"`
 		Links      map[string]string `json:"links"`
 	} `json:"items"`
@@ -91,22 +91,22 @@ func decodeEndpoints(t *testing.T, rec *httptest.ResponseRecorder) endpointListB
 func TestListServerVehiclePositionEndpoints_Registered(t *testing.T) {
 	_, router := newTestService(t)
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
-		if h, _, _ := router.Lookup(method, "/v1/servers/1/vehicle-position-endpoints"); h == nil {
-			t.Errorf("%s /v1/servers/:server_id/vehicle-position-endpoints is not registered", method)
+		if h, _, _ := router.Lookup(method, "/v1/servers/1/vehicle-position-urls"); h == nil {
+			t.Errorf("%s /v1/servers/:server_id/vehicle-position-urls is not registered", method)
 		}
 	}
 }
 
 func TestListServerVehiclePositionEndpoints_RejectsUnknownParameter(t *testing.T) {
 	router := newEndpointsRouter(t, nil)
-	wantInvalidParam(t, doGet(t, router, "/v1/servers/1/vehicle-position-endpoints?foo=1", nil), "foo")
+	wantInvalidParam(t, doGet(t, router, "/v1/servers/1/vehicle-position-urls?foo=1", nil), "foo")
 }
 
 func TestListServerVehiclePositionEndpoints_RejectsBadInclude(t *testing.T) {
 	router := newEndpointsRouter(t, nil)
 	for _, query := range []string{"include=self", "include=vehicle_anomaly_episodes", "include=", "include=server,server"} {
 		t.Run(query, func(t *testing.T) {
-			wantInvalidParam(t, doGet(t, router, "/v1/servers/1/vehicle-position-endpoints?"+query, nil), "include")
+			wantInvalidParam(t, doGet(t, router, "/v1/servers/1/vehicle-position-urls?"+query, nil), "include")
 		})
 	}
 }
@@ -116,7 +116,7 @@ func TestListServerVehiclePositionEndpoints_MalformedServerIDReturns404(t *testi
 	router := newEndpointsRouter(t, nil)
 	for _, id := range []string{"abc", "0", "-1", "07"} {
 		t.Run(id, func(t *testing.T) {
-			wantNotFound(t, doGet(t, router, "/v1/servers/"+id+"/vehicle-position-endpoints", nil))
+			wantNotFound(t, doGet(t, router, "/v1/servers/"+id+"/vehicle-position-urls", nil))
 		})
 	}
 }
@@ -125,7 +125,7 @@ func TestListServerVehiclePositionEndpoints_UnknownServer(t *testing.T) {
 	pool := dbtest.NewMigratedPool(t)
 	insertServer(t, pool, "https://example.com", "Example")
 	router := newEndpointsRouter(t, pool)
-	wantNotFound(t, doGet(t, router, "/v1/servers/999999/vehicle-position-endpoints", nil))
+	wantNotFound(t, doGet(t, router, "/v1/servers/999999/vehicle-position-urls", nil))
 }
 
 func TestListServerVehiclePositionEndpoints_KnownServerWithNoEndpoints(t *testing.T) {
@@ -164,20 +164,20 @@ func TestListServerVehiclePositionEndpoints_ReturnsRepresentation(t *testing.T) 
 	router := newEndpointsRouter(t, pool,
 		configuredServer("https://example.com", "https://feeds.example.com/vp?key=secret"))
 
-	rec := doGet(t, router, "/v1/servers/7/vehicle-position-endpoints", nil)
+	rec := doGet(t, router, "/v1/servers/7/vehicle-position-urls", nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body %s", rec.Code, rec.Body)
 	}
 	if got := rec.Header().Get("Content-Type"); got != "application/json" {
 		t.Errorf("Content-Type = %q, want application/json", got)
 	}
-	want := `{"items":[{"endpoint_id":50,"server_id":7,` +
+	want := `{"items":[{"vehicle_position_url_id":50,"server_id":7,` +
 		`"normalized_vehicle_position_url":"https://feeds.example.com/vp",` +
 		`"created_at":"2026-10-24T14:05:30.123456Z","configured":true,"links":{` +
-		`"self":"/v1/vehicle-position-endpoints/50",` +
+		`"self":"/v1/vehicle-position-urls/50",` +
 		`"server":"/v1/servers/7",` +
-		`"vehicle_anomaly_episodes":"/v1/vehicle-anomaly-episodes?endpoint_id=50"}}],` +
-		`"links":{"self":"/v1/servers/7/vehicle-position-endpoints"}}` + "\n"
+		`"vehicle_anomaly_episodes":"/v1/vehicle-anomaly-episodes?vehicle_position_url_id=50"}}],` +
+		`"links":{"self":"/v1/servers/7/vehicle-position-urls"}}` + "\n"
 	if got := rec.Body.String(); got != want {
 		t.Errorf("body =\n%s\nwant\n%s", got, want)
 	}
@@ -205,7 +205,7 @@ func TestListServerVehiclePositionEndpoints_OrderedByID(t *testing.T) {
 		got = append(got, item.EndpointID)
 	}
 	if want := []int64{10, 20, 30}; !reflect.DeepEqual(got, want) {
-		t.Errorf("endpoint_ids = %v, want %v", got, want)
+		t.Errorf("vehicle_position_url_ids = %v, want %v", got, want)
 	}
 }
 
@@ -332,14 +332,14 @@ func TestConfiguredVehiclePositionSources(t *testing.T) {
 }
 
 func endpointPath(endpointID int64) string {
-	return "/v1/vehicle-position-endpoints/" + strconv.FormatInt(endpointID, 10)
+	return "/v1/vehicle-position-urls/" + strconv.FormatInt(endpointID, 10)
 }
 
 func TestGetVehiclePositionEndpoint_Registered(t *testing.T) {
 	_, router := newTestService(t)
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
-		if h, _, _ := router.Lookup(method, "/v1/vehicle-position-endpoints/1"); h == nil {
-			t.Errorf("%s /v1/vehicle-position-endpoints/:endpoint_id is not registered", method)
+		if h, _, _ := router.Lookup(method, "/v1/vehicle-position-urls/1"); h == nil {
+			t.Errorf("%s /v1/vehicle-position-urls/:vehicle_position_url_id is not registered", method)
 		}
 	}
 }
@@ -382,12 +382,12 @@ func TestGetVehiclePositionEndpoint_ReturnsRepresentation(t *testing.T) {
 				t.Errorf("Content-Type = %q, want application/json", got)
 			}
 			id := strconv.FormatInt(tc.id, 10)
-			want := `{"endpoint_id":` + id + `,"server_id":7,` +
+			want := `{"vehicle_position_url_id":` + id + `,"server_id":7,` +
 				`"normalized_vehicle_position_url":"` + tc.url + `",` +
 				`"created_at":"2026-10-24T14:05:30.123456Z","configured":` + tc.configured + `,"links":{` +
-				`"self":"/v1/vehicle-position-endpoints/` + id + `",` +
+				`"self":"/v1/vehicle-position-urls/` + id + `",` +
 				`"server":"/v1/servers/7",` +
-				`"vehicle_anomaly_episodes":"/v1/vehicle-anomaly-episodes?endpoint_id=` + id + `"}}` + "\n"
+				`"vehicle_anomaly_episodes":"/v1/vehicle-anomaly-episodes?vehicle_position_url_id=` + id + `"}}` + "\n"
 			if got := rec.Body.String(); got != want {
 				t.Errorf("body =\n%s\nwant\n%s", got, want)
 			}
@@ -408,7 +408,7 @@ func TestGetVehiclePositionEndpoint_MalformedIDReturns404(t *testing.T) {
 	router := newEndpointsRouter(t, nil)
 	for _, id := range []string{"abc", "0", "-1", "07"} {
 		t.Run(id, func(t *testing.T) {
-			wantNotFound(t, doGet(t, router, "/v1/vehicle-position-endpoints/"+id, nil))
+			wantNotFound(t, doGet(t, router, "/v1/vehicle-position-urls/"+id, nil))
 		})
 	}
 }
@@ -510,7 +510,7 @@ func TestGetVehiclePositionEndpoint_Head(t *testing.T) {
 }
 
 // TestEndpointLoader checks that endpoints on two servers load in one query,
-// each exactly as GET /v1/vehicle-position-endpoints/{endpoint_id} returns
+// each exactly as GET /v1/vehicle-position-urls/{vehicle_position_url_id} returns
 // it, including configured.
 func TestEndpointLoader(t *testing.T) {
 	pool := dbtest.NewMigratedPool(t)
