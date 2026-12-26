@@ -32,8 +32,8 @@ Each endpoint has a stable identifier (E01–E41). [Section 2](#2-investigation-
 | E03 | `GET /v1/servers/{server_id}` | One server | UC-11 |
 | E04 | `GET /v1/servers/{server_id}/agencies` | Agencies seen on a server; filter `external_agency_id` resolves an agency's ID | UC-10 |
 | E05 | `GET /v1/agencies/{agency_id}` | One agency | UC-10 |
-| E06 | `GET /v1/servers/{server_id}/vehicle-position-endpoints` | Vehicle-position feed URLs a server has used | UC-08, UC-11 |
-| E07 | `GET /v1/vehicle-position-endpoints/{endpoint_id}` | One feed URL | UC-08, UC-11 |
+| E06 | `GET /v1/servers/{server_id}/vehicle-position-urls` | Vehicle-position feed URLs a server has used | UC-08, UC-11 |
+| E07 | `GET /v1/vehicle-position-urls/{vehicle_position_url_id}` | One feed URL | UC-08, UC-11 |
 
 **Unmatched stops and trips**
 
@@ -57,7 +57,7 @@ Each endpoint has a stable identifier (E01–E41). [Section 2](#2-investigation-
 
 | ID | Endpoint | Returns | Use cases |
 |---|---|---|---|
-| E21 | `GET /v1/vehicles` | Vehicles, looked up by `vehicle_id` with `endpoint_id` or `server_id` | UC-06 |
+| E21 | `GET /v1/vehicles` | Vehicles, looked up by `vehicle_id` with `vehicle_position_url_id` or `server_id` | UC-06 |
 | E22 | `GET /v1/vehicles/{vehicle_entity_id}` | One vehicle | UC-06 |
 | E23 | `GET /v1/vehicles/{vehicle_entity_id}/anomaly-episodes` | Every anomaly episode for that vehicle | UC-06, UC-13, UC-17 |
 | E24 | `GET /v1/vehicle-anomaly-episodes` | Vehicle anomaly episodes, filtered and paginated | UC-06, UC-07, UC-08, UC-11, UC-14, UC-20 |
@@ -238,8 +238,8 @@ This section defines the use cases the API must support. Each use case states wh
 - **Objective:** Identify which vehicles were affected and which feed URL served them.
 - **Questions answered:** Q15, Q17, Q24, Q25.
 - **Procedure:**
-  1. `GET /v1/vehicle-anomaly-episodes?anomaly_type=stale_source_timestamp&endpoint_id=` for the period, or `status=open` during the incident.
-  2. Follow `links.endpoint` to confirm the feed URL.
+  1. `GET /v1/vehicle-anomaly-episodes?anomaly_type=stale_source_timestamp&vehicle_position_url_id=` for the period, or `status=open` during the incident.
+  2. Follow `links.vehicle_position_url` to confirm the feed URL.
   3. Follow `links.opening_response` to check whether the feed was a full snapshot or a differential update.
 - **Value to the observer:** Determines whether a degradation affects a few vehicles (device-level) or most of the fleet (feed-level), which decides who should be contacted.
 - **Limitations:** Aggregate trends remain in Prometheus. The API provides the entity-level detail behind them.
@@ -273,10 +273,10 @@ This section defines the use cases the API must support. Each use case states wh
 - **Objective:** Attribute each incident to the URL that actually supplied it.
 - **Questions answered:** Q17, Q15.
 - **Procedure:**
-  1. `GET /v1/servers/{id}/vehicle-position-endpoints` lists every URL the server has used, including ones no longer configured.
-  2. Filter `GET /v1/vehicle-anomaly-episodes` by each `endpoint_id`.
+  1. `GET /v1/servers/{id}/vehicle-position-urls` lists every URL the server has used, including ones no longer configured.
+  2. Filter `GET /v1/vehicle-anomaly-episodes` by each `vehicle_position_url_id`.
 - **Value to the observer:** Prevents incidents from an old feed being attributed to its replacement, which matters when a provider migration is being evaluated.
-- **Limitations:** A changed URL is treated as a different endpoint. Watchdog does not record that two URLs served the same logical feed.
+- **Limitations:** A changed URL is treated as a different vehicle-position URL. Watchdog does not record that two URLs served the same logical feed.
 
 #### UC-12: Determine how a vehicle anomaly ended
 
@@ -429,7 +429,7 @@ Each question below can be answered from the stored data. The use cases above re
 |---|---|---|
 | Q15 | Which vehicles had anomalies of a given type during a time range? | `GET /v1/vehicle-anomaly-episodes` with `anomaly_type` and a window |
 | Q16 | When did each anomaly begin and end, and what condition closed it? | Vehicle anomaly episode document |
-| Q17 | Which vehicle-position feed URL reported it? | `GET /v1/vehicle-position-endpoints/{id}` |
+| Q17 | Which vehicle-position feed URL reported it? | `GET /v1/vehicle-position-urls/{id}` |
 | Q18 | What did the vehicle report when the anomaly opened, changed and closed? | `GET /v1/vehicle-anomaly-episodes/{id}/evidence` |
 | Q19 | Why were the coordinates considered invalid? | Evidence `position_validation_reason` |
 | Q20 | Which bounding box was applied? | `GET /v1/bounding-box-versions/{id}` |
@@ -553,7 +553,7 @@ The following cannot be established from the stored data. The API must not prese
 - **Opened window and instant:** `opened_from`/`opened_to` select episodes that opened in `[opened_from, opened_to)`, at most 31 days apart. `open_at` selects episodes open at that instant. Either one replaces the default 24-hour active window.
 - **Scoped filters:**
   - `stop_id` and `trip_id` require `agency_id`.
-  - `vehicle_id` requires `endpoint_id` or `server_id`.
+  - `vehicle_id` requires `vehicle_position_url_id` or `server_id`.
 - **Clusters:** `/v1/unmatched-stop-clusters` requires `server_id` and `at`.
 - **Counts:** `/v1/episode-counts` requires `from` and `to`, at most 31 days apart. `group_by` requires `episode_type` when the dimension applies to only some types, and `group_by=opened_hour` allows at most 7 days (D26).
 - **Unattributed vehicles:** `agency_id=none` is accepted only by `/v1/vehicle-anomaly-episodes`.
@@ -581,7 +581,7 @@ The following cannot be established from the stored data. The API must not prese
 Every representation has a `links` object of absolute-path URIs:
 - `self` always.
 - `next` on paged collections.
-- Related resources by name, for example `server`, `agency`, `reported_stop`, `reported_trip`, `opening_response`, `closing_response`, `static_contexts`, `evidence`, `opening_evidence`, `vehicle`, `endpoint`, `rule_version`, `bounding_box_version`, `gtfs_static_version`.
+- Related resources by name, for example `server`, `agency`, `reported_stop`, `reported_trip`, `opening_response`, `closing_response`, `static_contexts`, `evidence`, `opening_evidence`, `vehicle`, `vehicle_position_url`, `rule_version`, `bounding_box_version`, `gtfs_static_version`.
 
 A link is omitted when the target does not exist, such as `closing_response` on an open episode.
 
@@ -599,7 +599,7 @@ Rules:
 
 - **Include names are link names.** Each name in `include` must be a link the resource's representation can carry.
 - **Which links can be included follows from the kind of link** (D1):
-  - every to-one link, on single resources and on collections, for example `reported_stop`, `agency`, `server`, `opening_response`, `closing_response`, `vehicle`, `endpoint`, `rule_version`, `gtfs_static_version`, `bounding_box_version` and `episode`;
+  - every to-one link, on single resources and on collections, for example `reported_stop`, `agency`, `server`, `opening_response`, `closing_response`, `vehicle`, `vehicle_position_url`, `rule_version`, `gtfs_static_version`, `bounding_box_version` and `episode`;
   - the two to-many links bounded by one episode: `static_contexts` and `evidence` (both unpaginated, D22). Other to-many links, such as a server's `agencies`, cannot be included;
   - never `self` or `next`.
 
@@ -677,8 +677,8 @@ This section describes every endpoint listed in [Section 1](#1-supported-endpoin
 | E03 | `/v1/servers/{server_id}` | One server: `normalized_base_url`, `display_name`, `created_at`, `configured` (D12). | `onebusaway_server` |
 | E04 | `/v1/servers/{server_id}/agencies` | Agencies seen on the server. Optional filter `external_agency_id`: returns the matching agency or an empty list (D10). | `agency` |
 | E05 | `/v1/agencies/{agency_id}` | One agency: `external_agency_id`, `current_name`. | `agency` |
-| E06 | `/v1/servers/{server_id}/vehicle-position-endpoints` | Feed sources used by the server, including ones no longer configured, each with `configured` (D12). | `vehicle_position_endpoint` |
-| E07 | `/v1/vehicle-position-endpoints/{endpoint_id}` | One feed source, with credentials already removed, and `configured` (D12). | `vehicle_position_endpoint` |
+| E06 | `/v1/servers/{server_id}/vehicle-position-urls` | Feed sources used by the server, including ones no longer configured, each with `configured` (D12). | `vehicle_position_endpoint` |
+| E07 | `/v1/vehicle-position-urls/{vehicle_position_url_id}` | One feed source, with credentials already removed, and `configured` (D12). | `vehicle_position_endpoint` |
 
 ### 4.3 Unmatched stops and trips
 
@@ -717,8 +717,8 @@ This section describes every endpoint listed in [Section 1](#1-supported-endpoin
 
 | ID | Endpoint | Description | Source tables |
 |---|---|---|---|
-| E21 | `/v1/vehicles` | Looks up a vehicle by its feed vehicle ID. Requires `vehicle_id` and either `endpoint_id` or `server_id`. | `vehicle_entity` |
-| E22 | `/v1/vehicles/{vehicle_entity_id}` | One vehicle identity, linked to its endpoint. | `vehicle_entity` |
+| E21 | `/v1/vehicles` | Looks up a vehicle by its feed vehicle ID. Requires `vehicle_id` and either `vehicle_position_url_id` or `server_id`. | `vehicle_entity` |
+| E22 | `/v1/vehicles/{vehicle_entity_id}` | One vehicle identity, linked to its vehicle-position URL. | `vehicle_entity` |
 | E23 | `/v1/vehicles/{vehicle_entity_id}/anomaly-episodes` | Every retained anomaly episode for the vehicle. Accepts `anomaly_type`, `status`, `active_from`, `active_to`. | `vehicle_anomaly_episode` |
 | E24 | `/v1/vehicle-anomaly-episodes` | Vehicle anomaly episodes. Filters below. | `vehicle_anomaly_episode_view` (D29) |
 | E25 | `/v1/vehicle-anomaly-episodes/{episode_id}` | One episode: type, rule version, `opened_at`, `closed_at`, `close_reason`, `previous_episode_count`, `previous_closed_at` (D28). | as E24 |
@@ -732,7 +732,7 @@ This section describes every endpoint listed in [Section 1](#1-supported-endpoin
 | E33 | `/v1/vehicle-anomaly-rule-versions/{rule_version_id}` | One rule version: `rule_logic_version`, thresholds, `effective_at`, `watchdog_build_version`. | `vehicle_anomaly_rule_version` |
 
 **Filters for E24:**
-- `server_id`, `agency_id`, `endpoint_id`, and `vehicle_id` (which requires `endpoint_id` or `server_id`).
+- `server_id`, `agency_id`, `vehicle_position_url_id`, and `vehicle_id` (which requires `vehicle_position_url_id` or `server_id`).
 - `anomaly_type` (a code), `status`, `close_reason`, `active_from`, `active_to`.
 - `agency_id` matches the agency attributed in the episode's opening evidence. `agency_id=none` selects episodes whose opening evidence has no agency.
 - `opened_from`, `opened_to`, `open_at` and `recurrence`, as for E14 and E17.
@@ -765,7 +765,7 @@ These endpoints are computed from stored rows on request. They are read-only que
 | `group_by` | Episode types | Value comes from |
 |---|---|---|
 | `agency` | all | The episode's agency. For vehicle episodes, the opening evidence's agency, with a `null` group for unattributed vehicles |
-| `endpoint` | vehicle | The vehicle's feed URL |
+| `vehicle_position_url` | vehicle | The vehicle's feed URL |
 | `opening_response` | all | The poll that opened the episode. For unmatched episodes this is the server-wide `response_id`, not the per-agency row |
 | `closing_response` | all | The poll that closed it |
 | `static_found` | unmatched | The episode's latest static context |
@@ -950,7 +950,7 @@ List items use exactly the same representation as the single-resource endpoint (
   "links": {
     "self": "/v1/vehicle-anomaly-episodes/311",
     "vehicle": "/v1/vehicles/77",
-    "endpoint": "/v1/vehicle-position-endpoints/2",
+    "vehicle_position_url": "/v1/vehicle-position-urls/2",
     "rule_version": "/v1/vehicle-anomaly-rule-versions/5",
     "opening_response": "/v1/vehicle-position-responses/551203",
     "closing_response": "/v1/vehicle-position-responses/551264",
@@ -1076,8 +1076,8 @@ These decisions are final. Implementation issues quote them by identifier, and c
 | D8 | **Authentication.** Clients send `Authorization: Bearer <token>`. Watchdog accepts the value of `INVESTIGATION_API_TOKEN` and, when set, `INVESTIGATION_API_TOKEN_NEXT`, so a token can be rotated without downtime. Tokens are compared with `crypto/subtle.ConstantTimeCompare`. A missing or wrong token returns `401` with `WWW-Authenticate: Bearer realm="watchdog-investigation"`. When `INVESTIGATION_API_TOKEN` is unset, the routes are not registered. Tokens are never logged. The API has no CORS headers and no rate limiting. |
 | D9 | **API metrics.** Watchdog exports `watchdog_investigation_api_requests_total` (counter; labels `route`, `status`) and `watchdog_investigation_api_request_duration_seconds` (histogram, default buckets; label `route`). `route` is the route template, for example `/v1/unmatched-stop-episodes/:episode_id`, never the request path. Both vectors are wrapped in `tracked(...)` as `CLAUDE.md` requires. |
 | D10 | **Resolving names to IDs is the client's job.** A client that knows a server by its base URL and an agency by its OBA agency ID resolves them once with `GET /v1/servers?base_url=` (E02) and `GET /v1/servers/{server_id}/agencies?external_agency_id=` (E04), caches the returned IDs, and uses them afterwards. Other endpoints accept internal IDs only. E02 normalizes `base_url` with the same function Watchdog uses to fill `normalized_base_url`. |
-| D11 | **A changed URL is a new identity.** A changed server base URL, vehicle-position source or static source URL creates a new identity row with a new ID. The vehicle-position identity is the server plus its feed source: the SHA-256 hash of the full configured vehicle-position URL, query string included, so feeds that differ only by query string are different sources and therefore different endpoints. History recorded under the old source stays under the old ID. Identities are never merged. |
-| D12 | **`configured` flag.** Servers (E02, E03) and vehicle-position endpoints (E06, E07) include a derived boolean `configured`: whether Watchdog's current configuration contains that server or fetches that vehicle-position source. A source whose URL changed, or that a removed feed left, is not configured. |
+| D11 | **A changed URL is a new identity.** A changed server base URL, vehicle-position source or static source URL creates a new identity row with a new ID. The vehicle-position identity is the server plus its feed source: the SHA-256 hash of the full configured vehicle-position URL, query string included, so feeds that differ only by query string are different sources and therefore different `vehicle_position_url_id` values. History recorded under the old source stays under the old ID. Identities are never merged. |
+| D12 | **`configured` flag.** Servers (E02, E03) and vehicle-position URLs (E06, E07) include a derived boolean `configured`: whether Watchdog's current configuration contains that server or fetches that vehicle-position source. A source whose URL changed, or that a removed feed left, is not configured. |
 | D26 | **Grouped counts.** E41 accepts `episode_type` and one `group_by` dimension from the table in Section 4.6. Each group has the ungrouped counts, a `value`, and `links`. At most 200 groups are returned (D22), with `groups_truncated: true` when more exist. `opened_hour` allows a window of at most 7 days. Several dimensions per request are out of scope. |
 | D27 | **Every dimension is also a filter.** Each `group_by` dimension has a matching filter on E14, E17 or E24, and each group's `links.episodes` uses it together with `opened_from`/`opened_to`, so a group's `opened` count and its episode list describe the same episodes. |
 | D28 | **Recurrence fields.** Every episode has `previous_episode_count`, the number of retained episodes of the same identity that opened before it (for vehicles, the same vehicle and anomaly type), and `previous_closed_at`, when the most recent of those closed, or null. The `recurrence` filter and dimension use `has_previous_episode` when the count is above zero and `no_previous_episode` otherwise. Retention can lower the count on an existing episode. |
@@ -1090,13 +1090,13 @@ These decisions are final. Implementation issues quote them by identifier, and c
 | D13 | **No backend type.** Java OBA and Maglev are treated as one system. Watchdog does not store or expose which implementation produced a response. |
 | D14 | **Mid-episode evidence.** While a vehicle anomaly episode is open, Watchdog saves a `meaningful_change` evidence row only when the vehicle's `trip_id` or `trip_start_date` differs from the most recently saved evidence row for that episode. Nothing else creates one. |
 | D15 | **Reason codes** are fixed and enforced by `CHECK` constraints. `position_validation_reason` (null exactly when `position_valid`): `missing_position`, `non_finite_coordinate`, `placeholder_zero_coordinate`, `latitude_out_of_range`, `longitude_out_of_range`. `attribution_reason`: the `gtfs.AttributionFailureReason` values `missing_vehicle_id`, `missing_route_id`, `unknown_route_id`, `agency_not_reported_by_oba`, `ambiguous_identifier`, `route_trip_conflict`. `expected_schedule_reason`: with state `unknown`, one of `no_trip_descriptor`, `trip_not_in_static_gtfs`, `trip_instance_ambiguous`; with `expected_inactive`, one of `service_not_active_on_date`, `before_scheduled_window`, `after_scheduled_window`; with `expected_active`, `within_scheduled_window`. |
-| D16 | **Server removal and retention.** A server removed from the configuration keeps its history, which stays queryable. When the server or one of its vehicle-position feeds leaves the configuration, Watchdog closes that feed's open vehicle-anomaly episodes with `close_reason: feed_removed` (and the affected agency episodes with their removal reasons), so no open episode outlives the feed that produced it. Superseded legacy episodes that predate source-keyed endpoints also close with `feed_removed` because their feed identity was replaced by source-keyed feeds rather than removed. Retention then deletes closed episodes 90 days after `closed_at`, and open episodes of servers that are still configured 90 days after their last observation (`last_reported_at` for unmatched episodes; the newest evidence's response `observed_at` for vehicle episodes). It then deletes static context, responses and identities that nothing references. A retention job runs every 24 hours. |
+| D16 | **Server removal and retention.** A server removed from the configuration keeps its history, which stays queryable. When the server or one of its vehicle-position feeds leaves the configuration, Watchdog closes that feed's open vehicle-anomaly episodes with `close_reason: feed_removed` (and the affected agency episodes with their removal reasons), so no open episode outlives the feed that produced it. Superseded legacy episodes that predate source-keyed vehicle-position URLs also close with `feed_removed` because their feed identity was replaced by source-keyed feeds rather than removed. Retention then deletes closed episodes 90 days after `closed_at`, and open episodes of servers that are still configured 90 days after their last observation (`last_reported_at` for unmatched episodes; the newest evidence's response `observed_at` for vehicle episodes). It then deletes static context, responses and identities that nothing references. A retention job runs every 24 hours. |
 | D17 | **Speed anomalies** (`reported_speed_plausibility`) are out of scope until a plausibility threshold is approved. |
 | D18 | **Recording runs synchronously and never blocks collection.** Recording code lives in a new package `internal/history`, in a `HistoryService` that follows the Service pattern in `CLAUDE.md` and is wired through `app.New`. Each collection step records its history right after it runs, under a 5-second context timeout and following D31 (which decides when a step actually writes), only when `Application.InvestigationDB` is not nil. A failed write is logged and reported to Sentry with the step's `server_name` (and `agency_id`/`agency_name` when agency-scoped) tags, following `CLAUDE.md`; collection then continues. A write that may succeed later is retried; D32 says which failures count as retryable and what happens to the rest. |
 | D19 | **Collections scoped to one identity have no default window.** E10, E13 and E23 return every retained episode of one stop, trip or vehicle, newest first, bounded by retention and pagination. E34 returns every retained static version. On these endpoints `active_from`/`active_to` (or `published_from`/`published_to` on E34) are optional and have no 31-day maximum. |
 | D20 | **Root stations are stored as values.** `stop_cluster_assignment` stores `root_station_id` and `root_station_name` (the top of the stop's `parent_station` chain) as text, both null when the stop has no station. |
-| D21 | **URL normalization.** Server base URLs, vehicle-position URLs and static source URLs are normalized with `utils.SanitizeServerURL` (scheme, host and path; query string and user credentials removed; scheme and host lowercased, because they are case-insensitive, while the path keeps its case) for display and for server and static-source identities. Vehicle-position *feed* identity is the exception (D11): its source key hashes the full configured URL, query string included, so two feeds that differ only by query string stay distinct. Legacy endpoints with no source key still use their normalized URL for the `configured` flag. The E02 `base_url` filter applies `SanitizeServerURL` to its input. |
-| D22 | **Collection paging and order.** Paginated by cursor (D6), ordered by primary key descending: E10, E13, E14, E17, E23, E24, E34, E37. Not paginated, because they are bounded by configuration or by one parent resource: E02 (by `server_id` ascending), E04 (`agency_id` ascending), E06 (`endpoint_id` ascending), E08 and E11 (at most one item), E21 (`vehicle_entity_id` ascending), E16 and E19 (`applies_from` ascending), E26 (response `observed_at` ascending, then evidence ID ascending), E30 (`anomaly_code` ascending), E32 (`effective_at` descending), E38 (`open_episode_count` descending, then `cell_id` ascending, unassigned group last), E39 (`created_at` descending), grouped E41 (`opened` descending, then `value` ascending; by time for `opened_hour` and `opened_day`; at most 200 groups). Unpaginated collections reject `page_size` and `cursor` with `400`. |
+| D21 | **URL normalization.** Server base URLs, vehicle-position URLs and static source URLs are normalized with `utils.SanitizeServerURL` (scheme, host and path; query string and user credentials removed; scheme and host lowercased, because they are case-insensitive, while the path keeps its case) for display and for server and static-source identities. Vehicle-position *feed* identity is the exception (D11): its source key hashes the full configured URL, query string included, so two feeds that differ only by query string stay distinct. Legacy vehicle-position URLs with no source key still use their normalized URL for the `configured` flag. The E02 `base_url` filter applies `SanitizeServerURL` to its input. |
+| D22 | **Collection paging and order.** Paginated by cursor (D6), ordered by primary key descending: E10, E13, E14, E17, E23, E24, E34, E37. Not paginated, because they are bounded by configuration or by one parent resource: E02 (by `server_id` ascending), E04 (`agency_id` ascending), E06 (`vehicle_position_url_id` ascending), E08 and E11 (at most one item), E21 (`vehicle_entity_id` ascending), E16 and E19 (`applies_from` ascending), E26 (response `observed_at` ascending, then evidence ID ascending), E30 (`anomaly_code` ascending), E32 (`effective_at` descending), E38 (`open_episode_count` descending, then `cell_id` ascending, unassigned group last), E39 (`created_at` descending), grouped E41 (`opened` descending, then `value` ascending; by time for `opened_hour` and `opened_day`; at most 200 groups). Unpaginated collections reject `page_size` and `cursor` with `400`. |
 | D23 | **Parameter edge cases.** A path ID that is not a positive integer returns `404`, because the URI identifies no resource. `active_from` and `active_to` must be given together or not at all; one alone returns `400`, as does `active_from` not earlier than `active_to`. The same applies to `published_from`/`published_to` (E34), `from`/`to` (E41) and `opened_from`/`opened_to`. E38's `at` and the lists' `open_at` must not be in the future. `group_by` without `episode_type`, for a dimension that applies to only some types, returns `400`, as does a dimension that does not apply to the given `episode_type`. |
 | D24 | **Trip index for unmatched-trip context.** The schedule compiler in `internal/gtfs/schedule.go` keeps, in each compiled `ScheduleSnapshot`, a map from `trip_id` to `{route_id, service_id, block_id}` read from `trips.txt` (`block_id` is empty when the column or value is absent, and is then stored as null). Recording reads it through `ScheduleStore.LookupTrip(serverKey, tripID)`. |
 | D25 | **Expected schedule state.** The schedule compiler also keeps each trip's first departure, last arrival and frequency windows, and `ScheduleStore.ClassifyTrip` implements the algorithm in the schema document's "Expected schedule classification" section. Until that exists, recording writes `expected_schedule_state`, `expected_schedule_reason` and the window as null. |

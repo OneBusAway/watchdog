@@ -607,10 +607,10 @@ func TestGetEpisodeCounts_GroupRequiresType(t *testing.T) {
 	wantInvalidParam(t, doGet(t, router, "/v1/episode-counts?"+fromTo+"&group_by=cluster&episode_type=unmatched_trip", nil), "group_by")
 
 	// endpoint without episode_type -> 400
-	wantInvalidParam(t, doGet(t, router, "/v1/episode-counts?"+fromTo+"&group_by=endpoint", nil), "group_by")
+	wantInvalidParam(t, doGet(t, router, "/v1/episode-counts?"+fromTo+"&group_by=vehicle_position_url", nil), "group_by")
 
 	// endpoint with unmatched_stop -> 400
-	wantInvalidParam(t, doGet(t, router, "/v1/episode-counts?"+fromTo+"&group_by=endpoint&episode_type=unmatched_stop", nil), "group_by")
+	wantInvalidParam(t, doGet(t, router, "/v1/episode-counts?"+fromTo+"&group_by=vehicle_position_url&episode_type=unmatched_stop", nil), "group_by")
 
 	// unknown group_by -> 400
 	wantInvalidParam(t, doGet(t, router, "/v1/episode-counts?"+fromTo+"&group_by=invalid_dimension", nil), "group_by")
@@ -944,9 +944,30 @@ func TestGetEpisodeCounts_Dimensions(t *testing.T) {
 		 VALUES ($1, $2, 'opening')`, vehEp, evID)
 
 	// test endpoint
-	recEnd := doGet(t, router, "/v1/episode-counts?from=2026-10-17T00:00:00Z&to=2026-10-24T00:00:00Z&episode_type=stopped_out_of_bounds&group_by=endpoint", nil)
+	recEnd := doGet(t, router, "/v1/episode-counts?from=2026-10-17T00:00:00Z&to=2026-10-24T00:00:00Z&episode_type=stopped_out_of_bounds&group_by=vehicle_position_url", nil)
 	if recEnd.Code != http.StatusOK {
-		t.Fatalf("endpoint status = %d, want 200", recEnd.Code)
+		t.Fatalf("vehicle_position_url status = %d, want 200", recEnd.Code)
+	}
+	// The group value comes from a CASE in SQL, so a dimension name the query
+	// does not know would still answer 200, with a null value.
+	var byURL struct {
+		Items []struct {
+			Value *int64 `json:"value"`
+			Links links  `json:"links"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(recEnd.Body.Bytes(), &byURL); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(byURL.Items) != 1 || byURL.Items[0].Value == nil || *byURL.Items[0].Value != vc.endpointID {
+		t.Fatalf("items = %s, want one group with value %d", recEnd.Body, vc.endpointID)
+	}
+	gotLinks := byURL.Items[0].Links
+	if got, want := gotLinks["vehicle_position_url"], fmt.Sprintf("/v1/vehicle-position-urls/%d", vc.endpointID); got != want {
+		t.Errorf("vehicle_position_url link = %q, want %q", got, want)
+	}
+	if got, want := gotLinks["episodes"], fmt.Sprintf("vehicle_position_url_id=%d", vc.endpointID); !strings.Contains(got, want) {
+		t.Errorf("episodes link = %q, want it to contain %q", got, want)
 	}
 	// test route_id
 	recRoute := doGet(t, router, "/v1/episode-counts?from=2026-10-17T00:00:00Z&to=2026-10-24T00:00:00Z&episode_type=stopped_out_of_bounds&group_by=route_id", nil)
