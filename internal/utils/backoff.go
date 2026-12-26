@@ -39,6 +39,9 @@ func DoWithBackoff(ctx context.Context, client *http.Client, req *http.Request, 
 		if err == nil {
 			return resp, nil
 		}
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 
 		if maxRetries > 0 && retries >= maxRetries {
 			return nil, fmt.Errorf("max retries exceeded: %w", err)
@@ -80,9 +83,14 @@ func CalculateNewBackoffDelay(backoffDelay time.Duration) time.Duration {
 
 // NextBackoffDelayWithCap is CalculateNewBackoffDelay with an explicit cap.
 func NextBackoffDelayWithCap(backoffDelay, maxBackoff time.Duration) time.Duration {
-	backoffDelay *= BackoffFactor
-	if backoffDelay >= maxBackoff {
-		backoffDelay = maxBackoff
+	if maxBackoff <= 0 {
+		return 0
 	}
-	return backoffDelay
+	if backoffDelay <= 0 {
+		return 0
+	}
+	if backoffDelay >= maxBackoff/BackoffFactor {
+		return maxBackoff
+	}
+	return backoffDelay * BackoffFactor
 }

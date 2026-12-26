@@ -3,6 +3,7 @@ package utils
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -127,4 +128,51 @@ type roundTripperFunc func(req *http.Request) (*http.Response, error)
 
 func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+type trackingBody struct {
+	closed bool
+}
+
+func (b *trackingBody) Read([]byte) (int, error) { return 0, errors.New("unused") }
+func (b *trackingBody) Close() error             { b.closed = true; return nil }
+
+func TestDoWithBackoff_ClosesBodyOnError(t *testing.T) {
+	body := &trackingBody{}
+	client := &http.Client{
+		Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusFound, Body: body}, errors.New("redirect failed")
+		}),
+	}
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.invalid/", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = DoWithBackoff(ctx, client, req, 1)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !body.closed {
+		t.Fatal("expected non-nil resp.Body to be closed when client.Do returns an error")
+	}
+}
+
+func TestNextBackoffDelayWithCap_NoOverflow(t *testing.T) {
+	maxBackoff := time.Duration(math.MaxInt64)
+	if got := NextBackoffDelayWithCap(maxBackoff, maxBackoff); got != maxBackoff {
+		t.Fatalf("NextBackoffDelayWithCap(MaxInt64, MaxInt64) = %v, want %v", got, maxBackoff)
+	}
+	if got := NextBackoffDelayWithCap(maxBackoff/2+1, maxBackoff); got != maxBackoff {
+		t.Fatalf("NextBackoffDelayWithCap(MaxInt64/2+1, MaxInt64) = %v, want %v", got, maxBackoff)
+	}
+	if got := NextBackoffDelayWithCap(-time.Second, maxBackoff); got != 0 {
+		t.Fatalf("NextBackoffDelayWithCap(-1s, MaxInt64) = %v, want 0", got)
+	}
+	if got := NextBackoffDelayWithCap(time.Second, 0); got != 0 {
+		t.Fatalf("NextBackoffDelayWithCap(1s, 0) = %v, want 0", got)
+	}
 }
