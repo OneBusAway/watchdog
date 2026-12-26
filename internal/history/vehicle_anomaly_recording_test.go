@@ -1337,7 +1337,8 @@ func TestCloseOpenVehicleEpisodes_Batching(t *testing.T) {
 }
 
 // PostgreSQL rejects NUL and invalid UTF-8 in text. A vehicle with such an ID
-// is skipped with a warning, and the other vehicles are still recorded.
+// is skipped, with one warning per poll, and the other vehicles are still
+// recorded.
 func TestRecordVehiclePositions_SkipsUnstorableVehicleIDs(t *testing.T) {
 	for name, badID := range map[string]string{"NUL": "bus\x00x", "invalid UTF-8": "bus\xff"} {
 		t.Run(name, func(t *testing.T) {
@@ -1347,6 +1348,7 @@ func TestRecordVehiclePositions_SkipsUnstorableVehicleIDs(t *testing.T) {
 
 			recordVehicles(h, ctx, vehicleServer, vehicleSnapshot(vehicleT0,
 				zeroCoordinates(testVehicle(badID, vehicleT0)),
+				zeroCoordinates(testVehicle(badID+"2", vehicleT0)),
 				zeroCoordinates(testVehicle("bus-1", vehicleT0))))
 
 			noWriteFailures(t, logs)
@@ -1355,6 +1357,9 @@ func TestRecordVehiclePositions_SkipsUnstorableVehicleIDs(t *testing.T) {
 			}
 			if got := strings.Count(logs.String(), "Skipped vehicles in investigation history"); got != 1 {
 				t.Errorf("got %d skip warnings, want 1:\n%s", got, logs)
+			}
+			if !strings.Contains(logs.String(), "count=2") {
+				t.Errorf("the skip warning does not count both vehicles:\n%s", logs)
 			}
 		})
 	}
