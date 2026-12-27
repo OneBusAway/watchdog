@@ -162,7 +162,9 @@ func (app *Application) flushRemovedServerHistory(ctx context.Context, servers [
 	}
 	for _, baseURL := range app.HistoryService.TrackedServerURLs() {
 		if !configuredURLs[baseURL] {
-			app.HistoryService.CloseServer(ctx, baseURL)
+			if !app.HistoryService.CloseServer(ctx, baseURL) {
+				ok = false
+			}
 			continue
 		}
 

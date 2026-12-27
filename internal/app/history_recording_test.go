@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1212,6 +1213,90 @@ func TestFlushRemovedServerHistory_SharedToServerScopedRetriesFailedFlush(t *tes
 	app.OnConfigUpdated(ctx, updated)
 	if app.agencyScopedBaseURLs[baseURL] {
 		t.Error("agencyScopedBaseURLs[baseURL] still set after successful flush, want cleared")
+	}
+	if got := dbtest.ID(t, pool, `SELECT count(*) FROM unmatched_stop_episode WHERE close_reason = 'agency_removed'`); got != 1 {
+		t.Errorf("agency_removed episodes after retry = %d, want 1", got)
+	}
+}
+
+type sqlCancelTracer struct {
+	substring string
+	enabled   atomic.Bool
+}
+
+func (s *sqlCancelTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if s.enabled.Load() && strings.Contains(data.SQL, s.substring) {
+		canceled, cancel := context.WithCancel(ctx)
+		cancel()
+		return canceled
+	}
+	return ctx
+}
+
+func (s *sqlCancelTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestFlushRemovedServerHistory_RemovedServerRetriesFailedClose(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	removed := models.ObaServer{
+		ObaBaseURL: "https://removed-close.example.org",
+		ServerName: "RemovedClose",
+		AgencyID:   "a",
+		AgencyName: "Agency A",
+	}
+	kept := models.ObaServer{
+		ObaBaseURL: "https://kept-close.example.org",
+		ServerName: "KeptClose",
+		AgencyID:   "b",
+		AgencyName: "Agency B",
+	}
+
+	tracer := &sqlCancelTracer{substring: "INSERT INTO onebusaway_metrics_response"}
+	tracer.enabled.Store(true)
+	cfg := pool.Config().Copy()
+	cfg.ConnConfig.Tracer = tracer
+	tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("traced pool: %v", err)
+	}
+	t.Cleanup(tracedPool.Close)
+
+	response := &metrics.OBAMetrics{CurrentTime: t0.UnixMilli(), Version: 2}
+	response.Data.Entry.AgencyIDs = []string{"a"}
+	response.Data.Entry.StopIDsUnmatched = map[string][]string{"a": {"stop-1"}}
+
+	hs := history.NewHistoryService(tracedPool, logger, "test", nil)
+	// Fails the initial write, leaving the poll buffered in memory (entry.pending)
+	// and no open rows in PostgreSQL yet so ReconcileRemovedServers sees nothing.
+	hs.RecordOBAMetrics(ctx, removed, []models.ObaServer{removed}, response, t0)
+
+	appCfg := config.NewConfig(4000, "testing", []models.ObaServer{removed, kept})
+	app := New(ctx, appCfg, logger, &http.Client{}, "test", nil, tracedPool, nil, nil)
+	app.HistoryService = hs
+
+	updated := []models.ObaServer{kept}
+	appCfg.UpdateConfig(updated)
+	app.OnConfigUpdated(ctx, updated)
+
+	if !app.historyStartupPending {
+		t.Fatal("historyStartupPending = false after failed CloseServer, want true")
+	}
+	if urls := app.HistoryService.TrackedServerURLs(); len(urls) != 1 || urls[0] != removed.ObaBaseURL {
+		t.Fatalf("tracked servers after failed CloseServer = %v, want [%s]", urls, removed.ObaBaseURL)
+	}
+
+	// Next refresh with the fault cleared drains the pending poll and closes it cleanly.
+	tracer.enabled.Store(false)
+	app.OnConfigUpdated(ctx, updated)
+
+	if urls := app.HistoryService.TrackedServerURLs(); len(urls) != 0 {
+		t.Errorf("tracked servers after retry = %v, want none", urls)
+	}
+	if app.historyStartupPending {
+		t.Errorf("historyStartupPending = true after retry, want false")
 	}
 	if got := dbtest.ID(t, pool, `SELECT count(*) FROM unmatched_stop_episode WHERE close_reason = 'agency_removed'`); got != 1 {
 		t.Errorf("agency_removed episodes after retry = %d, want 1", got)
