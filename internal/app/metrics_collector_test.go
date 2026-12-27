@@ -865,3 +865,40 @@ func TestProbeReportedAgencies_RedirectDoesNotForwardAPIKey(t *testing.T) {
 		t.Fatalf("cross-origin URL query %q contains the API key", gotRawQuery)
 	}
 }
+
+func TestProbeReportedAgencies_TrimsTrailingSlashFromBaseURL(t *testing.T) {
+	for _, suffix := range []string{"/", "/oba/"} {
+		t.Run(suffix, func(t *testing.T) {
+			var gotPath string
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				if strings.Contains(gotPath, "//") {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				// #nosec G104
+				_, _ = w.Write([]byte(`{"code":200,"data":{"entry":{"agencyIDs":["test-agency"]}}}`))
+			}))
+			defer ts.Close()
+
+			app := &Application{
+				MetricsService: &metrics.MetricsService{Client: ts.Client()},
+			}
+			reported, decoded, _, err := app.probeReportedAgencies(context.Background(), models.ObaServer{
+				ObaBaseURL: ts.URL + suffix,
+				ObaApiKey:  "k",
+			})
+			if err != nil {
+				t.Fatalf("probe failed (requested path %q): %v", gotPath, err)
+			}
+			if !reported["test-agency"] || decoded == nil {
+				t.Fatalf("reported = %v, decoded = %v", reported, decoded)
+			}
+			wantPath := strings.TrimRight(suffix, "/") + "/api/where/metrics.json"
+			if gotPath != wantPath {
+				t.Fatalf("request path = %q, want %q", gotPath, wantPath)
+			}
+		})
+	}
+}

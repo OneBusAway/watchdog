@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -767,7 +768,7 @@ func boolToFloat(b bool) float64 {
 // error) if the response is missing or malformed — the caller treats empty as
 // "no agencies reported this tick" so static-only metrics keep emitting.
 func (app *Application) probeReportedAgencies(ctx context.Context, server models.ObaServer) (map[string]bool, *metrics.OBAMetrics, time.Time, error) {
-	endpoint := fmt.Sprintf("%s/api/where/metrics.json?key=%s", server.ObaBaseURL, url.QueryEscape(server.ObaApiKey))
+	endpoint := fmt.Sprintf("%s/api/where/metrics.json?key=%s", strings.TrimRight(server.ObaBaseURL, "/"), url.QueryEscape(server.ObaApiKey))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		// The parse error can echo the endpoint, which carries the API key.
