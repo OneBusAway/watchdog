@@ -1048,7 +1048,18 @@ func TestListVehicleAnomalyEpisodeEvidence_OrderSameEvidenceTwoRoles(t *testing.
 		t.Fatalf("link second role: %v", err)
 	}
 	other := addEpisodeEvidence(t, vc, ep, "meaningful_change", base.Add(time.Hour), nil)
-	router, _ := newEpisodeEvidenceRouter(t, pool)
+	// Without index scans the rows reach the sort in insertion order, so the
+	// test fails if the role isn't a sort key.
+	config := pool.Config()
+	config.ConnConfig.RuntimeParams["enable_indexscan"] = "off"
+	config.ConnConfig.RuntimeParams["enable_indexonlyscan"] = "off"
+	config.ConnConfig.RuntimeParams["enable_bitmapscan"] = "off"
+	seqPool, err := pgxpool.NewWithConfig(context.Background(), config)
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(seqPool.Close)
+	router, _ := newEpisodeEvidenceRouter(t, seqPool)
 
 	rec := doGet(t, router, episodeEvidencePath(ep), nil)
 	wantStatus(t, rec, http.StatusOK)
