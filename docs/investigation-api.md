@@ -758,7 +758,7 @@ These endpoints are computed from stored rows on request. They are read-only que
 | E38 | `/v1/unmatched-stop-clusters` | Requires `server_id` and `at`; accepts `agency_id` and `scheme_version` (default: the newest scheme). Returns unmatched stops open at `at`, grouped by root station and S2 cell. Each item has the cell (`cell_id`, level, centre), the root station (name and ID when known), `open_episode_count`, and `links.episodes`: `/v1/unmatched-stop-episodes` filtered by `server_id`, `open_at`, `scheme_version`, `cell_id` and, when known, `root_station_id`. Stops with no static context or assignment are grouped under `unassigned`, which has no `links.episodes`. | Open episodes at `at` → the static context applying at `at` → `stop_cluster_assignment` for the scheme → `s2_cell` |
 | E39 | `/v1/cluster-schemes` | Clustering rule sets. | `cluster_scheme` |
 | E40 | `/v1/cluster-schemes/{scheme_version}` | One rule set: S2 level, station grouping, description. | `cluster_scheme` |
-| E41 | `/v1/episode-counts` | Requires `from` and `to`; accepts `server_id` and `agency_id`. For `[from, to)`, returns per episode type (`unmatched_stop`, `unmatched_trip`, and each vehicle anomaly code) the number `opened`, `closed` by `close_reason`, and `open_at_to`. Accepts `episode_type` and `group_by` (see Grouped counts below, D26). | Counts over the episode views (D29) |
+| E41 | `/v1/episode-counts` | Requires `from` and `to`; accepts `server_id` and `agency_id`. For `[from, to)`, returns per episode type (`unmatched_stop`, `unmatched_trip`, and each vehicle anomaly code) the number `opened`, `closed` by `close_reason`, and `open_at_to`. Accepts `episode_type` and `group_by` (see Grouped counts below, D26). The response always includes `episode_type` and `group_by` (null when unspecified), and `groups_truncated` (false when no groups were truncated or when the response is ungrouped). | Counts over the episode views (D29) |
 
 **Grouped counts (E41).** With `group_by`, each item is one group of one episode type. It has a `value`, the same counts as an ungrouped item, and `links`. A group whose value is a resource links to it under the dimension's name (for example `links.agency`), so it can be included. Each group has `links.episodes`: the episode list filtered to the group's episodes, with `opened_from`/`opened_to` set to `from`/`to` (D27). A `null` group has `links.episodes` only when a filter can select it: `agency_id=none` for unattributed vehicles, and `status=open` for the `null` group of `closing_response`.
 
@@ -1012,6 +1012,9 @@ List items use exactly the same representation as the single-resource endpoint (
 {
   "from": "2026-10-17T00:00:00Z",
   "to": "2026-10-24T00:00:00Z",
+  "episode_type": null,
+  "group_by": null,
+  "groups_truncated": false,
   "items": [
     { "episode_type": "unmatched_stop", "opened": 41, "closed": { "not_reported": 35, "agency_unlisted": 2, "agency_removed": 1 }, "open_at_to": 3 },
     { "episode_type": "unmatched_trip", "opened": 112, "closed": { "not_reported": 108, "agency_unlisted": 1, "agency_removed": 1 }, "open_at_to": 2 },
