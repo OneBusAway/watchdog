@@ -611,12 +611,10 @@ func TestSharedRules_DatabaseUnavailable(t *testing.T) {
 // are: included without include, and invalid_params on errors other than 400.
 func TestSharedRules_NoOmittedFields(t *testing.T) {
 	allowed := map[string]bool{"included": true, "invalid_params": true}
-	known := map[string]bool{"episode_type": true, "group_by": true, "groups_truncated": true} // #689
 	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
-	found := map[string]bool{}
 	for _, entry := range entries {
 		file := entry.Name()
 		if !strings.HasSuffix(file, ".go") || strings.HasSuffix(file, "_test.go") {
@@ -634,20 +632,11 @@ func TestSharedRules_NoOmittedFields(t *testing.T) {
 			}
 			tag := reflect.StructTag(strings.Trim(field.Tag.Value, "`")).Get("json")
 			name, options, _ := strings.Cut(tag, ",")
-			if !strings.Contains(options, "omit") || allowed[name] {
-				return true
-			}
-			found[name] = true
-			if !known[name] {
+			if strings.Contains(options, "omit") && !allowed[name] {
 				t.Errorf("%s: %s is dropped when empty; it must be null", fset.Position(field.Pos()), name)
 			}
 			return true
 		})
-	}
-	for name := range known {
-		if !found[name] {
-			t.Errorf("%s is no longer dropped: #689 looks fixed, so remove it from known", name)
-		}
 	}
 }
 
