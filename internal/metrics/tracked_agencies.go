@@ -31,22 +31,39 @@ func reportTrackedAgencies(servers []models.ObaServer, staticStore *gtfs.StaticS
 			continue
 		}
 		seen[serverURL] = struct{}{}
-		reportTrackedAgenciesForServer(server, staticStore)
+		emitTrackedAgenciesForServer(server, server.ServerName, staticStore)
 	}
 }
 
 // reportTrackedAgenciesForServer republishes the agency inventory for one OBA
-// base URL. It is also called after a static snapshot is atomically published.
+// base URL under the canonical configured server_name for that URL. It is
+// also called after a static snapshot is atomically published.
 func reportTrackedAgenciesForServer(server models.ObaServer, staticStore *gtfs.StaticStore) {
+	emitTrackedAgenciesForServer(server, canonicalTrackedServerName(server, staticStore), staticStore)
+}
+
+func canonicalTrackedServerName(server models.ObaServer, staticStore *gtfs.StaticStore) string {
+	if staticStore != nil {
+		serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
+		for _, entry := range staticStore.ConfiguredServers() {
+			if utils.SanitizeServerURL(entry.ObaBaseURL) == serverURL {
+				return entry.ServerName
+			}
+		}
+	}
+	return server.ServerName
+}
+
+func emitTrackedAgenciesForServer(server models.ObaServer, serverName string, staticStore *gtfs.StaticStore) {
 	serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
 	serverLabels := prometheus.Labels{"server_url": serverURL}
 	AgenciesTrackedCount.DeletePartialMatch(serverLabels)
 	AgenciesTrackedInfo.DeletePartialMatch(serverLabels)
 
 	agencies := agenciesFromConfiguredStaticSnapshots(server, staticStore)
-	AgenciesTrackedCount.WithLabelValues(server.ServerName, serverURL).Set(float64(len(agencies)))
+	AgenciesTrackedCount.WithLabelValues(serverName, serverURL).Set(float64(len(agencies)))
 	for _, agency := range agencies {
-		AgenciesTrackedInfo.WithLabelValues(agency.id, agency.name, server.ServerName, serverURL).Set(1)
+		AgenciesTrackedInfo.WithLabelValues(agency.id, agency.name, serverName, serverURL).Set(1)
 	}
 }
 

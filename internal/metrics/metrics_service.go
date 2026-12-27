@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	onebusaway "github.com/OneBusAway/go-sdk"
@@ -28,6 +29,9 @@ type MetricsService struct {
 	Logger               *slog.Logger
 	Client               *http.Client
 	NewObaClient         func(models.ObaServer) *onebusaway.Client
+
+	trackedMu          sync.RWMutex
+	trackedServerNames map[string]string
 }
 
 const staticBundleCurrentMaxAge = 26 * time.Hour
@@ -214,7 +218,28 @@ func (ms *MetricsService) CountActiveVehiclesForAgency(ctx context.Context, serv
 }
 
 func (ms *MetricsService) ReportTrackedAgencies(servers []models.ObaServer) {
+	ms.setTrackedServerNames(servers)
 	reportTrackedAgencies(servers, ms.StaticStore)
+}
+
+func (ms *MetricsService) setTrackedServerNames(servers []models.ObaServer) {
+	names := make(map[string]string, len(servers))
+	for _, server := range servers {
+		serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
+		if _, exists := names[serverURL]; !exists {
+			names[serverURL] = server.ServerName
+		}
+	}
+	ms.trackedMu.Lock()
+	ms.trackedServerNames = names
+	ms.trackedMu.Unlock()
+}
+
+func (ms *MetricsService) trackedServerNameForURL(serverURL string) (string, bool) {
+	ms.trackedMu.RLock()
+	name, ok := ms.trackedServerNames[serverURL]
+	ms.trackedMu.RUnlock()
+	return name, ok
 }
 
 func (ms *MetricsService) RetireInactiveVehicleAgency(server models.ObaServer) {
@@ -314,9 +339,16 @@ func (ms *MetricsService) TrackInvalidVehiclesAndStoppedOutOfBounds(server model
 func (ms *MetricsService) StaticBundleObserver() func(server models.ObaServer, agencyID, agencyName string, bundle *models.StaticData) {
 	return func(server models.ObaServer, agencyID, agencyName string, bundle *models.StaticData) {
 		serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
+		refreshTracked := func() {
+			if name, ok := ms.trackedServerNameForURL(serverURL); ok {
+				emitTrackedAgenciesForServer(server, name, ms.StaticStore)
+				return
+			}
+			reportTrackedAgenciesForServer(server, ms.StaticStore)
+		}
 		if bundle == nil {
 			DeleteSeriesForAgency(serverURL, agencyID)
-			reportTrackedAgenciesForServer(server, ms.StaticStore)
+			refreshTracked()
 			return
 		}
 		GtfsStaticStopsCount.WithLabelValues(
@@ -325,6 +357,6 @@ func (ms *MetricsService) StaticBundleObserver() func(server models.ObaServer, a
 		GtfsStaticRoutesCount.WithLabelValues(
 			agencyID, agencyName, server.ServerName, serverURL,
 		).Set(float64(len(bundle.Routes)))
-		reportTrackedAgenciesForServer(server, ms.StaticStore)
+		refreshTracked()
 	}
 }

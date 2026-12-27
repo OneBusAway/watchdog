@@ -124,6 +124,72 @@ func TestReportTrackedAgenciesUpdatesAfterStaticSnapshotChanges(t *testing.T) {
 	}
 }
 
+func TestReportTrackedAgenciesPreservesCanonicalServerNameAcrossSharedURLPublications(t *testing.T) {
+	resetTrackedAgenciesMetrics()
+	const baseURL = "https://shared-names.example"
+
+	// Put agency "b" first in config so StaticStore.SetConfiguredServers sorting
+	// by ServerKey ("...a" < "...b") differs from config order.
+	first := models.ObaServer{ServerName: "Primary Server", AgencyID: "b", AgencyName: "Agency B", ObaBaseURL: baseURL}
+	second := models.ObaServer{ServerName: "Secondary Server", AgencyID: "a", AgencyName: "Agency A", ObaBaseURL: baseURL}
+
+	store := gtfs.NewStaticStore()
+	store.SetConfiguredServers([]models.ObaServer{first, second})
+	bundleA := &models.StaticData{Agencies: []remoteGtfs.Agency{{Id: "a", Name: "Agency A"}}}
+	bundleB := &models.StaticData{Agencies: []remoteGtfs.Agency{{Id: "b", Name: "Agency B"}}}
+	store.Set(first.ServerKey(), bundleB)
+	store.Set(second.ServerKey(), bundleA)
+
+	ms := &MetricsService{StaticStore: store}
+	ms.ReportTrackedAgencies([]models.ObaServer{first, second})
+
+	// Secondary entry publishes its static snapshot: oba_tracked_agencies_*
+	// must stay under first.ServerName instead of flipping to second.ServerName.
+	observer := ms.StaticBundleObserver()
+	observer(second, second.AgencyID, second.AgencyName, bundleA)
+
+	countSeries := seriesMatching(AgenciesTrackedCount, map[string]string{"server_url": baseURL})
+	if len(countSeries) != 1 {
+		t.Fatalf("tracked count series count = %d, want 1", len(countSeries))
+	}
+	if got := labelsOf(countSeries[0])["server_name"]; got != first.ServerName {
+		t.Fatalf("tracked count server_name = %q, want %q", got, first.ServerName)
+	}
+	if got := countSeries[0].GetGauge().GetValue(); got != 2 {
+		t.Fatalf("tracked count = %v, want 2", got)
+	}
+
+	infoSeries := seriesMatching(AgenciesTrackedInfo, map[string]string{"server_url": baseURL})
+	if len(infoSeries) != 2 {
+		t.Fatalf("tracked info series count = %d, want 2", len(infoSeries))
+	}
+	for _, pb := range infoSeries {
+		if got := labelsOf(pb)["server_name"]; got != first.ServerName {
+			t.Fatalf("tracked info server_name for agency %q = %q, want %q", labelsOf(pb)["agency_id"], got, first.ServerName)
+		}
+	}
+
+	// Config update promoting the second entry to first must update the canonical name.
+	ms.ReportTrackedAgencies([]models.ObaServer{second})
+	observer(second, second.AgencyID, second.AgencyName, bundleA)
+	countSeries = seriesMatching(AgenciesTrackedCount, map[string]string{"server_url": baseURL})
+	if len(countSeries) != 1 || labelsOf(countSeries[0])["server_name"] != second.ServerName {
+		t.Fatalf("after config update, tracked count series = %+v, want server_name %q", countSeries, second.ServerName)
+	}
+
+	// Fallback without a prior ReportTrackedAgencies call still picks one
+	// deterministic canonical name from StaticStore.ConfiguredServers.
+	resetTrackedAgenciesMetrics()
+	store.SetConfiguredServers([]models.ObaServer{second, first})
+	standaloneObserver := (&MetricsService{StaticStore: store}).StaticBundleObserver()
+	standaloneObserver(first, first.AgencyID, first.AgencyName, bundleB)
+	standaloneObserver(second, second.AgencyID, second.AgencyName, bundleA)
+	countSeries = seriesMatching(AgenciesTrackedCount, map[string]string{"server_url": baseURL})
+	if len(countSeries) != 1 || labelsOf(countSeries[0])["server_name"] != second.ServerName {
+		t.Fatalf("standalone observer flipped server_name = %+v, want %q", countSeries, second.ServerName)
+	}
+}
+
 func resetTrackedAgenciesMetrics() {
 	AgenciesTrackedCount.Reset()
 	AgenciesTrackedInfo.Reset()
