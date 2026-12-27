@@ -1226,6 +1226,9 @@ func (h *HistoryService) ReconcileConfiguredAgencies(ctx context.Context, server
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	entry.server = server
+	if !h.drainPendingLocked(ctx, baseURL, entry) {
+		return false
+	}
 	if !entry.loaded && !h.loadOpenEpisodes(ctx, server, baseURL, entry, time.Now().UTC()) {
 		return false
 	}
@@ -1233,11 +1236,13 @@ func (h *HistoryService) ReconcileConfiguredAgencies(ctx context.Context, server
 }
 
 // ReconcileRemovedServers closes persisted episodes for servers that left the
-// configuration and have no in-memory history entry: removed while Watchdog
-// was down, or a server-scoped server removed before any poll or static
-// publication of it succeeded since the restart. It
-// reports whether every removed server was listed and closed, so the caller
-// can retry a pass that a database failure cut short (#475).
+// configuration: removed while Watchdog was down, a server-scoped server
+// removed before any poll or static publication succeeded, or a live server
+// whose earlier CloseServer failed and stayed tracked in memory. When an
+// in-memory entry exists, CloseServer drains its pending polls before closing
+// and keeps the entry on failure. It reports whether every removed server was
+// listed and closed, so the caller can retry a pass that a database failure
+// cut short (#475).
 func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []models.ObaServer) bool {
 	if h == nil || h.pool == nil || len(servers) == 0 {
 		return true
@@ -1260,6 +1265,13 @@ func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []
 	}
 	ok := true
 	for _, server := range removed {
+		baseURL := utils.SanitizeServerURL(server.NormalizedBaseUrl)
+		if _, found := h.unmatched.lookup(baseURL); found {
+			if !h.CloseServer(ctx, baseURL) {
+				ok = false
+			}
+			continue
+		}
 		if !h.ReconcileConfiguredAgencies(ctx, models.ObaServer{
 			ObaBaseURL: server.NormalizedBaseUrl,
 			ServerName: server.DisplayName,
@@ -1269,7 +1281,6 @@ func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []
 		}
 		// The server is not configured, so nothing records it again; drop
 		// the entry the reconcile created.
-		baseURL := utils.SanitizeServerURL(server.NormalizedBaseUrl)
 		if entry, found := h.unmatched.lookup(baseURL); found {
 			h.unmatched.removeEntry(baseURL, entry)
 		}

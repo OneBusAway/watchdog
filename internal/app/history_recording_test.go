@@ -1306,3 +1306,118 @@ func TestFlushRemovedServerHistory_RemovedServerRetriesFailedClose(t *testing.T)
 		t.Errorf("agency_removed episodes after retry = %d, want 1", got)
 	}
 }
+
+func TestFlushRemovedServerHistory_RemovedServerRetryPreservesPendingWithOpenEpisodes(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	t1 := t0.Add(5 * time.Minute)
+
+	removed := models.ObaServer{
+		ObaBaseURL: "https://removed-open-retry.example.org",
+		ServerName: "RemovedOpenRetry",
+		AgencyID:   "a",
+		AgencyName: "Agency A",
+	}
+	kept := models.ObaServer{
+		ObaBaseURL: "https://kept-open-retry.example.org",
+		ServerName: "KeptOpenRetry",
+		AgencyID:   "b",
+		AgencyName: "Agency B",
+	}
+
+	tracer := &sqlCancelTracer{substring: "INSERT INTO onebusaway_metrics_response"}
+	cfg := pool.Config().Copy()
+	cfg.ConnConfig.Tracer = tracer
+	tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatalf("traced pool: %v", err)
+	}
+	t.Cleanup(tracedPool.Close)
+
+	hs := history.NewHistoryService(tracedPool, logger, "test", nil)
+
+	// Persist an open episode at t0 so ReconcileRemovedServers sees it later.
+	firstResp := &metrics.OBAMetrics{CurrentTime: t0.UnixMilli(), Version: 2}
+	firstResp.Data.Entry.AgencyIDs = []string{"a"}
+	firstResp.Data.Entry.StopIDsUnmatched = map[string][]string{"a": {"stop-1"}}
+	hs.RecordOBAMetrics(ctx, removed, []models.ObaServer{removed}, firstResp, t0)
+
+	// Buffer a later poll at t1 while writes fail.
+	tracer.enabled.Store(true)
+	pendingResp := &metrics.OBAMetrics{CurrentTime: t1.UnixMilli(), Version: 2}
+	pendingResp.Data.Entry.AgencyIDs = []string{"a"}
+	pendingResp.Data.Entry.StopIDsUnmatched = map[string][]string{"a": {"stop-1", "stop-2"}}
+	hs.RecordOBAMetrics(ctx, removed, []models.ObaServer{removed}, pendingResp, t1)
+
+	appCfg := config.NewConfig(4000, "testing", []models.ObaServer{removed, kept})
+	app := New(ctx, appCfg, logger, &http.Client{}, "test", nil, tracedPool, nil, nil)
+	app.HistoryService = hs
+
+	// Remove the server while the write fault is active -> retry must stay pending.
+	updated := []models.ObaServer{kept}
+	appCfg.UpdateConfig(updated)
+	app.OnConfigUpdated(ctx, updated)
+	if !app.historyStartupPending {
+		t.Fatal("historyStartupPending = false after failed CloseServer, want true")
+	}
+
+	// A retry that still fails to drain must keep the in-memory entry and pending poll.
+	app.OnConfigUpdated(ctx, updated)
+	if !app.historyStartupPending {
+		t.Fatal("historyStartupPending = false while retry drain failed, want true")
+	}
+	foundRemoved := false
+	for _, url := range app.HistoryService.TrackedServerURLs() {
+		if url == removed.ObaBaseURL {
+			foundRemoved = true
+		}
+	}
+	if !foundRemoved {
+		t.Fatalf("removed server %q dropped while pending drain still failing", removed.ObaBaseURL)
+	}
+
+	// Once writes recover, retry drains stop-2 from entry.pending and closes both episodes.
+	tracer.enabled.Store(false)
+	app.OnConfigUpdated(ctx, updated)
+
+	for _, url := range app.HistoryService.TrackedServerURLs() {
+		if url == removed.ObaBaseURL {
+			t.Errorf("removed server %q still tracked after retry", removed.ObaBaseURL)
+		}
+	}
+	if app.historyStartupPending {
+		t.Errorf("historyStartupPending = true after retry, want false")
+	}
+
+	rows, err := pool.Query(ctx, `
+		SELECT s.oba_stop_id, e.close_reason
+		FROM unmatched_stop_episode e
+		JOIN reported_stop s ON s.reported_stop_id = e.reported_stop_id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	reasonByStop := make(map[string]*string)
+	for rows.Next() {
+		var stopID string
+		var reason *string
+		if err := rows.Scan(&stopID, &reason); err != nil {
+			t.Fatal(err)
+		}
+		reasonByStop[stopID] = reason
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(reasonByStop) != 2 {
+		t.Fatalf("got %d episodes, want 2 (%v)", len(reasonByStop), reasonByStop)
+	}
+	for _, stopID := range []string{"stop-1", "stop-2"} {
+		reason := reasonByStop[stopID]
+		if reason == nil || *reason != "agency_removed" {
+			t.Errorf("%s close_reason = %v, want agency_removed", stopID, reason)
+		}
+	}
+}
