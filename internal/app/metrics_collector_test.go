@@ -1,6 +1,8 @@
 package app
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -1013,5 +1015,96 @@ func TestProbeReportedAgencies_TrimsTrailingSlashFromBaseURL(t *testing.T) {
 				t.Fatalf("request path = %q, want %q", gotPath, wantPath)
 			}
 		})
+	}
+}
+
+func TestServerScopedBundleRemovalRetiresTelemetryAndMetrics(t *testing.T) {
+	buildBundle := func(includeGone bool) []byte {
+		agencies := "agency_id,agency_name,agency_url,agency_timezone\nkept,Kept Agency,https://kept.example,UTC\n"
+		routes := "route_id,agency_id,route_short_name,route_type\nRKEPT,kept,K,3\n"
+		trips := "route_id,service_id,trip_id\nRKEPT,WK,TKEPT\n"
+		stopTimes := "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nTKEPT,08:00:00,08:00:00,S1,1\n"
+		if includeGone {
+			agencies += "gone,Gone Agency,https://gone.example,UTC\n"
+			routes += "RGONE,gone,G,3\n"
+			trips += "RGONE,WK,TGONE\n"
+			stopTimes += "TGONE,08:00:00,08:00:00,S1,1\n"
+		}
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		for name, content := range map[string]string{
+			"agency.txt":     agencies,
+			"routes.txt":     routes,
+			"calendar.txt":   "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nWK,1,1,1,1,1,1,1,20260101,20261231\n",
+			"trips.txt":      trips,
+			"stops.txt":      "stop_id,stop_name,stop_lat,stop_lon\nS1,One,1,2\n",
+			"stop_times.txt": stopTimes,
+		} {
+			f, err := zw.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(f, content); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+
+	var current atomic.Value
+	current.Store(buildBundle(true))
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/zip")
+		_, _ = w.Write(current.Load().([]byte))
+	}))
+	t.Cleanup(ts.Close)
+
+	app := newEmptyApplication(t)
+	server := models.ObaServer{
+		ServerName:      "bundle-drop-server",
+		ObaBaseURL:      ts.URL,
+		GtfsStaticFeeds: []string{ts.URL + "/static.zip"},
+	}
+	app.ConfigService.Config.UpdateConfig([]models.ObaServer{server})
+	app.GtfsService.StaticStore.SetConfiguredServers([]models.ObaServer{server})
+
+	app.GtfsService.DownloadGTFSBundles(context.Background(), []models.ObaServer{server}, 0)
+
+	goneKey := models.ServerKey(ts.URL, "gone")
+	keptKey := models.ServerKey(ts.URL, "kept")
+	app.MetricsService.VehicleLastSeen.Set(goneKey, "0", "v-gone", metrics.LastSeen{
+		VehicleID: "v-gone", FeedID: "0", AgencyID: "gone", AgencyName: "Gone Agency", ServerName: server.ServerName, ServerURL: ts.URL,
+	})
+	app.MetricsService.VehicleLastSeen.Set(keptKey, "0", "v-kept", metrics.LastSeen{
+		VehicleID: "v-kept", FeedID: "0", AgencyID: "kept", AgencyName: "Kept Agency", ServerName: server.ServerName, ServerURL: ts.URL,
+	})
+	app.MetricsService.UnmatchedStopTracker.RecordLastSeen(goneKey, "gone", "Gone Agency", server.ServerName, ts.URL, "stop-gone", "Gone Stop", "1.000000", "2.000000")
+	app.MetricsService.UnmatchedStopTracker.RecordClusterSeen(goneKey, "gone", "Gone Agency", server.ServerName, ts.URL, "station-gone", "cluster-gone", "1.000000", "2.000000")
+
+	// Republish static bundle without "gone".
+	current.Store(buildBundle(false))
+	app.GtfsService.DownloadGTFSBundles(context.Background(), []models.ObaServer{server}, 0)
+
+	if got := app.MetricsService.VehicleLastSeen.Count(goneKey); got != 0 {
+		t.Fatalf("removed agency retained %d VehicleLastSeen entries", got)
+	}
+	if got := app.MetricsService.VehicleLastSeen.Count(keptKey); got != 1 {
+		t.Fatalf("kept agency VehicleLastSeen count = %d, want 1", got)
+	}
+	app.MetricsService.UnmatchedStopTracker.Mu.RLock()
+	_, hasGoneStops := app.MetricsService.UnmatchedStopTracker.Entries[goneKey]
+	_, hasGoneClusters := app.MetricsService.UnmatchedStopTracker.Clusters[goneKey]
+	app.MetricsService.UnmatchedStopTracker.Mu.RUnlock()
+	if hasGoneStops || hasGoneClusters {
+		t.Fatalf("removed agency retained UnmatchedStopTracker entries: stops=%v clusters=%v", hasGoneStops, hasGoneClusters)
+	}
+	if got := seriesCount(metrics.GtfsStaticStopsCount, prometheus.Labels{"server_url": ts.URL, "agency_id": "gone"}); got != 0 {
+		t.Fatalf("removed agency retained GtfsStaticStopsCount series: %d", got)
+	}
+	if got := seriesCount(metrics.GtfsStaticStopsCount, prometheus.Labels{"server_url": ts.URL, "agency_id": "kept"}); got != 1 {
+		t.Fatalf("kept agency GtfsStaticStopsCount series = %d, want 1", got)
 	}
 }

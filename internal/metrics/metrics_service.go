@@ -316,6 +316,13 @@ func (ms *MetricsService) StaticBundleObserver() func(server models.ObaServer, a
 		serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
 		if bundle == nil {
 			DeleteSeriesForAgency(serverURL, agencyID)
+			agencyKey := models.ServerKey(server.ObaBaseURL, agencyID)
+			if ms.VehicleLastSeen != nil {
+				ms.VehicleLastSeen.RemoveAgency(agencyKey)
+			}
+			if ms.UnmatchedStopTracker != nil {
+				ms.UnmatchedStopTracker.RemoveAgency(agencyKey)
+			}
 			reportTrackedAgenciesForServer(server, ms.StaticStore)
 			return
 		}

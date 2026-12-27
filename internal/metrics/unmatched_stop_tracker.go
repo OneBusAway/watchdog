@@ -248,3 +248,11 @@ func (t *UnmatchedStopTracker) Prune(keep func(serverKey string) bool) []string 
 	}
 	return removed
 }
+
+// RemoveAgency drops all tracked stops and clusters recorded under serverKey.
+func (t *UnmatchedStopTracker) RemoveAgency(serverKey string) {
+	t.Mu.Lock()
+	defer t.Mu.Unlock()
+	delete(t.Entries, serverKey)
+	delete(t.Clusters, serverKey)
+}
