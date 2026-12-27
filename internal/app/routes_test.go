@@ -60,7 +60,7 @@ func TestRoutes_Healthcheck(t *testing.T) {
 		want int
 	}{
 		{"servers configured", func(t *testing.T) *Application { return newTestApplication(t) }, http.StatusOK},
-		{"no servers configured", newEmptyApplication, http.StatusInternalServerError},
+		{"no servers configured", newEmptyApplication, http.StatusServiceUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
