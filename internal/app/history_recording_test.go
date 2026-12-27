@@ -1292,8 +1292,12 @@ func TestFlushRemovedServerHistory_RemovedServerRetriesFailedClose(t *testing.T)
 	tracer.enabled.Store(false)
 	app.OnConfigUpdated(ctx, updated)
 
-	if urls := app.HistoryService.TrackedServerURLs(); len(urls) != 0 {
-		t.Errorf("tracked servers after retry = %v, want none", urls)
+	// Retry also runs startup reconciliation for the configured agency-scoped server
+	// (`kept`), which registers an empty entry; only `removed` must be evicted.
+	for _, url := range app.HistoryService.TrackedServerURLs() {
+		if url == removed.ObaBaseURL {
+			t.Errorf("removed server %q still tracked after retry", removed.ObaBaseURL)
+		}
 	}
 	if app.historyStartupPending {
 		t.Errorf("historyStartupPending = true after retry, want false")
