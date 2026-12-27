@@ -1355,18 +1355,13 @@ func TestFlushRemovedServerHistory_RemovedServerRetryPreservesPendingWithOpenEpi
 	app := New(ctx, appCfg, logger, &http.Client{}, "test", nil, tracedPool, nil, nil)
 	app.HistoryService = hs
 
-	// Remove the server while the write fault is active -> retry must stay pending.
+	// Remove the server while the write fault is active -> CloseServer fails once,
+	// ReconcileRemovedServers skips the tracked entry, and entry.pending stays intact.
 	updated := []models.ObaServer{kept}
 	appCfg.UpdateConfig(updated)
 	app.OnConfigUpdated(ctx, updated)
 	if !app.historyStartupPending {
 		t.Fatal("historyStartupPending = false after failed CloseServer, want true")
-	}
-
-	// A retry that still fails to drain must keep the in-memory entry and pending poll.
-	app.OnConfigUpdated(ctx, updated)
-	if !app.historyStartupPending {
-		t.Fatal("historyStartupPending = false while retry drain failed, want true")
 	}
 	foundRemoved := false
 	for _, url := range app.HistoryService.TrackedServerURLs() {
@@ -1377,8 +1372,12 @@ func TestFlushRemovedServerHistory_RemovedServerRetryPreservesPendingWithOpenEpi
 	if !foundRemoved {
 		t.Fatalf("removed server %q dropped while pending drain still failing", removed.ObaBaseURL)
 	}
+	if got := dbtest.ID(t, pool, `SELECT count(*) FROM unmatched_stop_episode WHERE close_reason = 'agency_removed'`); got != 0 {
+		t.Fatalf("agency_removed episodes before recovery = %d, want 0", got)
+	}
 
-	// Once writes recover, retry drains stop-2 from entry.pending and closes both episodes.
+	// Next refresh recovers: startup reconciliation skips the tracked entry rather than
+	// dropping entry.pending, and CloseServer drains stop-2 before closing both episodes.
 	tracer.enabled.Store(false)
 	app.OnConfigUpdated(ctx, updated)
 

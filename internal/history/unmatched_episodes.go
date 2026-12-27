@@ -1236,13 +1236,13 @@ func (h *HistoryService) ReconcileConfiguredAgencies(ctx context.Context, server
 }
 
 // ReconcileRemovedServers closes persisted episodes for servers that left the
-// configuration: removed while Watchdog was down, a server-scoped server
-// removed before any poll or static publication succeeded, or a live server
-// whose earlier CloseServer failed and stayed tracked in memory. When an
-// in-memory entry exists, CloseServer drains its pending polls before closing
-// and keeps the entry on failure. It reports whether every removed server was
-// listed and closed, so the caller can retry a pass that a database failure
-// cut short (#475).
+// configuration and have no in-memory history entry: removed while Watchdog
+// was down, or a server-scoped server removed before any poll or static
+// publication of it succeeded since the restart. Servers still tracked in
+// memory are skipped here so CloseServer remains responsible for draining their
+// pending polls and keeping the entry if a write fails. It reports whether
+// every untracked removed server was listed and closed, so the caller can retry
+// a pass that a database failure cut short (#475).
 func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []models.ObaServer) bool {
 	if h == nil || h.pool == nil || len(servers) == 0 {
 		return true
@@ -1267,9 +1267,8 @@ func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []
 	for _, server := range removed {
 		baseURL := utils.SanitizeServerURL(server.NormalizedBaseUrl)
 		if _, found := h.unmatched.lookup(baseURL); found {
-			if !h.CloseServer(ctx, baseURL) {
-				ok = false
-			}
+			// Leave tracked servers to CloseServer so their buffered polls are
+			// neither discarded nor retried redundantly within the same refresh.
 			continue
 		}
 		if !h.ReconcileConfiguredAgencies(ctx, models.ObaServer{
