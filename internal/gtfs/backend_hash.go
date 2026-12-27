@@ -311,7 +311,7 @@ func (gs *GtfsService) fetchBackendHash(ctx context.Context, server models.ObaSe
 		gs.logBackendMetadataFailure(server, "invalid_url")
 		return "", BackendHashUnsupported
 	}
-	response, err := gs.Client.Do(req)
+	response, err := utils.ClientWithoutQueryReferer(gs.Client).Do(req)
 	if err != nil {
 		if callerCtx.Err() != nil {
 			// The cycle ended or shutdown began: not the backend's fault.

@@ -185,7 +185,7 @@ func loadConfigFromURL(ctx context.Context, client *http.Client, url, authUser, 
 		req.SetBasicAuth(authUser, authPass)
 	}
 
-	resp, err := utils.DoWithBackoff(ctx, client, req, maxRetries)
+	resp, err := utils.DoWithBackoff(ctx, utils.ClientWithoutQueryReferer(client), req, maxRetries)
 	if err != nil {
 		err = utils.SanitizeErrorURL(err, url, authPass)
 		report.ReportErrorWithSentryOptions(err, report.SentryReportOptions{
