@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"watchdog.onebusaway.org/internal/gtfs"
@@ -108,7 +109,7 @@ func fetchObaAPIMetrics(ctx context.Context, agencyID, agencyName, serverName, s
 	serverKey := models.ServerKey(serverBaseUrl, agencyID)
 	serverURL := utils.SanitizeServerURL(serverBaseUrl)
 
-	endpoint := fmt.Sprintf("%s/api/where/metrics.json?key=%s", serverBaseUrl, url.QueryEscape(apiKey))
+	endpoint := fmt.Sprintf("%s%s?key=%s", strings.TrimRight(serverBaseUrl, "/"), metricsEndpoint, url.QueryEscape(apiKey))
 	sanitizedURL := utils.SanitizeServerURL(endpoint)
 	receivedAt := prefetchedAt
 	// If prefetchedMetrics is nil, fetch the metrics from the OBA server. Otherwise, use the provided prefetchedMetrics data.
