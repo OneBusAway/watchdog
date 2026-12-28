@@ -390,7 +390,8 @@ func (app *Application) hasOpenUnmatchedEpisodes(ctx context.Context, server mod
 
 // onStaticPublicationReconcileHistory retries startup reconciliation for a
 // server-scoped entry when its static bundle publishes, closing any departed
-// agency episodes that were pending static resolution (#592).
+// agency episodes that were pending static resolution (#592) and retrying
+// vehicle-anomaly episode reconciliation (#627).
 func (app *Application) onStaticPublicationReconcileHistory(server models.ObaServer) {
 	if app.HistoryService == nil || app.InvestigationDB == nil {
 		return
@@ -413,7 +414,9 @@ func (app *Application) onStaticPublicationReconcileHistory(server models.ObaSer
 		servers = []models.ObaServer{server}
 	}
 
-	if app.reconcileUnmatchedEpisodesAtStartup(ctx, servers) {
+	unmatchedOK := app.reconcileUnmatchedEpisodesAtStartup(ctx, servers)
+	vehicleOK := app.reconcileVehicleEpisodes(ctx, servers)
+	if unmatchedOK && vehicleOK {
 		app.historyStartupPending = false
 	}
 }
