@@ -530,6 +530,8 @@ Do not store a row for every ordinary vehicle poll. Insert evidence when an anom
 
 Create a partial unique index on `(vehicle_position_response_id, vehicle_entity_id)` when `vehicle_entity_id IS NOT NULL`, so one feed response has at most one evidence row per identified vehicle. Rows with no vehicle ID can retain one-off evidence using `feed_entity_id`, but cannot be grouped into a continuing vehicle episode without a separate identity rule.
 
+PostgreSQL text cannot hold NUL or invalid UTF-8, but a GTFS-Realtime feed can send both. A vehicle whose ID contains either is skipped with a warning, so it gets no evidence or episodes. A `trip_id`, `route_id` or `feed_entity_id` that contains either is stored as null.
+
 Keep raw vehicle coordinates in evidence even when they are invalid; apply WGS-84 range constraints to static stop metadata and bounding-box values, not to the values whose invalidity is being investigated. When no stable vehicle ID exists, evidence can be retained as a single observation, but it cannot form a reliable multi-observation vehicle episode without a separate identity rule.
 
 Watchdog compiles the compact per-trip time-window index in memory at startup and after each successfully published static GTFS version. PostgreSQL does not store every trip's complete schedule in the initial design. The evidence row stores the calculated status, evaluated window, trip descriptor, and static version used. If old results later need recalculation under new rules, add versioned trip-schedule tables; the code TODO is in `internal/gtfs/schedule.go`.
