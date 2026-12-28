@@ -5,6 +5,12 @@ scenario: feed-outage
 # The incident phase opens one vehicle anomaly and one unmatched stop, and
 # every fault phase keeps the incident, so the episodes have to stay open
 # through each outage and close only once the feeds recover.
+#
+# The slow phase makes every collection cycle run into its deadline, for every
+# server, so no cycle completes while it is active, and the other cases
+# couldn't see their own collections complete. Until the wait is per server
+# (#588), this case runs alone.
+runs_alone: true
 steps:
   - name: healthy
     phase: healthy
@@ -94,6 +100,11 @@ steps:
     # A request Watchdog waited out would pass the checks as well, so ask
     # feedsim whether Watchdog gave up at its own timeout.
     client_gave_up: [vehicle_positions]
+    # Every cycle runs into its deadline in this phase, so no collection
+    # completes. client_gave_up shows Watchdog tried and gave up, and
+    # stays_for_collections shows the cycles that gave up have ended, since a
+    # new one starts only after the last one.
+    skip_completed_collection: true
     checks:
       - name: V1's episode stays open
         get: "{v1_episode}"
