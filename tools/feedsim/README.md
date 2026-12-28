@@ -199,7 +199,7 @@ Every change of bundle, in either direction, gets a hash the consumer hasn't see
 | `feed-outage` | `healthy`, `incident` (V1 at 0,0, stop S2 unmatched), then the incident continues with `vehicle-positions-500`, `vehicle-positions-garbage`, `vehicle-positions-empty`, `vehicle-positions-truncated`, `vehicle-positions-slow` (20-second delay), `stale-header` and `oba-down` |
 | `vehicle-departures` | `healthy`, `faulty` (`invalid_coordinate`, `stopped_out_of_bounds`), `departed` (V1 leaves the feed, V3 leaves its stop while still out of bounds), `recovered` |
 | `config-removal` | `healthy`, `incident` (V1 at 0,0, stop S2 unmatched), `removed` (the incident continues, and the scenario leaves the consumer configuration), `restored` (back in the configuration, healthy). Needs `-consumer-config` |
-| `static-change` | `healthy`, `reporting` (stop GHOST unmatched, not in the static GTFS), `ghost-added` (GHOST still reported, and the static GTFS adds it), `cleared` (GHOST no longer reported, and the static GTFS is back to the scenario's stops) |
+| `static-change` | `healthy`, `reporting` (stop GHOST unmatched, not in the static GTFS), `ghost-unavailable` (GHOST still reported, and metadata.json reports a bundle that adds it under another name, but every static GTFS download fails), `ghost-added` (GHOST still reported, and the static GTFS adds it), `cleared` (GHOST no longer reported, and the static GTFS is back to the scenario's stops) |
 
 ## Scope
 
