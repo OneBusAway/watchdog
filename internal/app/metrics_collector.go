@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -763,9 +762,8 @@ func boolToFloat(b bool) float64 {
 // probeReportedAgencies fetches /api/where/metrics.json for the given server and
 // returns the set of agency IDs OBA currently reports, along with the parsed
 // response so the caller can pass it into the per-agency metrics calls rather
-// than refetching the same body once per agency. Returns an empty map (not an
-// error) if the response is missing or malformed — the caller treats empty as
-// "no agencies reported this tick" so static-only metrics keep emitting.
+// than refetching the same body once per agency. A missing, malformed, or
+// oversized response returns an error because agency coverage is unknown.
 func (app *Application) probeReportedAgencies(ctx context.Context, server models.ObaServer) (map[string]bool, *metrics.OBAMetrics, time.Time, error) {
 	endpoint := fmt.Sprintf("%s/api/where/metrics.json?key=%s", server.ObaBaseURL, url.QueryEscape(server.ObaApiKey))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -790,11 +788,11 @@ func (app *Application) probeReportedAgencies(ctx context.Context, server models
 	if resp.StatusCode != http.StatusOK {
 		return nil, nil, time.Time{}, fmt.Errorf("/metrics.json returned %d", resp.StatusCode)
 	}
-	// Reuse the metrics package's response type so the two decoders of this
-	// endpoint can never drift apart. Only entry.AgencyIDs is read here; the
-	// rest of the body is returned for fetchObaAPIMetrics to read per agency.
-	var decoded metrics.OBAMetrics
-	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
+	// Use the metrics package's shared response type and bounded decoder so
+	// agency- and server-scoped collection enforce the same parsing rules.
+	// The parsed response is reused by the per-agency checks below.
+	decoded, err := metrics.DecodeOBAMetricsResponse(resp)
+	if err != nil {
 		return nil, nil, time.Time{}, fmt.Errorf("decode /metrics.json: %w", err)
 	}
 	receivedAt := time.Now().UTC()
