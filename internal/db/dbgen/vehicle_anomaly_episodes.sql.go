@@ -92,7 +92,8 @@ FROM vehicle_anomaly_episode_evidence AS l
 JOIN vehicle_position_evidence AS e ON e.vehicle_position_evidence_id = l.vehicle_position_evidence_id
 JOIN vehicle_position_response AS r ON r.vehicle_position_response_id = e.vehicle_position_response_id
 WHERE l.vehicle_anomaly_episode_id = ANY($1::bigint[])
-ORDER BY l.vehicle_anomaly_episode_id, r.observed_at, e.vehicle_position_evidence_id
+ORDER BY l.vehicle_anomaly_episode_id, r.observed_at, e.vehicle_position_evidence_id,
+       l.evidence_role
 `
 
 type ListVehicleAnomalyEpisodeEvidenceRow struct {
