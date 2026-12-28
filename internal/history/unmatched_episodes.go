@@ -438,14 +438,14 @@ func (h *HistoryService) drainPendingLocked(ctx context.Context, baseURL string,
 			if first {
 				entry.pending[0].timeouts++
 				if entry.pending[0].timeouts >= maxPollTimeouts {
-					h.dropHeadPoll(entry, "Dropped a pending investigation history poll whose write keeps timing out")
+					h.reportDroppedPoll(entry.pending[0], "Dropped a pending investigation history poll whose write keeps timing out")
+					finishHeadPoll(entry)
 				}
 			}
 			return false
 		}
 		first = false
-		entry.pending[0] = pendingPoll{}
-		entry.pending = entry.pending[1:]
+		finishHeadPoll(entry)
 	}
 	entry.pending = nil
 	return true
