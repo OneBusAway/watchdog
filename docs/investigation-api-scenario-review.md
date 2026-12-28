@@ -316,7 +316,7 @@ Keying by URL rather than by type and ID (as JSON:API does) keeps the existing r
 
 Replaces the hand-written per-endpoint include lists in Section 4.
 
-- **Every to-one link can be included**, on single resources and on collections. Examples: `reported_stop`, `agency`, `server`, `opening_response`, `closing_response`, `vehicle`, `endpoint`, `rule_version`, `gtfs_static_version`, `bounding_box_version`, `episode`.
+- **Every to-one link except `episode` can be included**, on single resources and on collections. Examples: `reported_stop`, `agency`, `server`, `opening_response`, `closing_response`, `vehicle`, `endpoint`, `rule_version`, `gtfs_static_version`, `bounding_box_version`. To get an episode together with its static contexts or evidence, request the episode and include `static_contexts` or `evidence`.
 - **A to-many link can be included when its target collection is unpaginated.** Those collections are bounded by one parent ([D22](investigation-api.md#6-implementation-decisions)): `static_contexts` ([`GET /v1/unmatched-stop-episodes/{episode_id}/static-contexts`](#static-context-for-a-stop-episode), [`GET /v1/unmatched-trip-episodes/{episode_id}/static-contexts`](#static-context-for-a-trip-episode)) and `evidence` ([`GET /v1/vehicle-anomaly-episodes/{episode_id}/evidence`](#evidence-for-a-vehicle-episode)). This holds on collections as well.
 - `self` and `next` can never be included.
 - Includes stay one level deep. A name that is not an includable link of the resource returns `400`, as today.
@@ -479,7 +479,7 @@ Every scenario except [N7](#n7-no-data-or-no-recording) now meets [B1](#b1-about
 ## 7. Decisions to confirm
 
 1. **[R1](#r1-one-shared-included-section-compound-document).** One shared `included` object keyed by link URL, replacing per-item `included`.
-2. **[R2](#r2-which-links-can-be-included-follows-from-the-kind-of-link).** Includes derived from the link kind (every to-one link, plus to-many links to unpaginated collections), replacing the per-endpoint lists.
+2. **[R2](#r2-which-links-can-be-included-follows-from-the-kind-of-link).** Includes derived from the link kind (every to-one link except `episode`, plus to-many links to unpaginated collections), replacing the per-endpoint lists.
 3. **[R3](#r3-grouped-counts-on-get-v1episode-counts).** `group_by` and `episode_type` on [`GET /v1/episode-counts`](#episode-counts), with the dimension list, one dimension per request, and the 200-group cap.
 4. **[R4](#r4-every-dimension-is-also-a-filter).** The new list filters, including `opened_from`/`opened_to`, `open_at`, the cluster filters and `agency_id=none`.
 5. **[R5](#r5-recurrence-fields-on-every-episode).** `previous_episode_count` and `previous_closed_at` on every episode, accepting that retention can lower the count and change a closed episode's `ETag`.
