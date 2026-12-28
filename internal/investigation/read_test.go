@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/models"
@@ -187,7 +188,7 @@ func TestRead_GeneratedQueries(t *testing.T) {
 		t.Fatalf("insert server: %v", err)
 	}
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	s := NewInvestigationService(pool, func() []models.ObaServer { return nil }, nil, logger)
+	s := NewInvestigationService(db.NewPoolRef(pool), func() []models.ObaServer { return nil }, nil, logger)
 
 	var name string
 	err := s.read(context.Background(), func(ctx context.Context, q *dbgen.Queries) error {

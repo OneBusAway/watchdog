@@ -381,7 +381,7 @@ const retentionInterval = 24 * time.Hour
 // servers change while Watchdog runs. It returns at once when investigation
 // storage is disabled.
 func (h *HistoryService) RetentionRoutine(ctx context.Context, getServers func() []models.ObaServer) {
-	if h == nil || h.pool == nil {
+	if h == nil || h.db() == nil {
 		return
 	}
 	h.retentionRoutine(ctx, getServers, retentionInterval)
@@ -429,7 +429,7 @@ func (h *HistoryService) retainWith(ctx context.Context, servers []models.ObaSer
 		h.logger.Warn("Investigation history retention skipped: no configured servers")
 		return
 	}
-	counts, err := runRetention(ctx, h.pool, window)
+	counts, err := runRetention(ctx, h.db(), window)
 	attrs := counts.logAttrs()
 	if err != nil && ctx.Err() != nil {
 		// Shutdown interrupted the run; that is not a failure to report.

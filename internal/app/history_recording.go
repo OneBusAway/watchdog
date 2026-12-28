@@ -61,7 +61,7 @@ func (app *Application) recordOBAMetricsHistory(ctx context.Context, server mode
 // investigation storage is disabled or nothing is waiting, and it runs before
 // the API ping because the publication does not depend on OBA.
 func (app *Application) retryStaticVersionHistory(ctx context.Context, server models.ObaServer) {
-	if app.HistoryService == nil || app.InvestigationDB == nil {
+	if app.HistoryService == nil || app.db() == nil {
 		return
 	}
 	app.HistoryService.RetryStaticVersion(ctx, server)
@@ -94,7 +94,7 @@ func (app *Application) recordVehicleHistory(ctx context.Context, server models.
 // The loader has already published servers, so subsequent ticks use the new
 // config. Keep database work outside the static store's refresh lock.
 func (app *Application) refreshHistory(ctx context.Context, servers []models.ObaServer) {
-	if app.HistoryService == nil || app.InvestigationDB == nil {
+	if app.HistoryService == nil || app.db() == nil {
 		return
 	}
 	app.collectMu.Lock()
@@ -353,13 +353,13 @@ func (app *Application) serverScopedAgencies(server models.ObaServer, isConfigur
 // If the database query fails, it treats the server as having open episodes
 // so history is not prematurely retired, and reports the error to Sentry (#592).
 func (app *Application) hasOpenUnmatchedEpisodes(ctx context.Context, server models.ObaServer) bool {
-	if app.InvestigationDB == nil {
+	if app.db() == nil {
 		return false
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, historyFlushTimeout)
 	defer cancel()
 	baseURL := utils.SanitizeServerURL(server.ObaBaseURL)
-	q := dbgen.New(app.InvestigationDB)
+	q := dbgen.New(app.db())
 	stops, err := q.ListOpenUnmatchedStopEpisodesForServer(queryCtx, baseURL)
 	if err != nil {
 		if app.Logger != nil {
@@ -392,7 +392,7 @@ func (app *Application) hasOpenUnmatchedEpisodes(ctx context.Context, server mod
 // server-scoped entry when its static bundle publishes, closing any departed
 // agency episodes that were pending static resolution (#592).
 func (app *Application) onStaticPublicationReconcileHistory(server models.ObaServer) {
-	if app.HistoryService == nil || app.InvestigationDB == nil {
+	if app.HistoryService == nil || app.db() == nil {
 		return
 	}
 	app.collectMu.Lock()
@@ -424,7 +424,7 @@ func (app *Application) onStaticPublicationReconcileHistory(server models.ObaSer
 // canceled. With investigation storage disabled there is nothing to save, so
 // it returns without waiting for the cycle.
 func (app *Application) FlushHistory() {
-	if app.HistoryService == nil || app.InvestigationDB == nil {
+	if app.HistoryService == nil || app.db() == nil {
 		return
 	}
 	app.collectMu.Lock()

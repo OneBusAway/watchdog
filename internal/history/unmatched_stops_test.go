@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/gtfs"
@@ -96,7 +97,7 @@ func newCountedHistory(t *testing.T) (*HistoryService, *pgxpool.Pool, *queryCoun
 	counter := &queryCounter{}
 	pool := newMigratedPoolWithTracer(t, counter)
 	counter.reset()
-	return NewHistoryService(pool, discardLogger(), "test-build", nil), pool, counter
+	return NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil), pool, counter
 }
 
 func memoryEpisode(t *testing.T, h *HistoryService, agencyID, stopID string) *openEpisode {
@@ -328,7 +329,7 @@ func TestRecordOBAMetrics_LoadsOpenEpisodesOnce(t *testing.T) {
 	}
 
 	// After a restart the open episode is loaded, not opened again.
-	restarted := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	restarted := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	restarted.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), response, stopT0.Add(2*time.Minute))
 	if n := count(t, pool, "unmatched_stop_episode"); n != 1 {
 		t.Fatalf("got %d episodes after restart, want 1", n)
@@ -991,7 +992,7 @@ func TestFlushAgencies_DropsOnlyRemovedAgency(t *testing.T) {
 
 	// After a restart, the removed agency's episode stays out of memory: a
 	// fresh service over the same database loads only open rows (#438).
-	h2 := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h2 := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	h2.RecordOBAMetrics(ctx, agencyB, []models.ObaServer{agencyB}, stopsResponse([]string{"b"}, map[string][]string{"b": {"2"}}), stopT0.Add(2*time.Minute))
 	if memoryEpisode(t, h2, "a", "1") != nil {
 		t.Error("removed agency's closed episode was reloaded after restart")
@@ -1091,7 +1092,7 @@ func TestReconcileConfiguredAgencies_ClosesRemovedBeforeFirstPoll(t *testing.T) 
 	// A restart with "a" removed from the configuration: a fresh service with
 	// empty memory reconciles from the database before any poll, the pass a
 	// --config-file deployment would otherwise never run (#438).
-	h2 := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	h2 := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	h2.ReconcileConfiguredAgencies(ctx, agencyB, map[string]bool{"b": true})
 
 	reasonByStop := make(map[string]*string)
@@ -1299,7 +1300,7 @@ func TestReconcileConfiguredAgencies_BatchingSharesClosingResponse(t *testing.T)
 	}
 
 	// Create a fresh HistoryService simulating startup (unloaded entry).
-	hStartup := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	hStartup := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	counter.reset()
 
 	// Reconcile removing agency "a".

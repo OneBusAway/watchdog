@@ -103,10 +103,10 @@ func (r writeResult) retryable() bool {
 }
 
 func (h *HistoryService) writeOutcome(ctx context.Context, step string, tags writeTags, fn func(*dbgen.Queries) error) writeResult {
-	if h == nil || h.pool == nil {
+	if h == nil || h.db() == nil {
 		return writeRejected
 	}
-	return writeWithOutcome(ctx, h.pool, h.logger, step, tags, fn)
+	return writeWithOutcome(ctx, h.db(), h.logger, step, tags, fn)
 }
 
 func write(ctx context.Context, db txBeginner, logger *slog.Logger, step string, tags writeTags, fn func(*dbgen.Queries) error) bool {

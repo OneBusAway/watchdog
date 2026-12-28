@@ -352,7 +352,7 @@ func ensureClusterScheme(ctx context.Context, q *dbgen.Queries) error {
 // EnsureClusterScheme inserts the cluster scheme if it is missing. main calls
 // it once at startup.
 func (h *HistoryService) EnsureClusterScheme(ctx context.Context) {
-	if h == nil || h.pool == nil {
+	if h == nil || h.db() == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, writeTimeout)

@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"watchdog.onebusaway.org/internal/config"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/geo"
 	"watchdog.onebusaway.org/internal/gtfs"
@@ -255,7 +256,7 @@ func TestConfigRefreshFlushWaitsForHistoryRecording(t *testing.T) {
 				kept.ObaBaseURL = agencyModeOBA(t, http.StatusOK, `{"code":200,"version":2,"data":{"entry":{"agencyIDs":["kept"]}}}`).URL
 			}
 			cfg := config.NewConfig(4000, "testing", []models.ObaServer{removed, kept})
-			app := New(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ts.Client(), "test", nil, pool, nil, nil)
+			app := New(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), ts.Client(), "test", nil, db.NewPoolRef(pool), nil, nil)
 			initial := &metrics.OBAMetrics{}
 			initial.Data.Entry.AgencyIDs = []string{"removed"}
 			initial.Data.Entry.StopIDsUnmatched = map[string][]string{"removed": {"s1"}}
@@ -372,7 +373,7 @@ func TestReconcileHistoryAtStartup_MixedAndAgencyOnlyBaseURLs(t *testing.T) {
 	// Open episodes before the "restart": "a" recorded by the server-scoped
 	// entry and "b" by the agency-mode entry on the mixed base URL, "c" and
 	// "d" on the agency-only base URL, whose configuration then drops "d".
-	hs := history.NewHistoryService(pool, logger, "test", nil)
+	hs := history.NewHistoryService(db.NewPoolRef(pool), logger, "test", nil)
 	hs.RecordOBAMetrics(ctx, mixed, []models.ObaServer{{AgencyID: "a", AgencyName: "Agency a"}}, response([]string{"a"}, map[string][]string{"a": {"1"}}), t0)
 	hs.RecordOBAMetrics(ctx, mixedB, []models.ObaServer{mixedB}, response([]string{"b"}, map[string][]string{"b": {"2"}}), t0)
 	hs.RecordOBAMetrics(ctx, only, []models.ObaServer{only}, response([]string{"c"}, map[string][]string{"c": {"3"}}), t0)
@@ -384,8 +385,8 @@ func TestReconcileHistoryAtStartup_MixedAndAgencyOnlyBaseURLs(t *testing.T) {
 	// agency-mode "b", so none of its agencies may close; the agency-only
 	// base URL keeps "c", so "d" closes as removed (#438).
 	app := newTestApplication(t)
-	app.HistoryService = history.NewHistoryService(pool, logger, "test", nil)
-	app.InvestigationDB = pool
+	app.HistoryService = history.NewHistoryService(db.NewPoolRef(pool), logger, "test", nil)
+	app.InvestigationDB = db.NewPoolRef(pool)
 	app.ReconcileHistoryAtStartup(ctx, []models.ObaServer{mixed, mixedB, only})
 
 	rows, err := pool.Query(ctx, `
@@ -433,10 +434,10 @@ func TestReconcileHistoryAtStartup_WaitsForValidConfig(t *testing.T) {
 	response := &metrics.OBAMetrics{}
 	response.Data.Entry.AgencyIDs = []string{removed.AgencyID}
 	response.Data.Entry.StopIDsUnmatched = map[string][]string{removed.AgencyID: {"s1"}}
-	history.NewHistoryService(pool, logger, "test", nil).RecordOBAMetrics(ctx, removed, []models.ObaServer{removed}, response, time.Now().UTC())
+	history.NewHistoryService(db.NewPoolRef(pool), logger, "test", nil).RecordOBAMetrics(ctx, removed, []models.ObaServer{removed}, response, time.Now().UTC())
 
 	cfg := config.NewConfig(4000, "testing", nil)
-	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, db.NewPoolRef(pool), nil, nil)
 	app.ReconcileHistoryAtStartup(ctx, nil)
 	app.OnConfigUpdated(ctx, nil)
 	const openEpisodes = `SELECT count(*) FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL`
@@ -461,11 +462,11 @@ func TestReconcileHistoryAtStartup_RetriesAfterDatabaseFailure(t *testing.T) {
 	response := &metrics.OBAMetrics{}
 	response.Data.Entry.AgencyIDs = []string{departed.AgencyID}
 	response.Data.Entry.StopIDsUnmatched = map[string][]string{departed.AgencyID: {"s1"}}
-	history.NewHistoryService(pool, logger, "test", nil).RecordOBAMetrics(ctx, departed, []models.ObaServer{departed}, response, time.Now().UTC())
+	history.NewHistoryService(db.NewPoolRef(pool), logger, "test", nil).RecordOBAMetrics(ctx, departed, []models.ObaServer{departed}, response, time.Now().UTC())
 
 	servers := []models.ObaServer{kept}
 	cfg := config.NewConfig(4000, "testing", servers)
-	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, db.NewPoolRef(pool), nil, nil)
 
 	// The startup pass fails on the database, so the departed server's
 	// episode is still open and the pass stays pending (#475).
@@ -492,13 +493,13 @@ func TestConfigRefresh_ClosesUnpolledRemovedServer(t *testing.T) {
 	response := &metrics.OBAMetrics{}
 	response.Data.Entry.AgencyIDs = []string{"a"}
 	response.Data.Entry.StopIDsUnmatched = map[string][]string{"a": {"s1"}}
-	history.NewHistoryService(pool, logger, "test", nil).RecordOBAMetrics(ctx, scoped, []models.ObaServer{{AgencyID: "a", AgencyName: "Agency a"}}, response, time.Now().UTC())
+	history.NewHistoryService(db.NewPoolRef(pool), logger, "test", nil).RecordOBAMetrics(ctx, scoped, []models.ObaServer{{AgencyID: "a", AgencyName: "Agency a"}}, response, time.Now().UTC())
 
 	// After the restart the server-scoped server is configured but nothing
 	// has recorded it, so history holds no entry for it.
 	initial := []models.ObaServer{scoped, kept}
 	cfg := config.NewConfig(4000, "testing", initial)
-	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, db.NewPoolRef(pool), nil, nil)
 	app.ReconcileHistoryAtStartup(ctx, initial)
 	if urls := app.HistoryService.TrackedServerURLs(); len(urls) != 0 {
 		t.Fatalf("tracked servers before any poll = %v, want none", urls)
@@ -624,7 +625,7 @@ func TestFlushRemovedServerHistory_BacklogAcrossMultipleBatches(t *testing.T) {
 	}
 	t.Cleanup(tracedPool.Close)
 
-	hs := history.NewHistoryService(tracedPool, logger, "test", nil)
+	hs := history.NewHistoryService(db.NewPoolRef(tracedPool), logger, "test", nil)
 	hs.RecordOBAMetrics(context.Background(), removed, []models.ObaServer{removed}, response, t0)
 
 	const openEpisodesQuery = `SELECT count(*) FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL`
@@ -635,7 +636,7 @@ func TestFlushRemovedServerHistory_BacklogAcrossMultipleBatches(t *testing.T) {
 	tracer.reset()
 
 	appCfg := config.NewConfig(4000, "testing", []models.ObaServer{removed, kept})
-	app := New(context.Background(), appCfg, logger, &http.Client{}, "test", nil, tracedPool, nil, nil)
+	app := New(context.Background(), appCfg, logger, &http.Client{}, "test", nil, db.NewPoolRef(tracedPool), nil, nil)
 	app.HistoryService = hs
 
 	// Update configuration keeping only "kept", removing "removed".
@@ -695,7 +696,7 @@ func TestReconcileUnmatchedStopsAtStartup_BacklogAcrossMultipleBatches(t *testin
 	t.Cleanup(tracedPool.Close)
 
 	// Open 52 episodes in the database.
-	hs := history.NewHistoryService(tracedPool, logger, "test", nil)
+	hs := history.NewHistoryService(db.NewPoolRef(tracedPool), logger, "test", nil)
 	hs.RecordOBAMetrics(context.Background(), removed, []models.ObaServer{removed}, response, t0)
 
 	const openEpisodesQuery = `SELECT count(*) FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL`
@@ -708,8 +709,8 @@ func TestReconcileUnmatchedStopsAtStartup_BacklogAcrossMultipleBatches(t *testin
 	// Simulate Watchdog startup with a secondary New(...) instance over the same pool:
 	// in-memory state is empty and "removed" was removed while Watchdog was down.
 	appCfg := config.NewConfig(4000, "testing", []models.ObaServer{kept})
-	app := New(context.Background(), appCfg, logger, &http.Client{}, "test", nil, tracedPool, nil, nil)
-	app.HistoryService = history.NewHistoryService(tracedPool, logger, "test", nil)
+	app := New(context.Background(), appCfg, logger, &http.Client{}, "test", nil, db.NewPoolRef(tracedPool), nil, nil)
+	app.HistoryService = history.NewHistoryService(db.NewPoolRef(tracedPool), logger, "test", nil)
 
 	if !app.reconcileUnmatchedEpisodesAtStartup(context.Background(), []models.ObaServer{kept}) {
 		t.Fatal("reconcileUnmatchedEpisodesAtStartup reported failure")
@@ -733,9 +734,9 @@ func TestReconcileUnmatchedStopsAtStartup_FailsOnCancelledContext(t *testing.T) 
 	pool := dbtest.NewMigratedPool(t)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	cfg := config.NewConfig(4000, "testing", nil)
-	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
-	app.HistoryService = history.NewHistoryService(pool, logger, "test", nil)
-	app.InvestigationDB = pool
+	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, db.NewPoolRef(pool), nil, nil)
+	app.HistoryService = history.NewHistoryService(db.NewPoolRef(pool), logger, "test", nil)
+	app.InvestigationDB = db.NewPoolRef(pool)
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
@@ -795,11 +796,11 @@ func TestReconcileHistoryAtStartup_RetriesVehicleCloseAfterDatabaseFailure(t *te
 	}
 	boxes := geo.NewBoundingBoxStore()
 	boxes.Set(departed.ServerKey(), geo.BoundingBox{MinLat: 47, MaxLat: 48, MinLon: -123, MaxLon: -122})
-	history.NewHistoryService(pool, logger, "test", nil).RecordVehiclePositions(ctx, departed, snapshot, metrics.NewVehicleAttributor(departed, nil, nil), boxes, nil)
+	history.NewHistoryService(db.NewPoolRef(pool), logger, "test", nil).RecordVehiclePositions(ctx, departed, snapshot, metrics.NewVehicleAttributor(departed, nil, nil), boxes, nil)
 
 	servers := []models.ObaServer{kept}
 	cfg := config.NewConfig(4000, "testing", servers)
-	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, db.NewPoolRef(pool), nil, nil)
 
 	// Run ReconcileHistoryAtStartup with a live context so the unmatched-stop
 	// pass succeeds, while injecting a canceled context only into the vehicle
@@ -831,7 +832,7 @@ func TestReconcileHistoryAtStartup_RetriesVehicleCloseAfterDatabaseFailure(t *te
 
 	// Verify the refresh path itself also sets historyStartupPending if
 	// vehicle reconciliation fails during OnConfigUpdated.
-	history.NewHistoryService(pool, logger, "test", nil).RecordVehiclePositions(ctx, departed, snapshot, metrics.NewVehicleAttributor(departed, nil, nil), boxes, nil)
+	history.NewHistoryService(db.NewPoolRef(pool), logger, "test", nil).RecordVehiclePositions(ctx, departed, snapshot, metrics.NewVehicleAttributor(departed, nil, nil), boxes, nil)
 	app.reconcileVehicleEpisodesHook = func(_ context.Context, s []models.ObaServer) bool {
 		failed, cancel := context.WithCancel(ctx)
 		cancel()
@@ -880,7 +881,7 @@ func TestFlushRemovedServerHistory_MixedBaseURLAgencyRemoved(t *testing.T) {
 
 			// Both entries initially configured in Watchdog.
 			cfg := config.NewConfig(4000, "testing", []models.ObaServer{mixed, mixedB})
-			app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+			app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, db.NewPoolRef(pool), nil, nil)
 
 			// Open stop "1" under server-scoped "a", and stop "2" under agency-scoped "b".
 			app.HistoryService.RecordOBAMetrics(ctx, mixed, []models.ObaServer{{AgencyID: "a", AgencyName: "Agency a"}}, response([]string{"a"}, map[string][]string{"a": {"1"}}), t0)
@@ -969,14 +970,14 @@ func TestReconcileHistoryAtStartup_MixedBaseURLAgencyRemoved(t *testing.T) {
 				return r
 			}
 
-			hs := history.NewHistoryService(pool, logger, "test", nil)
+			hs := history.NewHistoryService(db.NewPoolRef(pool), logger, "test", nil)
 			hs.RecordOBAMetrics(ctx, mixed, []models.ObaServer{{AgencyID: "a", AgencyName: "Agency a"}}, response([]string{"a"}, map[string][]string{"a": {"1"}}), t0)
 			hs.RecordOBAMetrics(ctx, mixedB, []models.ObaServer{mixedB}, response([]string{"b"}, map[string][]string{"b": {"2"}}), t0)
 
 			// Startup with only mixed configured (agency "b" was removed while down).
 			// StaticStore is initially empty, reproducing production startup state.
 			cfg := config.NewConfig(4000, "testing", []models.ObaServer{mixed})
-			app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+			app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, db.NewPoolRef(pool), nil, nil)
 
 			app.ReconcileHistoryAtStartup(ctx, []models.ObaServer{mixed})
 
@@ -1070,14 +1071,14 @@ func TestReconcileHistoryAtStartup_AgencyScopedSnapshotPresentServerScopedNotLoa
 		return r
 	}
 
-	hs := history.NewHistoryService(pool, logger, "test", nil)
+	hs := history.NewHistoryService(db.NewPoolRef(pool), logger, "test", nil)
 	// Open stop "1" under agency-scoped "a", and stop "2" under server-scoped "b".
 	hs.RecordOBAMetrics(ctx, mixedA, []models.ObaServer{mixedA}, response([]string{"a", "b"}, map[string][]string{"a": {"1"}}), t0)
 	hs.RecordOBAMetrics(ctx, mixed, []models.ObaServer{{AgencyID: "b", AgencyName: "Agency b"}}, response([]string{"a", "b"}, map[string][]string{"b": {"2"}}), t0)
 
 	// Both entries configured in Watchdog.
 	cfg := config.NewConfig(4000, "testing", []models.ObaServer{mixed, mixedA})
-	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, db.NewPoolRef(pool), nil, nil)
 
 	// Agency-scoped entry X/a's bundle publishes first: its snapshot is present
 	// in StaticStore, but the server-scoped bundle has NOT loaded yet (#592).
@@ -1128,7 +1129,7 @@ func TestFlushRemovedServerHistory_PureServerScopedSkipsFlushOnBundleDrop(t *tes
 	response.Data.Entry.StopIDsUnmatched = map[string][]string{"c": {"stop-c"}}
 
 	cfg := config.NewConfig(4000, "testing", []models.ObaServer{scoped})
-	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, db.NewPoolRef(pool), nil, nil)
 	app.HistoryService.RecordOBAMetrics(ctx, scoped, []models.ObaServer{
 		{AgencyID: "a", AgencyName: "Agency a"},
 		{AgencyID: "c", AgencyName: "Agency c"},
@@ -1185,7 +1186,7 @@ func TestFlushRemovedServerHistory_SharedToServerScopedRetriesFailedFlush(t *tes
 	}
 
 	cfg := config.NewConfig(4000, "testing", []models.ObaServer{mixed, mixedB})
-	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+	app := New(context.Background(), cfg, logger, &http.Client{}, "test", nil, db.NewPoolRef(pool), nil, nil)
 	app.HistoryService.RecordOBAMetrics(ctx, mixed, []models.ObaServer{{AgencyID: "a", AgencyName: "Agency a"}}, response([]string{"a"}, map[string][]string{"a": {"1"}}), t0)
 	app.HistoryService.RecordOBAMetrics(ctx, mixedB, []models.ObaServer{mixedB}, response([]string{"b"}, map[string][]string{"b": {"2"}}), t0)
 	app.GtfsService.RouteAgencyIndex.Replace(mixed.ServerKey(), nil, nil, map[string]string{"a": "Agency a"})

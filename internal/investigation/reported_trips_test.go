@@ -15,6 +15,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 )
@@ -24,7 +25,7 @@ import (
 func newReportedTripsRouter(t *testing.T, pool *pgxpool.Pool) (*InvestigationService, http.Handler) {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	r := httprouter.New()
 	r.GET("/v1/reported-trips", s.listReportedTrips)
 	r.HEAD("/v1/reported-trips", s.listReportedTrips)
@@ -37,7 +38,7 @@ func newReportedTripsRouter(t *testing.T, pool *pgxpool.Pool) (*InvestigationSer
 func newReportedTripDetailRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	r := httprouter.New()
 	r.GET("/v1/reported-trips/:reported_trip_id", s.getReportedTrip)
 	r.HEAD("/v1/reported-trips/:reported_trip_id", s.getReportedTrip)
@@ -398,7 +399,7 @@ func TestReportedTripLoader(t *testing.T) {
 func newReportedTripEpisodesRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	s.now = func() time.Time { return tripEpisodesNow }
 	router := httprouter.New()
 	router.GET("/v1/reported-trips/:reported_trip_id/unmatched-trip-episodes", s.listReportedTripEpisodes)

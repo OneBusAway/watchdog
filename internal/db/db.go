@@ -11,6 +11,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"embed"
 	"fmt"
 	"io/fs"
@@ -99,6 +100,24 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) error
 	return nil
 }
 
+// unlockTimeout bounds releasing the migration lock.
+const unlockTimeout = 5 * time.Second
+
+// boundedUnlock gives the migration unlock a deadline. goose calls it with a
+// context that ignores cancellation, so a database that stops answering would
+// otherwise hold up shutdown. A timed-out connection is closed, which releases
+// the lock.
+type boundedUnlock struct {
+	lock.SessionLocker
+	timeout time.Duration
+}
+
+func (l boundedUnlock) SessionUnlock(ctx context.Context, conn *sql.Conn) error {
+	ctx, cancel := context.WithTimeout(ctx, l.timeout)
+	defer cancel()
+	return l.SessionLocker.SessionUnlock(ctx, conn)
+}
+
 // newProvider builds a goose provider over pool. It is shared by Migrate and
 // the tests, which also need to migrate down.
 func newProvider(pool *pgxpool.Pool) (*goose.Provider, error) {
@@ -111,7 +130,7 @@ func newProvider(pool *pgxpool.Pool) (*goose.Provider, error) {
 		goose.DialectPostgres,
 		stdlib.OpenDBFromPool(pool),
 		Migrations(),
-		goose.WithSessionLocker(locker),
+		goose.WithSessionLocker(boundedUnlock{locker, unlockTimeout}),
 		// Only the SQL files in Migrations() are migrations; ignore any Go
 		// migrations a dependency might register globally.
 		goose.WithDisableGlobalRegistry(true),

@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 )
@@ -24,7 +25,7 @@ const vehicleAnomalyTypesPath = "/v1/vehicle-anomaly-types"
 func newVehicleAnomalyTypesRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	router := httprouter.New()
 	router.GET(vehicleAnomalyTypesPath, s.listVehicleAnomalyTypes)
 	router.HEAD(vehicleAnomalyTypesPath, s.listVehicleAnomalyTypes)
@@ -352,7 +353,7 @@ func TestRuleVersionLoader(t *testing.T) {
 func newVehicleAnomalyRuleVersionsRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	router := httprouter.New()
 	router.GET(vehicleAnomalyRuleVersionsPath+":rule_version_id", s.getVehicleAnomalyRuleVersion)
 	router.HEAD(vehicleAnomalyRuleVersionsPath+":rule_version_id", s.getVehicleAnomalyRuleVersion)

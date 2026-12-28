@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/metrics"
@@ -254,7 +255,7 @@ func TestRecordOBAMetrics_LoadsOpenTripEpisodesAfterRestart(t *testing.T) {
 	reported := tripsResponse([]string{"a"}, map[string][]string{"a": {"t1"}})
 	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), reported, stopT0)
 
-	restarted := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	restarted := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	restarted.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), reported, stopT0.Add(time.Minute))
 
 	if n := count(t, pool, "unmatched_trip_episode"); n != 1 {
@@ -322,7 +323,7 @@ func TestReconcileRemovedServers_ClosesTripOnlyServer(t *testing.T) {
 	h, pool, _ := newCountedHistory(t)
 	h.RecordOBAMetrics(ctx, stopServer, stopAgencies("a"), tripsResponse([]string{"a"}, map[string][]string{"a": {"t1"}}), stopT0)
 
-	restarted := NewHistoryService(pool, discardLogger(), "test-build", nil)
+	restarted := NewHistoryService(db.NewPoolRef(pool), discardLogger(), "test-build", nil)
 	other := models.ObaServer{ServerName: "Other", ObaBaseURL: "https://api.other.example"}
 	if !restarted.ReconcileRemovedServers(ctx, []models.ObaServer{other}) {
 		t.Fatal("ReconcileRemovedServers reported a failure")

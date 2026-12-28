@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 	"watchdog.onebusaway.org/internal/models"
@@ -30,7 +31,7 @@ import (
 func newServersRouter(t *testing.T, pool *pgxpool.Pool, configured ...string) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	servers := make([]models.ObaServer, 0, len(configured))
 	for _, u := range configured {
 		servers = append(servers, models.ObaServer{ObaBaseURL: u})

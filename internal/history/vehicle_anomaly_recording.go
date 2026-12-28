@@ -258,7 +258,7 @@ func (h *HistoryService) SetFetchInterval(interval time.Duration) {
 // Call it only after a successful realtime fetch. A snapshot that opens,
 // closes and adds evidence to nothing does not touch the database.
 func (h *HistoryService) RecordVehiclePositions(ctx context.Context, server models.ObaServer, snapshot *models.RealtimeData, attributor metrics.VehicleAttributor, boxes *geo.BoundingBoxStore, lastSeen *metrics.VehicleLastSeen) {
-	if h == nil || h.pool == nil || snapshot == nil {
+	if h == nil || h.db() == nil || snapshot == nil {
 		return
 	}
 	baseURL := utils.SanitizeServerURL(server.ObaBaseURL)
@@ -393,7 +393,7 @@ func seedSighting(entry *serverVehicleEpisodes, key vehicleEpisodeKey, observedA
 // database. It reports whether it succeeded; on failure entry is unchanged
 // and stays unloaded, and the next snapshot tries again.
 func (h *HistoryService) loadOpenVehicleEpisodes(ctx context.Context, server models.ObaServer, baseURL string, entry *serverVehicleEpisodes) bool {
-	rows, err := dbgen.New(h.pool).ListOpenVehicleAnomalyEpisodesForServer(ctx, baseURL)
+	rows, err := dbgen.New(h.db()).ListOpenVehicleAnomalyEpisodesForServer(ctx, baseURL)
 	if err != nil {
 		reportWriteFailure(h.logger, vehicleAnomalyLoadStep, publicationTags(server), fmt.Errorf("load open vehicle anomaly episodes: %w", err))
 		return false
@@ -1034,7 +1034,7 @@ func (h *HistoryService) ReconcileOpenVehicleEpisodes(ctx context.Context, serve
 }
 
 func (h *HistoryService) closeOpenVehicleEpisodesPass(ctx context.Context, servers []models.ObaServer) (closed, ok bool) {
-	if h == nil || h.pool == nil || h.vehicles == nil {
+	if h == nil || h.db() == nil || h.vehicles == nil {
 		return false, true
 	}
 	// main boots with servers=nil when a remote config is empty or
@@ -1099,7 +1099,7 @@ func (h *HistoryService) closeOpenVehicleEpisodesPass(ctx context.Context, serve
 		return closed, false
 	}
 	loadCtx, loadCancel := context.WithTimeout(ctx, writeTimeout)
-	baseURLs, err := dbgen.New(h.pool).ListServerBaseURLsWithOpenVehicleAnomalies(loadCtx)
+	baseURLs, err := dbgen.New(h.db()).ListServerBaseURLsWithOpenVehicleAnomalies(loadCtx)
 	loadCancel()
 	if err != nil {
 		reportWriteFailure(h.logger, vehicleAnomalyLoadStep, writeTags{}, fmt.Errorf("list servers with open vehicle anomaly episodes: %w", err))

@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 )
@@ -28,7 +29,7 @@ import (
 func newGTFSStaticVersionsRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	router := httprouter.New()
 	router.GET("/v1/gtfs-static-versions/:gtfs_static_version_id", s.getGTFSStaticVersion)
 	router.HEAD("/v1/gtfs-static-versions/:gtfs_static_version_id", s.getGTFSStaticVersion)
@@ -417,8 +418,8 @@ const staticVersionListPath = "/v1/gtfs-static-versions"
 func newStaticVersionListTest(t *testing.T) (*pgxpool.Pool, http.Handler) {
 	t.Helper()
 	s, router := newTestService(t)
-	s.Pool = dbtest.NewMigratedPool(t)
-	return s.Pool, router
+	s.Pool = db.NewPoolRef(dbtest.NewMigratedPool(t))
+	return s.pool(), router
 }
 
 func staticVersionListHeaders() map[string]string {

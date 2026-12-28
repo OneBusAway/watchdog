@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/julienschmidt/httprouter"
+	"watchdog.onebusaway.org/internal/db"
 	"watchdog.onebusaway.org/internal/db/dbgen"
 	"watchdog.onebusaway.org/internal/db/dbtest"
 )
@@ -24,7 +25,7 @@ const vehiclePositionEvidencePath = "/v1/vehicle-position-evidence"
 func newVehiclePositionEvidenceRouter(t *testing.T, pool *pgxpool.Pool) http.Handler {
 	t.Helper()
 	s, _ := newTestService(t)
-	s.Pool = pool
+	s.Pool = db.NewPoolRef(pool)
 	router := httprouter.New()
 	router.GET(vehiclePositionEvidencePath+"/:evidence_id", s.getVehiclePositionEvidence)
 	router.HEAD(vehiclePositionEvidencePath+"/:evidence_id", s.getVehiclePositionEvidence)

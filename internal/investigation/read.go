@@ -38,7 +38,7 @@ var errDatabaseUnavailable = errors.New("investigation database unavailable")
 // fn must pass its ctx argument, not the request's context, to every query:
 // that ctx carries the timeout.
 func (s *InvestigationService) read(ctx context.Context, fn func(ctx context.Context, q *dbgen.Queries) error) error {
-	return readTx(ctx, s.Pool, queryTimeout, func(ctx context.Context, tx pgx.Tx) error {
+	return readTx(ctx, s.pool(), queryTimeout, func(ctx context.Context, tx pgx.Tx) error {
 		return fn(ctx, dbgen.New(tx))
 	})
 }
