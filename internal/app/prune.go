@@ -1,6 +1,7 @@
 package app
 
 import (
+	"watchdog.onebusaway.org/internal/config"
 	"watchdog.onebusaway.org/internal/metrics"
 	"watchdog.onebusaway.org/internal/models"
 	"watchdog.onebusaway.org/internal/utils"
@@ -146,4 +147,57 @@ func (app *Application) PruneStaleServers(servers []models.ObaServer) {
 		app.Logger.Info("Pruned departed agency", "server_url", serverURL, "agency_id", agencyID,
 			"series_deleted", metrics.DeleteSeriesForAgency(serverURL, agencyID))
 	}
+
+	app.retireRenamedSeries(servers)
+}
+
+// retireRenamedSeries deletes the series left under the old server_name or
+// agency_name of an entry that was renamed. The entry's ServerKey is unchanged,
+// so nothing above sees it as gone, and its stores and history stay as they
+// are: only the labels moved. Without this an oba_api_status that was 0 at the
+// rename would keep its alert firing after the server recovered.
+//
+// Counters restart from zero under the new name. Prometheus keeps the samples
+// it already scraped, so a rate summed without the name label covers both.
+func (app *Application) retireRenamedSeries(servers []models.ObaServer) {
+	retired := app.KnownServers.RetiredNames(servers)
+	// Like departed URLs, old names are revisited on every refresh, so log only
+	// when there was something to retire.
+	for _, old := range retired.servers {
+		if deleted := metrics.DeleteSeriesForServerName(old.serverName, old.serverURL); deleted > 0 {
+			app.Logger.Info("Retired series of a renamed server", "server_url", old.serverURL,
+				"old_server_name", old.serverName, "series_deleted", deleted)
+		}
+	}
+	for _, old := range retired.entries {
+		if deleted := app.retireRenamedEntry(old.server, old.serverName); deleted > 0 {
+			app.Logger.Info("Retired series of a renamed entry", "server_url", utils.SanitizeServerURL(old.server.ObaBaseURL),
+				"agency_id", old.server.AgencyID, "old_server_name", old.serverName, "series_deleted", deleted)
+		}
+	}
+	for _, old := range retired.agencies {
+		if deleted := metrics.DeleteSeriesForAgencyName(old.serverURL, old.agencyID, old.agencyName); deleted > 0 {
+			app.Logger.Info("Retired series of a renamed agency", "server_url", old.serverURL,
+				"agency_id", old.agencyID, "old_agency_name", old.agencyName, "series_deleted", deleted)
+		}
+	}
+}
+
+// retireRenamedEntry deletes one entry's own series under a server_name that
+// another entry on the same base URL still uses. Series with no agency_id, such
+// as oba_api_status, are shared by every entry with that name and stay.
+func (app *Application) retireRenamedEntry(server models.ObaServer, oldName string) int {
+	serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
+	if !server.IsServerScoped() {
+		return metrics.DeleteSeriesForServerAgency(oldName, serverURL, server.AgencyID)
+	}
+	deleted := metrics.DeleteServerScopeSeriesForName(oldName, serverURL)
+	// The scope leaves out agencies that have their own entry, so a sibling
+	// using the old name keeps its series.
+	if scope, ok := config.ResolveScope(server, app.GtfsService.StaticStore, app.GtfsService.RouteAgencyIndex).(config.ServerScope); ok {
+		for _, agency := range scope.StaticAgencies {
+			deleted += metrics.DeleteSeriesForServerAgency(oldName, serverURL, agency.AgencyID)
+		}
+	}
+	return deleted
 }

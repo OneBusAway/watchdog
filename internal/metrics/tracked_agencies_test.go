@@ -5,6 +5,7 @@ import (
 	"time"
 
 	remoteGtfs "github.com/OneBusAway/go-gtfs"
+	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"watchdog.onebusaway.org/internal/gtfs"
 	"watchdog.onebusaway.org/internal/models"
@@ -121,6 +122,25 @@ func TestReportTrackedAgenciesUpdatesAfterStaticSnapshotChanges(t *testing.T) {
 	series := trackedAgencySeries(t)
 	if len(series) != 1 || series[0]["agency_id"] != "B" {
 		t.Fatalf("updated inventory = %+v, want only agency B", series)
+	}
+}
+
+// An agency renamed in agency.txt, or in the config when agency.txt has no
+// name, must not keep its previous stop and route counts.
+func TestStaticBundleObserverReplacesCountsOfARenamedAgency(t *testing.T) {
+	server := models.ObaServer{ServerName: "server", ObaBaseURL: "https://observer-rename.example", AgencyID: "A"}
+	observer := (&MetricsService{StaticStore: gtfs.NewStaticStore()}).StaticBundleObserver()
+	observer(server, "A", "Old", &models.StaticData{})
+	observer(server, "B", "Other", &models.StaticData{})
+	observer(server, "A", "New", &models.StaticData{})
+
+	for name, vec := range map[string]prometheus.Collector{"stops": GtfsStaticStopsCount, "routes": GtfsStaticRoutesCount} {
+		for agencyName, want := range map[string]int{"Old": 0, "New": 1, "Other": 1} {
+			got := len(seriesMatching(vec, map[string]string{"server_url": server.ObaBaseURL, "agency_name": agencyName}))
+			if got != want {
+				t.Errorf("%s under %q: got %d series, want %d", name, agencyName, got, want)
+			}
+		}
 	}
 }
 
