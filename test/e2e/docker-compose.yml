@@ -1,6 +1,7 @@
 # End-to-end test stack: Watchdog reads simulated feeds from feedsim and
-# records incidents in a throwaway PostgreSQL. Start it with `make e2e-up`;
-# `make e2e` starts it, runs the tests and leaves it running for inspection.
+# records incidents in a throwaway PostgreSQL. `make e2e` starts a new stack,
+# runs the tests and takes it down; `make e2e-up` starts a new one and leaves
+# it running for inspection.
 name: watchdog-e2e
 
 services:

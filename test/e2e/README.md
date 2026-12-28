@@ -11,14 +11,17 @@ The runner switches scenarios between phases, for example healthy → faulty →
 ## Run
 
 ```sh
-make e2e          # build and start the stack, then run every case
+make e2e          # start a new stack, run every case, then take the stack down
+make e2e-up       # start a new stack and leave it up, without running the cases
 make e2e-logs     # follow Watchdog and feedsim logs
 make e2e-down     # stop the stack and discard the database
 ```
 
-CI runs `make e2e` in the End-to-End Tests job on every pull request and every push to `main`. When it fails, the job uploads the containers' logs and `test/e2e/out/` as an artifact, so a failure can be diagnosed without running it again.
+Both `make e2e` and `make e2e-up` take down any stack left from an earlier run first, so each run starts with new containers and an empty database. `make e2e` takes the stack down again when the suite ends, whether it passed or not, so nothing keeps running afterwards. Before that, it saves the containers' logs to `test/e2e/out/stack.log`.
 
-The stack stays up after `make e2e` so you can inspect it:
+CI runs `make e2e` in the End-to-End Tests job on every pull request and every push to `main`. When it fails, the job uploads `test/e2e/out/`, with the containers' logs and the last response of every check, as an artifact, so a failure can be diagnosed without running it again.
+
+To inspect the stack, start it with `make e2e-up` and run the cases with `go test` (below). It stays up until the next `make e2e`, `make e2e-up` or `make e2e-down`:
 
 - Watchdog: <http://127.0.0.1:4100>, token `e2e-test-token`
 - feedsim UI: <http://127.0.0.1:8090/>
@@ -30,8 +33,11 @@ curl -H 'Authorization: Bearer e2e-test-token' 'http://127.0.0.1:4100/v1/vehicle
 Run one case, with every check logged:
 
 ```sh
+make e2e-up
 cd test/e2e && go test -tags=e2e -count=1 -v -run 'TestCases/vehicle-anomalies'
 ```
+
+`go test` runs against the stack that is already up and doesn't restart it, so run `make e2e-up` before each run to start from an empty database.
 
 The last response of every check is saved in `test/e2e/out/{case}/`, which is git-ignored.
 
@@ -47,12 +53,12 @@ The last response of every check is saved in `test/e2e/out/{case}/`, which is gi
 | `unmatched-stops-unlisted` | `unmatched` | E14, E15, E20, E41. When OBA stops listing the agency in `metrics.json`, its open unmatched stops close as `agency_unlisted`, against the last response that listed it |
 | `unmatched-trips` | `unmatched` | E11, E17 |
 | `config-removal` | `config-removal` | E03, E14, E15, E24, E25. When the scenario leaves Watchdog's configuration, its open vehicle anomaly closes as `feed_removed` and its open unmatched stop as `agency_removed`. When it comes back, nothing reopens. Its steps wait up to 90 seconds, since Watchdog re-reads its configuration every minute |
-| `static-change` | `static-change` | E14–E16, E34, E35. GHOST opens as unmatched with `static_stop_found: false`. When the static GTFS adds it, Watchdog publishes a new static version and GHOST's episode gets a static context from it with `static_stop_found: true`. When GHOST is taken out again, Watchdog publishes another version, so the next run starts without it. Watchdog downloads a changed bundle once its hash has held for 90 seconds, so the version checks wait up to 180 seconds |
+| `static-change` | `static-change` | E14–E16, E34, E35. GHOST opens as unmatched with `static_stop_found: false`. When the static GTFS adds it, Watchdog publishes a new static version and GHOST's episode gets a static context from it with `static_stop_found: true`. When GHOST is taken out again, Watchdog publishes another version. Watchdog downloads a changed bundle once its hash has held for 90 seconds, so the version checks wait up to 180 seconds |
 | `vehicle-departures` | `vehicle-departures` | E24–E26. An episode closes as `not_present_in_full_dataset` when its vehicle leaves the feed, and as `no_longer_stopped_at_stop` when the vehicle leaves its stop while still outside the bounding box |
 
 Cases on different scenarios run in parallel. Cases that share a scenario run one at a time.
 
-A new scenario needs a hostname alias for feedsim in `docker-compose.yml` and an entry in `watchdog-config.json`. feedsim reads that file only when it starts, so run `make e2e-down` before the next `make e2e`.
+A new scenario needs a hostname alias for feedsim in `docker-compose.yml` and an entry in `watchdog-config.json`. feedsim reads that file only when it starts, which happens on every `make e2e`.
 
 ## Writing a case
 
@@ -142,7 +148,7 @@ Leave out the package argument when you run `go test` yourself, as in the comman
 
 A value that is exactly one numeric variable, such as `"{agency_id}"`, compares as a number.
 
-Watchdog keeps history between runs until `make e2e-down`. To stay independent of earlier runs, a case can filter on `opened_from={case_start}&opened_to={hour_ahead}`, or start from a healthy phase that closes whatever was left open.
+Each run starts with an empty database, but cases that share a scenario run one after another against the same Watchdog and history. To stay independent of the cases before it, a case can filter on `opened_from={case_start}&opened_to={hour_ahead}`, or start from a healthy phase that closes whatever was left open.
 
 ## Notes
 
