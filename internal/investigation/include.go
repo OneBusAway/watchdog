@@ -13,7 +13,7 @@ import (
 // Including related resources (?include=) works in three parts:
 //
 //  1. Each target endpoint registers one loader for its resource kind, in
-//     registerRoutes next to its s.get line.
+//     registerLoaders.
 //  2. Each endpoint that links to other resources declares which link names
 //     it can carry and the kind each points to (an includable map), and passes
 //     it to parseInclude.
