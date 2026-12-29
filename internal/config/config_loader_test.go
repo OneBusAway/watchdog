@@ -621,3 +621,47 @@ func TestLoadConfigFromURLDoesNotExposeAuthPass(t *testing.T) {
 		assertRedacted(t, err, rec, true)
 	})
 }
+
+func TestLoadConfigFromURL_RedirectDoesNotLeakQueryCredentialsInReferer(t *testing.T) {
+	const querySecret = "CONFIGTOKENSECRET"
+	var gotReferer, gotRawQuery string
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReferer = r.Referer()
+		gotRawQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{
+			"server_name": "Redirected",
+			"agency_name": "Redirected",
+			"oba_base_url": "https://oba.example.com",
+			"oba_api_key": "key",
+			"gtfs_static_feeds": ["https://gtfs.example.com/static.zip"],
+			"gtfs_rt_feeds": [{"vehicle_position_url": "https://rt.example.com/vp.pb"}],
+			"agency_id": "a1"
+		}]`))
+	}))
+	defer destination.Close()
+
+	var sourceSawToken bool
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sourceSawToken = r.URL.Query().Get("token") == querySecret
+		http.Redirect(w, r, destination.URL+"/config.json", http.StatusFound)
+	}))
+	defer source.Close()
+
+	servers, err := loadConfigFromURL(context.Background(), source.Client(), source.URL+"/config.json?token="+querySecret, "", "", 0, testLogger(), NewDroppedServersStore())
+	if err != nil {
+		t.Fatalf("loadConfigFromURL: %v", err)
+	}
+	if len(servers) != 1 || servers[0].AgencyID != "a1" {
+		t.Fatalf("unexpected servers: %+v", servers)
+	}
+	if !sourceSawToken {
+		t.Fatal("first request did not receive the query token")
+	}
+	if strings.Contains(gotReferer, querySecret) || strings.Contains(gotReferer, "token=") {
+		t.Fatalf("cross-origin Referer %q leaked query token", gotReferer)
+	}
+	if strings.Contains(gotRawQuery, querySecret) || strings.Contains(gotRawQuery, "token=") {
+		t.Fatalf("cross-origin query %q leaked query token", gotRawQuery)
+	}
+}
