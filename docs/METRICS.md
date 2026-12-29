@@ -123,6 +123,7 @@ Static primary-ID collisions use `stage="parse"` and `reason="duplicate_id"`. Th
 - **Notes:**
   - Inventory reflects Watchdog's latest complete static snapshot, not the number of accepted configuration objects and not OBA's current realtime agency set.
   - `oba_tracked_agencies_info` has one series per distinct static agency ID, with the agency name, server name, and server URL.
+  - Both metrics emit one series per distinct `(server_name, server_url)` pair: multiple entries on the same `oba_base_url` with different `server_name` values remain independent (so a missing static bundle for one entry reports `0` and triggers `oba_tracked_agencies_count < 1`), while entries sharing both `server_name` and `server_url` combine their agencies.
   - These gauges refresh when configuration changes and after a complete static snapshot is published. Failed refreshes preserve the prior snapshot and inventory.
   - **TODO (#163):** expose an agency-set mismatch status metric.
   - **Backend coverage semantics:** `agencyIDs` in `/api/where/metrics.json` is the backend's loaded static agency coverage. Java OBA builds it from `getAgenciesWithCoverage()` (agencies in the loaded transit graph) and Maglev from `ListAgencies()` on its static database; it does not reflect realtime activity. In server mode, when this set differs from Watchdog's published static snapshot, Watchdog starts an immediate static refresh campaign instead of waiting for the backend hash or the fallback.

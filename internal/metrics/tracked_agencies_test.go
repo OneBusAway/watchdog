@@ -124,6 +124,82 @@ func TestReportTrackedAgenciesUpdatesAfterStaticSnapshotChanges(t *testing.T) {
 	}
 }
 
+func TestReportTrackedAgenciesTracksEachServerNameAcrossSharedURL(t *testing.T) {
+	resetTrackedAgenciesMetrics()
+	const baseURL = "https://shared-names.example"
+
+	metro := models.ObaServer{ServerName: "Metro", AgencyID: "a", AgencyName: "Agency A", ObaBaseURL: baseURL}
+	cityBus := models.ObaServer{ServerName: "City Bus", AgencyID: "b", AgencyName: "Agency B", ObaBaseURL: baseURL}
+
+	store := gtfs.NewStaticStore()
+	store.SetConfiguredServers([]models.ObaServer{metro, cityBus})
+	bundleA := &models.StaticData{Agencies: []remoteGtfs.Agency{{Id: "a", Name: "Agency A"}}}
+	bundleB := &models.StaticData{Agencies: []remoteGtfs.Agency{{Id: "b", Name: "Agency B"}}}
+
+	// Initially only Metro has a static snapshot; City Bus must report 0 so
+	// `oba_tracked_agencies_count < 1` still fires when its bundle is missing.
+	store.Set(metro.ServerKey(), bundleA)
+
+	ms := &MetricsService{StaticStore: store}
+	ms.ReportTrackedAgencies([]models.ObaServer{metro, cityBus})
+
+	countSeries := seriesMatching(AgenciesTrackedCount, map[string]string{"server_url": baseURL})
+	if len(countSeries) != 2 {
+		t.Fatalf("tracked count series count = %d, want 2", len(countSeries))
+	}
+	if got := trackedCountValue(t, metro); got != 1 {
+		t.Fatalf("Metro tracked count = %v, want 1", got)
+	}
+	if got := trackedCountValue(t, cityBus); got != 0 {
+		t.Fatalf("City Bus tracked count while static bundle missing = %v, want 0", got)
+	}
+
+	infoSeries := seriesMatching(AgenciesTrackedInfo, map[string]string{"server_url": baseURL})
+	if len(infoSeries) != 1 {
+		t.Fatalf("tracked info series count before City Bus snapshot = %d, want 1", len(infoSeries))
+	}
+	if lbls := labelsOf(infoSeries[0]); lbls["server_name"] != metro.ServerName || lbls["agency_id"] != "a" {
+		t.Fatalf("unexpected initial tracked info labels: %+v", lbls)
+	}
+
+	// City Bus finishes downloading its static bundle and publishes via observer:
+	// both Metro and City Bus must report count 1 with their own info series.
+	store.Set(cityBus.ServerKey(), bundleB)
+	observer := ms.StaticBundleObserver()
+	observer(cityBus, cityBus.AgencyID, cityBus.AgencyName, bundleB)
+
+	countSeries = seriesMatching(AgenciesTrackedCount, map[string]string{"server_url": baseURL})
+	if len(countSeries) != 2 {
+		t.Fatalf("after City Bus publication, tracked count series count = %d, want 2", len(countSeries))
+	}
+	if got := trackedCountValue(t, metro); got != 1 {
+		t.Fatalf("after City Bus publication, Metro tracked count = %v, want 1", got)
+	}
+	if got := trackedCountValue(t, cityBus); got != 1 {
+		t.Fatalf("after City Bus publication, City Bus tracked count = %v, want 1", got)
+	}
+
+	infoSeries = seriesMatching(AgenciesTrackedInfo, map[string]string{"server_url": baseURL})
+	if len(infoSeries) != 2 {
+		t.Fatalf("after City Bus publication, tracked info series count = %d, want 2", len(infoSeries))
+	}
+	if _, ok := findTrackedAgency(trackedAgencySeries(t), "a", "Agency A", baseURL); !ok {
+		t.Fatalf("missing tracked info for Metro agency A: %+v", infoSeries)
+	}
+	if lbls, ok := findTrackedAgency(trackedAgencySeries(t), "b", "Agency B", baseURL); !ok || lbls["server_name"] != cityBus.ServerName {
+		t.Fatalf("expected tracked info for City Bus agency B under %q, got %+v", cityBus.ServerName, infoSeries)
+	}
+
+	// Config update removing Metro must retire Metro's series and keep City Bus.
+	store.SetConfiguredServers([]models.ObaServer{cityBus})
+	ms.ReportTrackedAgencies([]models.ObaServer{cityBus})
+	observer(cityBus, cityBus.AgencyID, cityBus.AgencyName, bundleB)
+	countSeries = seriesMatching(AgenciesTrackedCount, map[string]string{"server_url": baseURL})
+	if len(countSeries) != 1 || labelsOf(countSeries[0])["server_name"] != cityBus.ServerName || countSeries[0].GetGauge().GetValue() != 1 {
+		t.Fatalf("after config update removing Metro, tracked count series = %+v, want only %q=1", countSeries, cityBus.ServerName)
+	}
+}
+
 func resetTrackedAgenciesMetrics() {
 	AgenciesTrackedCount.Reset()
 	AgenciesTrackedInfo.Reset()
