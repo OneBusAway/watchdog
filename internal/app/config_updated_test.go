@@ -61,7 +61,7 @@ func TestOnConfigUpdatedPrunesAndDetectsOnANonEmptyConfig(t *testing.T) {
 		t.Error("expected the departed server's info series to be retired")
 	}
 	if seriesCount(metrics.WatchdogServerInfo, prometheus.Labels{
-		"server_url": keptURL, "service_slug": "kept-service", "environment": "test", "organization": "Kept Org",
+		"server_name": "kept", "server_url": keptURL, "service_slug": "kept-service", "environment": "test", "organization": "Kept Org",
 	}) != 1 {
 		t.Error("expected the configured server identity to be exposed")
 	}
