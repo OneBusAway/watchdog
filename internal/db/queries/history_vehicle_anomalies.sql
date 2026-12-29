@@ -37,6 +37,7 @@ SELECT
     ep.normalized_vehicle_position_url,
     ep.feed_source_key,
     v.external_vehicle_id,
+    e.last_reported_at,
     latest.trip_id,
     latest.trip_start_date,
     latest.observed_at
@@ -104,9 +105,9 @@ RETURNING vehicle_position_evidence_id;
 
 -- name: InsertVehicleAnomalyEpisode :one
 INSERT INTO vehicle_anomaly_episode (
-    vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id
+    vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id, last_reported_at
 )
-VALUES (@vehicle_entity_id, @anomaly_type_id, @rule_version_id, @opening_response_id)
+VALUES (@vehicle_entity_id, @anomaly_type_id, @rule_version_id, @opening_response_id, @last_reported_at)
 RETURNING vehicle_anomaly_episode_id;
 
 -- name: LinkVehicleAnomalyEpisodeEvidence :exec
@@ -117,9 +118,25 @@ VALUES (@vehicle_anomaly_episode_id, @vehicle_position_evidence_id, @evidence_ro
 
 -- name: CloseVehicleAnomalyEpisode :execrows
 -- Reports the rows changed, so a close of an episode that is no longer open
--- fails the write instead of passing silently.
+-- fails the write instead of passing silently. last_reported_at is the time
+-- held in memory, so a closed episode is exact.
 UPDATE vehicle_anomaly_episode
 SET closing_response_id = @closing_response_id::bigint,
-    close_reason = @close_reason::text
+    close_reason = @close_reason::text,
+    last_reported_at = GREATEST(last_reported_at, @last_reported_at::timestamptz)
 WHERE vehicle_anomaly_episode_id = @vehicle_anomaly_episode_id
   AND closing_response_id IS NULL;
+
+-- name: SaveVehicleAnomalyLastReported :execrows
+-- Saves the last_reported_at of several open episodes in one statement.
+-- last_reported_at[i] is the time for episode_ids[i]. A stored value only
+-- moves forward. The rows updated tell how many of the episodes are still
+-- open in the database; a missing one means the in-memory state is stale.
+UPDATE vehicle_anomaly_episode e
+SET last_reported_at = GREATEST(e.last_reported_at, v.last_reported_at)
+FROM (
+    SELECT unnest(@episode_ids::bigint[]) AS episode_id,
+           unnest(@last_reported_at::timestamptz[]) AS last_reported_at
+) v
+WHERE e.vehicle_anomaly_episode_id = v.episode_id
+  AND e.closing_response_id IS NULL;

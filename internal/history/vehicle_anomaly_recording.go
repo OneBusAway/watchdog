@@ -118,6 +118,12 @@ type serverVehicleEpisodes struct {
 	// sightings outlives a reload: it is memory-only information the
 	// database cannot restore.
 	sightings map[vehicleSightingKey]vehicleSighting
+	// savedAt is when the open episodes' last_reported_at was last written,
+	// measured with the snapshots' observation times.
+	savedAt time.Time
+	// saveRetry is set when a write that saved last_reported_at failed, so
+	// the next snapshot saves again instead of waiting for the next interval.
+	saveRetry bool
 }
 
 // openVehicleEpisodes holds every server's open episodes, keyed by the
@@ -259,7 +265,8 @@ func (h *HistoryService) SetFetchInterval(interval time.Duration) {
 // last-seen stores they read and wrote.
 //
 // Call it only after a successful realtime fetch. A snapshot that opens,
-// closes and adds evidence to nothing does not touch the database.
+// closes and adds evidence to nothing does not touch the database, unless the
+// 10-minute save of last_reported_at is due.
 func (h *HistoryService) RecordVehiclePositions(ctx context.Context, server models.ObaServer, snapshot *models.RealtimeData, attributor metrics.VehicleAttributor, boxes *geo.BoundingBoxStore, lastSeen *metrics.VehicleLastSeen) {
 	if h == nil || h.pool == nil || snapshot == nil {
 		return
@@ -277,7 +284,7 @@ func (h *HistoryService) RecordVehiclePositions(ctx context.Context, server mode
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
-	if !entry.loaded && !h.loadOpenVehicleEpisodes(ctx, server, baseURL, entry) {
+	if !entry.loaded && !h.loadOpenVehicleEpisodes(ctx, server, baseURL, entry, snapshot.ObservationAt) {
 		return
 	}
 	// Rule versions are recorded at the first recording after startup, even
@@ -303,23 +310,56 @@ func (h *HistoryService) RecordVehiclePositions(ctx context.Context, server mode
 			"first_vehicle_id", strconv.QuoteToASCII(skippedIDs[0]))
 	}
 	plan := planVehicleAnomalies(entry.open, entry.sightings, feeds, observations, threshold)
-	if plan.empty() {
+	observedAt := snapshot.ObservationAt
+	for _, key := range plan.still {
+		entry.open[key].reportedAt(observedAt)
+	}
+	// others are the episodes that were open before this snapshot and stay
+	// open; the 10-minute save covers them.
+	others := remainingVehicleEpisodes(entry.open, plan.closes)
+	saveDue := len(others) > 0 && (entry.saveRetry || observedAt.Sub(entry.savedAt) >= lastReportedSaveInterval)
+	if plan.empty() && !saveDue {
 		noteSightings(entry, feeds, observations)
 		return
 	}
 
-	var opened map[vehicleEpisodeKey]*openVehicleEpisode
+	var (
+		opened    map[vehicleEpisodeKey]*openVehicleEpisode
+		savedRows int64
+	)
 	committed := h.write(ctx, vehicleAnomalyStep, publicationTags(server), func(q *dbgen.Queries) error {
 		var err error
-		opened, err = h.recordVehicleEpisodeChanges(ctx, q, server, plan, entry.open, feeds, staticVersionID)
+		if !plan.empty() {
+			opened, err = h.recordVehicleEpisodeChanges(ctx, q, server, plan, entry.open, feeds, staticVersionID)
+			if err != nil {
+				return err
+			}
+		}
+		if saveDue {
+			savedRows, err = saveVehicleLastReported(ctx, q, others)
+		}
 		return err
 	})
+	if !committed && plan.empty() {
+		// Only the save failed. It changes no episode, so memory is still
+		// right whether or not the commit reached the database.
+		entry.saveRetry = true
+		noteSightings(entry, feeds, observations)
+		return
+	}
 	if !committed {
 		// The commit may have reached the database even though the client
 		// saw an error, so memory can no longer be trusted: reload on the
 		// next snapshot, which then records any difference with its own data.
 		entry.loaded = false
+		entry.saveRetry = entry.saveRetry || saveDue
 		return
+	}
+	entry.saveRetry = false
+	// With no other episode open, everything open now was written exactly, so
+	// the save clock restarts too.
+	if (saveDue || len(others) == 0) && observedAt.After(entry.savedAt) {
+		entry.savedAt = observedAt
 	}
 	for key, episode := range opened {
 		entry.open[key] = episode
@@ -333,6 +373,64 @@ func (h *HistoryService) RecordVehiclePositions(ctx context.Context, server mode
 		delete(entry.open, closed.key)
 	}
 	noteSightings(entry, feeds, observations)
+	// Retention may have deleted an episode memory still holds. Reload, so the
+	// next snapshot opens a new one if the vehicle is still reported.
+	if saveDue && savedRows < int64(len(others)) {
+		entry.loaded = false
+	}
+}
+
+// remainingVehicleEpisodes returns the open episodes that closes leaves open.
+func remainingVehicleEpisodes(open map[vehicleEpisodeKey]*openVehicleEpisode, closes []vehicleEpisodeClose) []*openVehicleEpisode {
+	closing := make(map[vehicleEpisodeKey]bool, len(closes))
+	for _, c := range closes {
+		closing[c.key] = true
+	}
+	remaining := make([]*openVehicleEpisode, 0, len(open))
+	for key, episode := range open {
+		if !closing[key] {
+			remaining = append(remaining, episode)
+		}
+	}
+	return remaining
+}
+
+// saveVehicleLastReported writes the in-memory last_reported_at of episodes
+// in one statement and returns the number of rows updated.
+func saveVehicleLastReported(ctx context.Context, q *dbgen.Queries, episodes []*openVehicleEpisode) (int64, error) {
+	ids := make([]int64, 0, len(episodes))
+	times := make([]time.Time, 0, len(episodes))
+	for _, episode := range episodes {
+		ids = append(ids, episode.episodeID)
+		times = append(times, episode.lastReportedAt)
+	}
+	rows, err := q.SaveVehicleAnomalyLastReported(ctx, dbgen.SaveVehicleAnomalyLastReportedParams{
+		EpisodeIds:     ids,
+		LastReportedAt: times,
+	})
+	if err != nil {
+		return 0, fmt.Errorf("save last_reported_at of %d vehicle-anomaly episodes: %w", len(ids), err)
+	}
+	return rows, nil
+}
+
+// flushVehicleEntry saves the in-memory last_reported_at of entry's open
+// episodes. As in flushEntry, it also runs for an entry left unloaded by a
+// failed write: the save only updates open episodes and only moves a time
+// forward.
+func (h *HistoryService) flushVehicleEntry(ctx context.Context, entry *serverVehicleEpisodes) {
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	episodes := remainingVehicleEpisodes(entry.open, nil)
+	if len(episodes) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, writeTimeout)
+	defer cancel()
+	h.write(ctx, vehicleAnomalyFlushStep, publicationTags(entry.server), func(q *dbgen.Queries) error {
+		_, err := saveVehicleLastReported(ctx, q, episodes)
+		return err
+	})
 }
 
 // sightingRetention is how long a sighting is kept for a vehicle with no
@@ -401,13 +499,15 @@ func seedSighting(entry *serverVehicleEpisodes, key vehicleEpisodeKey, observedA
 
 // loadOpenVehicleEpisodes replaces entry's open episodes with the ones in the
 // database. It reports whether it succeeded; on failure entry is unchanged
-// and stays unloaded, and the next snapshot tries again.
-func (h *HistoryService) loadOpenVehicleEpisodes(ctx context.Context, server models.ObaServer, baseURL string, entry *serverVehicleEpisodes) bool {
+// and stays unloaded, and the next snapshot tries again. The save clock
+// starts at now.
+func (h *HistoryService) loadOpenVehicleEpisodes(ctx context.Context, server models.ObaServer, baseURL string, entry *serverVehicleEpisodes, now time.Time) bool {
 	rows, err := dbgen.New(h.pool).ListOpenVehicleAnomalyEpisodesForServer(ctx, baseURL)
 	if err != nil {
 		reportWriteFailure(h.logger, vehicleAnomalyLoadStep, publicationTags(server), fmt.Errorf("load open vehicle anomaly episodes: %w", err))
 		return false
 	}
+	previous := entry.open
 	entry.open = make(map[vehicleEpisodeKey]*openVehicleEpisode, len(rows))
 	for _, row := range rows {
 		source := ""
@@ -425,8 +525,14 @@ func (h *HistoryService) loadOpenVehicleEpisodes(ctx context.Context, server mod
 			anomaly:   vehicleAnomalyType(row.AnomalyCode),
 		}
 		episode := &openVehicleEpisode{
-			episodeID:  row.VehicleAnomalyEpisodeID,
-			endpointID: row.EndpointID,
+			episodeID:      row.VehicleAnomalyEpisodeID,
+			endpointID:     row.EndpointID,
+			lastReportedAt: row.LastReportedAt,
+		}
+		// A quiet snapshot may have moved the time past the value last
+		// saved, so keep the later one when memory holds the same episode.
+		if old, ok := previous[key]; ok && old.episodeID == episode.episodeID {
+			episode.reportedAt(old.lastReportedAt)
 		}
 		seedSighting(entry, key, row.ObservedAt)
 		if row.TripID != nil {
@@ -438,6 +544,7 @@ func (h *HistoryService) loadOpenVehicleEpisodes(ctx context.Context, server mod
 		entry.open[key] = episode
 	}
 	entry.loaded = true
+	entry.savedAt = now
 	return true
 }
 
@@ -694,7 +801,7 @@ func (h *HistoryService) recordVehicleEpisodeChanges(ctx context.Context, q *dbg
 		}
 	}
 	for _, c := range plan.closes {
-		if err := w.close(ctx, open[c.key].episodeID, c); err != nil {
+		if err := w.close(ctx, open[c.key], c); err != nil {
 			return nil, err
 		}
 	}
@@ -734,11 +841,13 @@ func (w *vehicleTickWriter) open(ctx context.Context, o vehicleEpisodeOpen) (*op
 	if err != nil {
 		return nil, err
 	}
+	observedAt := w.feeds[o.key.source].observedAt
 	episodeID, err := w.q.InsertVehicleAnomalyEpisode(ctx, dbgen.InsertVehicleAnomalyEpisodeParams{
 		VehicleEntityID:   vehicleID,
 		AnomalyTypeID:     w.h.rules.typeIDs[o.key.anomaly],
 		RuleVersionID:     w.h.rules.versionID[o.key.anomaly],
 		OpeningResponseID: responseID,
+		LastReportedAt:    observedAt,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("server %q: open %s for vehicle %q: %w", w.server.ServerName, o.key.anomaly, o.key.vehicleID, err)
@@ -747,16 +856,17 @@ func (w *vehicleTickWriter) open(ctx context.Context, o vehicleEpisodeOpen) (*op
 		return nil, err
 	}
 	return &openVehicleEpisode{
-		episodeID:     episodeID,
-		endpointID:    w.endpoints[o.key.source],
-		tripID:        o.observation.tripID,
-		tripStartDate: o.observation.tripStartDate,
+		episodeID:      episodeID,
+		endpointID:     w.endpoints[o.key.source],
+		tripID:         o.observation.tripID,
+		tripStartDate:  o.observation.tripStartDate,
+		lastReportedAt: observedAt,
 	}, nil
 }
 
 // close closes an episode and, when the vehicle was present, links its
 // resolution evidence.
-func (w *vehicleTickWriter) close(ctx context.Context, episodeID int64, c vehicleEpisodeClose) error {
+func (w *vehicleTickWriter) close(ctx context.Context, episode *openVehicleEpisode, c vehicleEpisodeClose) error {
 	responseID, err := w.response(ctx, c.key.source)
 	if err != nil {
 		return err
@@ -764,18 +874,19 @@ func (w *vehicleTickWriter) close(ctx context.Context, episodeID int64, c vehicl
 	rows, err := w.q.CloseVehicleAnomalyEpisode(ctx, dbgen.CloseVehicleAnomalyEpisodeParams{
 		ClosingResponseID:       responseID,
 		CloseReason:             string(c.reason),
-		VehicleAnomalyEpisodeID: episodeID,
+		LastReportedAt:          episode.lastReportedAt,
+		VehicleAnomalyEpisodeID: episode.episodeID,
 	})
 	if err != nil {
 		return fmt.Errorf("server %q: close %s for vehicle %q: %w", w.server.ServerName, c.key.anomaly, c.key.vehicleID, err)
 	}
 	if rows != 1 {
-		return fmt.Errorf("server %q: close %s for vehicle %q: episode %d is not open", w.server.ServerName, c.key.anomaly, c.key.vehicleID, episodeID)
+		return fmt.Errorf("server %q: close %s for vehicle %q: episode %d is not open", w.server.ServerName, c.key.anomaly, c.key.vehicleID, episode.episodeID)
 	}
 	if c.observation == nil {
 		return nil
 	}
-	return w.link(ctx, episodeID, c.key, *c.observation, evidenceResolution)
+	return w.link(ctx, episode.episodeID, c.key, *c.observation, evidenceResolution)
 }
 
 // link links the vehicle's evidence for this tick to an episode, inserting
@@ -1042,6 +1153,8 @@ type vehicleDeparture struct {
 	episodeID  int64
 	endpointID int64
 	key        vehicleEpisodeKey
+	// lastReportedAt is the episode's in-memory time, saved with the close.
+	lastReportedAt time.Time
 }
 
 // CloseOpenVehicleEpisodes closes the open vehicle-anomaly episodes whose
@@ -1168,7 +1281,7 @@ func (h *HistoryService) closeOpenVehicleEpisodesPass(ctx context.Context, serve
 		loaded := entry.loaded
 		if !loaded {
 			loadServerCtx, loadServerCancel := context.WithTimeout(ctx, writeTimeout)
-			loaded = h.loadOpenVehicleEpisodes(loadServerCtx, server, baseURL, entry)
+			loaded = h.loadOpenVehicleEpisodes(loadServerCtx, server, baseURL, entry, time.Now().UTC())
 			loadServerCancel()
 		}
 		entry.mu.Unlock()
@@ -1257,9 +1370,10 @@ func collectVehicleDepartures(open map[vehicleEpisodeKey]*openVehicleEpisode, ke
 			}
 		}
 		departures = append(departures, vehicleDeparture{
-			episodeID:  episode.episodeID,
-			endpointID: episode.endpointID,
-			key:        key,
+			episodeID:      episode.episodeID,
+			endpointID:     episode.endpointID,
+			key:            key,
+			lastReportedAt: episode.lastReportedAt,
 		})
 	}
 	sort.Slice(departures, func(i, j int) bool { return departures[i].key.less(departures[j].key) })
@@ -1314,6 +1428,7 @@ func (h *HistoryService) closeDepartedVehicleEpisodes(ctx context.Context, serve
 			rows, err := q.CloseVehicleAnomalyEpisode(ctx, dbgen.CloseVehicleAnomalyEpisodeParams{
 				ClosingResponseID:       closingID,
 				CloseReason:             string(closeFeedRemoved),
+				LastReportedAt:          departure.lastReportedAt,
 				VehicleAnomalyEpisodeID: departure.episodeID,
 			})
 			if err != nil {

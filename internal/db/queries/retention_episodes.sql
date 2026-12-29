@@ -4,18 +4,11 @@ FROM vehicle_anomaly_episode e
 JOIN vehicle_entity v ON v.vehicle_entity_id = e.vehicle_entity_id
 JOIN vehicle_position_endpoint ep ON ep.endpoint_id = v.endpoint_id
 JOIN onebusaway_server s ON s.server_id = ep.server_id
-JOIN vehicle_position_response opening ON opening.vehicle_position_response_id = e.opening_response_id
 LEFT JOIN vehicle_position_response closing ON closing.vehicle_position_response_id = e.closing_response_id
 WHERE closing.observed_at < @cutoff::timestamptz
    OR (e.closing_response_id IS NULL
        AND s.normalized_base_url = ANY(@configured_base_urls::text[])
-       AND coalesce((
-           SELECT max(r.observed_at)
-           FROM vehicle_anomaly_episode_evidence l
-           JOIN vehicle_position_evidence ev ON ev.vehicle_position_evidence_id = l.vehicle_position_evidence_id
-           JOIN vehicle_position_response r ON r.vehicle_position_response_id = ev.vehicle_position_response_id
-           WHERE l.vehicle_anomaly_episode_id = e.vehicle_anomaly_episode_id
-       ), opening.observed_at) < @cutoff::timestamptz)
+       AND e.last_reported_at < @cutoff::timestamptz)
 ORDER BY e.vehicle_anomaly_episode_id
 LIMIT @batch_size::integer;
 

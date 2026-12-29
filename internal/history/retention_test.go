@@ -132,7 +132,8 @@ func (f *retentionFixture) vehicleResponse(endpointID int64, observedAt time.Tim
 
 // vehicleEpisode inserts a stale-timestamp episode for a new vehicle on the
 // endpoint, opened at openedAt and closed at closedAt unless that is nil,
-// with one meaningful_change evidence row per evidenceAt.
+// with one meaningful_change evidence row per evidenceAt. It was last reported
+// at its newest evidence, or when it opened without any.
 func (f *retentionFixture) vehicleEpisode(endpointID int64, vehicleID string, openedAt time.Time, closedAt *time.Time, evidenceAt ...time.Time) int64 {
 	f.t.Helper()
 	if f.ruleVersion == 0 {
@@ -149,10 +150,16 @@ func (f *retentionFixture) vehicleEpisode(endpointID int64, vehicleID string, op
 		r := "fresh_source_timestamp"
 		reason = &r
 	}
+	lastReportedAt := openedAt
+	for _, at := range evidenceAt {
+		if at.After(lastReportedAt) {
+			lastReportedAt = at
+		}
+	}
 	episode := f.id(`INSERT INTO vehicle_anomaly_episode
-		(vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id, closing_response_id, close_reason)
-		VALUES ($1, 1, $2, $3, $4, $5) RETURNING vehicle_anomaly_episode_id`,
-		vehicle, f.ruleVersion, opening, closing, reason)
+		(vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id, closing_response_id, close_reason, last_reported_at)
+		VALUES ($1, 1, $2, $3, $4, $5, $6) RETURNING vehicle_anomaly_episode_id`,
+		vehicle, f.ruleVersion, opening, closing, reason, lastReportedAt)
 	for _, at := range evidenceAt {
 		f.evidence(episode, vehicle, f.vehicleResponse(endpointID, at), "meaningful_change")
 	}
@@ -238,12 +245,14 @@ func TestRetention_OpenConfiguredAfter90Days(t *testing.T) {
 	keptStop := f.stopEpisode(agency, "stop-89", daysAgo(120), nil, daysAgo(89))
 	expiredTrip := f.tripEpisode(agency, "trip-91", daysAgo(120), nil, daysAgo(91))
 	keptTrip := f.tripEpisode(agency, "trip-89", daysAgo(120), nil, daysAgo(89))
-	// Without evidence, the opening response is the last observation.
-	expiredNoEvidence := f.vehicleEpisode(endpoint, "bus-opened-91", daysAgo(91), nil)
-	keptNoEvidence := f.vehicleEpisode(endpoint, "bus-opened-89", daysAgo(89), nil)
-	// With evidence, the newest evidence's response is, however old the opening.
-	expiredEvidence := f.vehicleEpisode(endpoint, "bus-seen-91", daysAgo(120), nil, daysAgo(100), daysAgo(91))
-	keptEvidence := f.vehicleEpisode(endpoint, "bus-seen-89", daysAgo(120), nil, daysAgo(100), daysAgo(89))
+	expiredOpened := f.vehicleEpisode(endpoint, "bus-opened-91", daysAgo(91), nil)
+	keptOpened := f.vehicleEpisode(endpoint, "bus-opened-89", daysAgo(89), nil)
+	// The last report decides, however old the opening and the evidence.
+	expiredReported := f.vehicleEpisode(endpoint, "bus-reported-91", daysAgo(120), nil, daysAgo(100))
+	keptReported := f.vehicleEpisode(endpoint, "bus-reported-89", daysAgo(120), nil, daysAgo(100))
+	for id, at := range map[int64]time.Time{expiredReported: daysAgo(91), keptReported: daysAgo(89)} {
+		f.exec(`UPDATE vehicle_anomaly_episode SET last_reported_at = $2 WHERE vehicle_anomaly_episode_id = $1`, id, at)
+	}
 
 	f.run(configuredServers, retentionBatchSize)
 
@@ -256,10 +265,10 @@ func TestRetention_OpenConfiguredAfter90Days(t *testing.T) {
 		{"stop last reported 89 days ago", "unmatched_stop_episode", "unmatched_stop_episode_id", keptStop, true},
 		{"trip last reported 91 days ago", "unmatched_trip_episode", "unmatched_trip_episode_id", expiredTrip, false},
 		{"trip last reported 89 days ago", "unmatched_trip_episode", "unmatched_trip_episode_id", keptTrip, true},
-		{"vehicle opened 91 days ago", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", expiredNoEvidence, false},
-		{"vehicle opened 89 days ago", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", keptNoEvidence, true},
-		{"vehicle last seen 91 days ago", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", expiredEvidence, false},
-		{"vehicle last seen 89 days ago", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", keptEvidence, true},
+		{"vehicle opened 91 days ago", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", expiredOpened, false},
+		{"vehicle opened 89 days ago", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", keptOpened, true},
+		{"vehicle last reported 91 days ago", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", expiredReported, false},
+		{"vehicle last reported 89 days ago", "vehicle_anomaly_episode", "vehicle_anomaly_episode_id", keptReported, true},
 	} {
 		if got := f.exists(c.table, c.column, c.id); got != c.want {
 			t.Errorf("%s: exists = %v, want %v", c.name, got, c.want)

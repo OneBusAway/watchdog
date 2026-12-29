@@ -15,21 +15,29 @@ import (
 const closeVehicleAnomalyEpisode = `-- name: CloseVehicleAnomalyEpisode :execrows
 UPDATE vehicle_anomaly_episode
 SET closing_response_id = $1::bigint,
-    close_reason = $2::text
-WHERE vehicle_anomaly_episode_id = $3
+    close_reason = $2::text,
+    last_reported_at = GREATEST(last_reported_at, $3::timestamptz)
+WHERE vehicle_anomaly_episode_id = $4
   AND closing_response_id IS NULL
 `
 
 type CloseVehicleAnomalyEpisodeParams struct {
 	ClosingResponseID       int64
 	CloseReason             string
+	LastReportedAt          time.Time
 	VehicleAnomalyEpisodeID int64
 }
 
 // Reports the rows changed, so a close of an episode that is no longer open
-// fails the write instead of passing silently.
+// fails the write instead of passing silently. last_reported_at is the time
+// held in memory, so a closed episode is exact.
 func (q *Queries) CloseVehicleAnomalyEpisode(ctx context.Context, arg CloseVehicleAnomalyEpisodeParams) (int64, error) {
-	result, err := q.db.Exec(ctx, closeVehicleAnomalyEpisode, arg.ClosingResponseID, arg.CloseReason, arg.VehicleAnomalyEpisodeID)
+	result, err := q.db.Exec(ctx, closeVehicleAnomalyEpisode,
+		arg.ClosingResponseID,
+		arg.CloseReason,
+		arg.LastReportedAt,
+		arg.VehicleAnomalyEpisodeID,
+	)
 	if err != nil {
 		return 0, err
 	}
@@ -38,9 +46,9 @@ func (q *Queries) CloseVehicleAnomalyEpisode(ctx context.Context, arg CloseVehic
 
 const insertVehicleAnomalyEpisode = `-- name: InsertVehicleAnomalyEpisode :one
 INSERT INTO vehicle_anomaly_episode (
-    vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id
+    vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id, last_reported_at
 )
-VALUES ($1, $2, $3, $4)
+VALUES ($1, $2, $3, $4, $5)
 RETURNING vehicle_anomaly_episode_id
 `
 
@@ -49,6 +57,7 @@ type InsertVehicleAnomalyEpisodeParams struct {
 	AnomalyTypeID     int16
 	RuleVersionID     int64
 	OpeningResponseID int64
+	LastReportedAt    time.Time
 }
 
 func (q *Queries) InsertVehicleAnomalyEpisode(ctx context.Context, arg InsertVehicleAnomalyEpisodeParams) (int64, error) {
@@ -57,6 +66,7 @@ func (q *Queries) InsertVehicleAnomalyEpisode(ctx context.Context, arg InsertVeh
 		arg.AnomalyTypeID,
 		arg.RuleVersionID,
 		arg.OpeningResponseID,
+		arg.LastReportedAt,
 	)
 	var vehicle_anomaly_episode_id int64
 	err := row.Scan(&vehicle_anomaly_episode_id)
@@ -281,6 +291,7 @@ SELECT
     ep.normalized_vehicle_position_url,
     ep.feed_source_key,
     v.external_vehicle_id,
+    e.last_reported_at,
     latest.trip_id,
     latest.trip_start_date,
     latest.observed_at
@@ -311,6 +322,7 @@ type ListOpenVehicleAnomalyEpisodesForServerRow struct {
 	NormalizedVehiclePositionUrl string
 	FeedSourceKey                *string
 	ExternalVehicleID            string
+	LastReportedAt               time.Time
 	TripID                       *string
 	TripStartDate                pgtype.Date
 	ObservedAt                   time.Time
@@ -337,6 +349,7 @@ func (q *Queries) ListOpenVehicleAnomalyEpisodesForServer(ctx context.Context, n
 			&i.NormalizedVehiclePositionUrl,
 			&i.FeedSourceKey,
 			&i.ExternalVehicleID,
+			&i.LastReportedAt,
 			&i.TripID,
 			&i.TripStartDate,
 			&i.ObservedAt,
@@ -416,4 +429,32 @@ func (q *Queries) ListVehicleAnomalyTypeIDs(ctx context.Context) ([]ListVehicleA
 		return nil, err
 	}
 	return items, nil
+}
+
+const saveVehicleAnomalyLastReported = `-- name: SaveVehicleAnomalyLastReported :execrows
+UPDATE vehicle_anomaly_episode e
+SET last_reported_at = GREATEST(e.last_reported_at, v.last_reported_at)
+FROM (
+    SELECT unnest($1::bigint[]) AS episode_id,
+           unnest($2::timestamptz[]) AS last_reported_at
+) v
+WHERE e.vehicle_anomaly_episode_id = v.episode_id
+  AND e.closing_response_id IS NULL
+`
+
+type SaveVehicleAnomalyLastReportedParams struct {
+	EpisodeIds     []int64
+	LastReportedAt []time.Time
+}
+
+// Saves the last_reported_at of several open episodes in one statement.
+// last_reported_at[i] is the time for episode_ids[i]. A stored value only
+// moves forward. The rows updated tell how many of the episodes are still
+// open in the database; a missing one means the in-memory state is stale.
+func (q *Queries) SaveVehicleAnomalyLastReported(ctx context.Context, arg SaveVehicleAnomalyLastReportedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, saveVehicleAnomalyLastReported, arg.EpisodeIds, arg.LastReportedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
