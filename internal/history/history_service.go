@@ -70,6 +70,9 @@ type HistoryService struct {
 	startedAt time.Time
 	// shutdownCtx stops trigger 2 on the publication path.
 	shutdownCtx context.Context
+	// retentionPeriod is how long investigation history is kept before
+	// retention deletes it. Zero falls back to defaultRetentionPeriod.
+	retentionPeriod time.Duration
 }
 
 // NewHistoryService builds the service from the investigation pool (which may

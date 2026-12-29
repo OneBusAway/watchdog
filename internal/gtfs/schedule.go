@@ -22,6 +22,7 @@ type scheduleWindow struct {
 	start      time.Duration
 	end        time.Duration
 	headway    time.Duration
+	lead       time.Duration
 	duration   time.Duration
 	continuous bool
 }
@@ -64,14 +65,15 @@ type scheduleTrip struct {
 // projection keyed by GTFS snapshot. Do not persist the full schedule solely
 // for the initial expected-active/inactive/unknown classification.
 type ScheduleSnapshot struct {
-	timezone           *time.Location
-	timezoneName       string
-	services           []scheduleService
-	trips              []scheduleTrip // sorted by id
-	feedURLs           []string
-	maxOvernightOffset time.Duration
-	complete           bool
-	tripIndexRetained  bool
+	timezone            *time.Location
+	timezoneName        string
+	services            []scheduleService
+	trips               []scheduleTrip // sorted by id
+	feedURLs            []string
+	maxOvernightOffset  time.Duration
+	maxPreServiceOffset time.Duration
+	complete            bool
+	tripIndexRetained   bool
 }
 
 type scheduleState struct {
@@ -338,8 +340,11 @@ func (s *ScheduleStore) Prune(keep func(string) bool) []string {
 func (s *ScheduleSnapshot) activeAt(now time.Time) bool {
 	localNow := now.In(s.timezone)
 	daysBack := int(s.maxOvernightOffset/(24*time.Hour)) + 1
-	for back := 0; back <= daysBack; back++ {
-		day := localNow.AddDate(0, 0, -back)
+	// Always scan at least one day ahead so lead-in before midnight and
+	// DST spring-forward serviceTime shifts near 00:00 are included.
+	daysForward := int((s.maxPreServiceOffset+2*time.Hour)/(24*time.Hour)) + 1
+	for shift := -daysBack; shift <= daysForward; shift++ {
+		day := localNow.AddDate(0, 0, shift)
 		date := dateNumber(day)
 		for _, service := range s.services {
 			if !service.activeOn(date, day.Weekday()) {
@@ -348,10 +353,14 @@ func (s *ScheduleSnapshot) activeAt(now time.Time) bool {
 			for _, window := range service.windows {
 				start := serviceTime(day, s.timezone, window.start)
 				end := serviceTime(day, s.timezone, window.end)
-				if now.Before(start) || now.After(end) {
+				effectiveStart := start
+				if window.headway > 0 && !window.continuous {
+					effectiveStart = start.Add(-window.lead)
+				}
+				if now.Before(effectiveStart) || now.After(end) {
 					continue
 				}
-				if window.headway == 0 || window.continuous || frequencyActive(now, start, end, window.headway, window.duration) {
+				if window.headway == 0 || window.continuous || frequencyActive(now, start, end, window.headway, window.lead, window.duration) {
 					return true
 				}
 			}
@@ -360,15 +369,30 @@ func (s *ScheduleSnapshot) activeAt(now time.Time) bool {
 	return false
 }
 
-func frequencyActive(now, start, lastEnd time.Time, headway, duration time.Duration) bool {
-	if duration >= headway {
+func frequencyActive(now, start, lastEnd time.Time, headway, lead, tail time.Duration) bool {
+	firstStart := start.Add(-lead)
+	lastDeparture := lastEnd.Add(-tail)
+	if now.Before(firstStart) || now.After(lastEnd) {
+		return false
+	}
+	if lead+tail >= headway {
 		return true
 	}
-	lastDeparture := start.Add((now.Sub(start) / headway) * headway)
-	if lastDeparture.After(lastEnd.Add(-duration)) {
-		lastDeparture = lastEnd.Add(-duration)
+	if now.Before(start) {
+		return true
 	}
-	return !now.After(lastDeparture.Add(duration))
+	departure := start.Add((now.Sub(start) / headway) * headway)
+	if departure.After(lastDeparture) {
+		departure = lastDeparture
+	}
+	if !now.After(departure.Add(tail)) {
+		return true
+	}
+	if departure.Before(lastDeparture) {
+		next := departure.Add(headway)
+		return !now.Before(next.Add(-lead))
+	}
+	return false
 }
 
 func (s scheduleService) activeOn(date int, weekday time.Weekday) bool {
@@ -472,10 +496,11 @@ func compileRawSchedule(server models.ObaServer, feed rawScheduleFeed, retainTri
 		serviceKey string
 	}
 	type builder struct {
-		timezone  *time.Location
-		services  map[string]*scheduleService
-		trips     []pendingTrip
-		maxOffset time.Duration
+		timezone            *time.Location
+		services            map[string]*scheduleService
+		trips               []pendingTrip
+		maxOffset           time.Duration
+		maxPreServiceOffset time.Duration
 	}
 	ids := newStringInterner()
 	builders := make(map[string]*builder)
@@ -500,6 +525,11 @@ func compileRawSchedule(server models.ObaServer, feed rawScheduleFeed, retainTri
 		if len(trip.frequency) > 0 {
 			windows = windows[:0]
 			duration := end - start
+			lead := trip.first.departure - start
+			tail := end - trip.first.departure
+			if tail < 0 {
+				tail = 0
+			}
 			for _, frequency := range trip.frequency {
 				if frequency.continuous {
 					frequency.end += duration
@@ -511,8 +541,9 @@ func compileRawSchedule(server models.ObaServer, feed rawScheduleFeed, retainTri
 				}
 				span := frequency.end - frequency.start
 				lastDeparture := frequency.start + ((span-time.Second)/frequency.headway)*frequency.headway
-				frequency.duration = duration
-				frequency.end = lastDeparture + duration
+				frequency.lead = lead
+				frequency.duration = tail
+				frequency.end = lastDeparture + tail
 				if frequency.end > maxScheduleOffset {
 					return nil, fmt.Errorf("trip %q frequency exceeds supported offset %s", tripID, maxScheduleOffset)
 				}
@@ -537,6 +568,11 @@ func compileRawSchedule(server models.ObaServer, feed rawScheduleFeed, retainTri
 		for _, window := range windows {
 			if window.end > b.maxOffset {
 				b.maxOffset = window.end
+			}
+			if window.headway > 0 && !window.continuous && window.lead > window.start {
+				if preService := window.lead - window.start; preService > b.maxPreServiceOffset {
+					b.maxPreServiceOffset = preService
+				}
 			}
 		}
 		if retainTripIndex {
@@ -590,7 +626,8 @@ func compileRawSchedule(server models.ObaServer, feed rawScheduleFeed, retainTri
 		}
 		snapshots[models.ServerKey(server.ObaBaseURL, agencyID)] = &ScheduleSnapshot{
 			timezone: b.timezone, timezoneName: b.timezone.String(), services: services, trips: trips,
-			feedURLs: []string{utils.SanitizeServerURL(feed.url)}, maxOvernightOffset: b.maxOffset, complete: true,
+			feedURLs: []string{utils.SanitizeServerURL(feed.url)}, maxOvernightOffset: b.maxOffset,
+			maxPreServiceOffset: b.maxPreServiceOffset, complete: true,
 			tripIndexRetained: retainTripIndex,
 		}
 	}

@@ -184,7 +184,7 @@ func (f *retentionFixture) exists(table, column string, id int64) bool {
 
 func (f *retentionFixture) run(servers []models.ObaServer, batchSize int32) retentionCounts {
 	f.t.Helper()
-	counts, err := runRetention(context.Background(), f.pool, newRetentionWindow(retentionNow, servers, batchSize))
+	counts, err := runRetention(context.Background(), f.pool, newRetentionWindow(retentionNow, servers, batchSize, defaultRetentionPeriod))
 	if err != nil {
 		f.t.Fatalf("runRetention: %v", err)
 	}
@@ -629,7 +629,7 @@ func TestRetention_StaticVersionPublishedDuringCleanup(t *testing.T) {
 		published = f.staticVersion(server, daysAgo(1), true)
 		publishedBox = f.boundingBox(published, server)
 	}
-	if _, err := runRetention(context.Background(), db, newRetentionWindow(retentionNow, configuredServers, retentionBatchSize)); err != nil {
+	if _, err := runRetention(context.Background(), db, newRetentionWindow(retentionNow, configuredServers, retentionBatchSize, defaultRetentionPeriod)); err != nil {
 		t.Fatalf("runRetention: %v", err)
 	}
 
@@ -695,7 +695,7 @@ func TestRetention_InvalidatesInMemoryOpenEpisodes(t *testing.T) {
 	vehicleEntry.open[vehicleEpisodeKey{vehicleID: "bus-91", anomaly: anomalyStaleSourceTimestamp}] = &openVehicleEpisode{episodeID: expiredVehicle}
 	vehicleEntry.open[vehicleEpisodeKey{vehicleID: "bus-89", anomaly: anomalyStaleSourceTimestamp}] = &openVehicleEpisode{episodeID: keptVehicle}
 
-	window := newRetentionWindow(retentionNow, configuredServers, retentionBatchSize)
+	window := newRetentionWindow(retentionNow, configuredServers, retentionBatchSize, defaultRetentionPeriod)
 	window.onDeleteStops = stops.dropStopEpisodes
 	window.onDeleteVehicles = vehicles.dropEpisodes
 
@@ -752,7 +752,7 @@ func TestRetention_ReReadsConfiguredServersBeforeStaticStep(t *testing.T) {
 	reusedVersion := f.staticVersion(reAddedServer, daysAgo(30), true)
 	reusedBox := f.boundingBox(reusedVersion, reAddedServer)
 
-	window := newRetentionWindow(retentionNow, configuredServers, retentionBatchSize)
+	window := newRetentionWindow(retentionNow, configuredServers, retentionBatchSize, defaultRetentionPeriod)
 	window.refreshConfigured = func() []string {
 		return configuredServerURLs([]models.ObaServer{
 			{ServerName: "configured", ObaBaseURL: configuredBaseURL},

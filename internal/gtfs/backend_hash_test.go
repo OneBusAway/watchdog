@@ -789,3 +789,38 @@ func TestBackendMetadataTruncatedBody(t *testing.T) {
 		t.Fatalf("truncated body logged as: %s", got)
 	}
 }
+
+func TestBackendMetadataRedirectDoesNotLeakAPIKeyInReferer(t *testing.T) {
+	const apiKey = "BACKENDMETADATASECRET"
+	var gotReferer, gotRawQuery string
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReferer = r.Referer()
+		gotRawQuery = r.URL.RawQuery
+		_, _ = w.Write([]byte(`{"staticGtfsHash":"` + strings.Repeat("ab", 32) + `"}`))
+	}))
+	defer destination.Close()
+
+	var sourceSawKey bool
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sourceSawKey = r.URL.Query().Get("key") == apiKey
+		http.Redirect(w, r, destination.URL+"/api/v2/metadata.json", http.StatusFound)
+	}))
+	defer source.Close()
+
+	h := newUnchangedFeedHarness(t)
+	h.server.ObaBaseURL = source.URL
+	h.server.ObaApiKey = apiKey
+	hash, status := h.service.fetchBackendHash(context.Background(), h.server)
+	if status != BackendHashOK || hash == "" {
+		t.Fatalf("fetchBackendHash = (%q, %s), want non-empty ok", hash, status)
+	}
+	if !sourceSawKey {
+		t.Fatal("first request did not receive the API key")
+	}
+	if strings.Contains(gotReferer, apiKey) || strings.Contains(gotReferer, "key=") {
+		t.Fatalf("cross-origin Referer %q leaked API key", gotReferer)
+	}
+	if strings.Contains(gotRawQuery, apiKey) || strings.Contains(gotRawQuery, "key=") {
+		t.Fatalf("cross-origin query %q leaked API key", gotRawQuery)
+	}
+}

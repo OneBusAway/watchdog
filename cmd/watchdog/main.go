@@ -40,6 +40,7 @@ func main() {
 	flag.IntVar(&cfg.Port, "port", 4000, "API server port")
 	flag.StringVar(&cfg.Env, "env", "development", "Environment (development|staging|production)")
 	flag.IntVar(&cfg.FetchInterval, "fetch-interval", 30, "Interval (in seconds) at which the application fetches data from realtime APIs and updates Prometheus metrics")
+	flag.IntVar(&cfg.HistoryRetentionDays, "history-retention-days", config.DefaultHistoryRetentionDays, "Number of days to retain investigation history")
 
 	// Server-scope design (deliberate decision, see README "Two observation
 	// modes: agency vs. server" and config.json.template):
@@ -90,6 +91,11 @@ func main() {
 	}
 	if err := config.ValidateFetchInterval(cfg.FetchInterval); err != nil {
 		logger.Error("Error validating config flags", "err", err, "fetch_interval", cfg.FetchInterval)
+		flag.Usage()
+		os.Exit(1)
+	}
+	if err := config.ValidateHistoryRetentionDays(cfg.HistoryRetentionDays); err != nil {
+		logger.Error("Error validating config flags", "err", err, "history_retention_days", cfg.HistoryRetentionDays)
 		flag.Usage()
 		os.Exit(1)
 	}
@@ -231,6 +237,7 @@ func main() {
 
 	// Cron job to delete expired investigation history now and every 24 hours.
 	// It reads the server list on every run, since --config-url can change it.
+	app.HistoryService.SetRetentionPeriod(time.Duration(cfg.HistoryRetentionDays) * 24 * time.Hour)
 	go app.HistoryService.RetentionRoutine(ctx, app.ConfigService.Config.GetServers)
 
 	// List the sidecar's Litestream replica every minute and export how old

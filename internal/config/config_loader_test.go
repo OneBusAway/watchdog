@@ -333,6 +333,32 @@ func TestValidateFetchInterval(t *testing.T) {
 	}
 }
 
+func TestValidateHistoryRetentionDays(t *testing.T) {
+	tests := []struct {
+		days        int
+		expectError bool
+		wantMsg     string
+	}{
+		{days: 1, expectError: false},
+		{days: 90, expectError: false},
+		{days: 180, expectError: false},
+		{days: MaxHistoryRetentionDays, expectError: false},
+		{days: 0, expectError: true, wantMsg: "--history-retention-days must be greater than zero"},
+		{days: -1, expectError: true, wantMsg: "--history-retention-days must be greater than zero"},
+		{days: -90, expectError: true, wantMsg: "--history-retention-days must be greater than zero"},
+		{days: MaxHistoryRetentionDays + 1, expectError: true, wantMsg: "--history-retention-days must be at most 106751"},
+	}
+	for _, tt := range tests {
+		err := ValidateHistoryRetentionDays(tt.days)
+		if (err != nil) != tt.expectError {
+			t.Errorf("ValidateHistoryRetentionDays(%d) error = %v, expectError = %v", tt.days, err, tt.expectError)
+		}
+		if tt.expectError && err != nil && !strings.Contains(err.Error(), tt.wantMsg) {
+			t.Errorf("ValidateHistoryRetentionDays(%d) error = %q, expected substring %q", tt.days, err.Error(), tt.wantMsg)
+		}
+	}
+}
+
 func TestRefreshConfig(t *testing.T) {
 	obaServer := models.NewObaServer(
 		"Test Server",
@@ -620,4 +646,48 @@ func TestLoadConfigFromURLDoesNotExposeAuthPass(t *testing.T) {
 		_, err := LoadConfigFromURL(context.Background(), client, "https://config.example.com/config.json", authUser, authPass, 1, testLogger(), NewDroppedServersStore())
 		assertRedacted(t, err, rec, true)
 	})
+}
+
+func TestLoadConfigFromURL_RedirectDoesNotLeakQueryCredentialsInReferer(t *testing.T) {
+	const querySecret = "CONFIGTOKENSECRET"
+	var gotReferer, gotRawQuery string
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReferer = r.Referer()
+		gotRawQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{
+			"server_name": "Redirected",
+			"agency_name": "Redirected",
+			"oba_base_url": "https://oba.example.com",
+			"oba_api_key": "key",
+			"gtfs_static_feeds": ["https://gtfs.example.com/static.zip"],
+			"gtfs_rt_feeds": [{"vehicle_position_url": "https://rt.example.com/vp.pb"}],
+			"agency_id": "a1"
+		}]`))
+	}))
+	defer destination.Close()
+
+	var sourceSawToken bool
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sourceSawToken = r.URL.Query().Get("token") == querySecret
+		http.Redirect(w, r, destination.URL+"/config.json", http.StatusFound)
+	}))
+	defer source.Close()
+
+	servers, err := loadConfigFromURL(context.Background(), source.Client(), source.URL+"/config.json?token="+querySecret, "", "", 0, testLogger(), NewDroppedServersStore())
+	if err != nil {
+		t.Fatalf("loadConfigFromURL: %v", err)
+	}
+	if len(servers) != 1 || servers[0].AgencyID != "a1" {
+		t.Fatalf("unexpected servers: %+v", servers)
+	}
+	if !sourceSawToken {
+		t.Fatal("first request did not receive the query token")
+	}
+	if strings.Contains(gotReferer, querySecret) || strings.Contains(gotReferer, "token=") {
+		t.Fatalf("cross-origin Referer %q leaked query token", gotReferer)
+	}
+	if strings.Contains(gotRawQuery, querySecret) || strings.Contains(gotRawQuery, "token=") {
+		t.Fatalf("cross-origin query %q leaked query token", gotRawQuery)
+	}
 }

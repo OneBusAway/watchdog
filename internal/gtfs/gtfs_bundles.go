@@ -649,7 +649,7 @@ func fetchGTFSBundleData(ctx context.Context, client *http.Client, url, agencyID
 		return nil, err
 	}
 
-	resp, err := utils.DoWithBackoff(ctx, client, req, maxRetries)
+	resp, err := utils.DoWithBackoff(ctx, utils.ClientWithoutQueryReferer(client), req, maxRetries)
 	if err != nil {
 		failure := requestFailure(
 			fmt.Errorf("failed to make GET request to %s: %w", url, err),
@@ -1014,15 +1014,17 @@ const realtimeFeedID = "0"
 // it itself.
 const maxFeedRedirects = 10
 
-// redirectSafeClient returns a copy of client that withholds header from any
-// redirect request that leaves the original origin. Go's default redirect
-// policy drops standard sensitive headers such as Authorization on a
-// cross-domain redirect, but it copies arbitrary headers, so a configured feed
-// API key would otherwise reach whatever host the feed redirects to. The
-// redirect is still followed, only without the credential. client itself is
-// not modified.
+// redirectSafeClient returns a copy of client that strips query credentials,
+// userinfo, and fragments from Referer on every redirect and withholds header
+// from any redirect request that leaves the original origin. Go's default
+// redirect policy drops standard sensitive headers such as Authorization on a
+// cross-domain redirect, but it forwards the full previous URL in Referer and
+// copies arbitrary headers, so query credentials or a configured feed API key
+// would otherwise reach redirect targets. The redirect is still followed, only
+// without those credentials. client itself is not modified.
 func redirectSafeClient(client *http.Client, header string) *http.Client {
-	if header == "" {
+	client = utils.ClientWithoutQueryReferer(client)
+	if client == nil || header == "" {
 		return client
 	}
 	c := *client
