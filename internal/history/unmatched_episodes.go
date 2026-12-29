@@ -1226,6 +1226,9 @@ func (h *HistoryService) ReconcileConfiguredAgencies(ctx context.Context, server
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 	entry.server = server
+	if !h.drainPendingLocked(ctx, baseURL, entry) {
+		return false
+	}
 	if !entry.loaded && !h.loadOpenEpisodes(ctx, server, baseURL, entry, time.Now().UTC()) {
 		return false
 	}
@@ -1235,9 +1238,12 @@ func (h *HistoryService) ReconcileConfiguredAgencies(ctx context.Context, server
 // ReconcileRemovedServers closes persisted episodes for servers that left the
 // configuration and have no in-memory history entry: removed while Watchdog
 // was down, or a server-scoped server removed before any poll or static
-// publication of it succeeded since the restart. It
-// reports whether every removed server was listed and closed, so the caller
-// can retry a pass that a database failure cut short (#475).
+// publication of it succeeded since the restart. Servers already tracked in
+// memory are skipped here so CloseServer remains responsible for draining their
+// pending polls and keeping the entry if a write fails; any entry created by
+// this pass is removed on failure too so the next startup retry tries again.
+// It reports whether every untracked removed server was listed and closed, so
+// the caller can retry a pass that a database failure cut short (#475).
 func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []models.ObaServer) bool {
 	if h == nil || h.pool == nil || len(servers) == 0 {
 		return true
@@ -1260,16 +1266,20 @@ func (h *HistoryService) ReconcileRemovedServers(ctx context.Context, servers []
 	}
 	ok := true
 	for _, server := range removed {
+		baseURL := utils.SanitizeServerURL(server.NormalizedBaseUrl)
+		if _, found := h.unmatched.lookup(baseURL); found {
+			// Leave tracked servers to CloseServer so their buffered polls are
+			// neither discarded nor retried redundantly within the same refresh.
+			continue
+		}
 		if !h.ReconcileConfiguredAgencies(ctx, models.ObaServer{
 			ObaBaseURL: server.NormalizedBaseUrl,
 			ServerName: server.DisplayName,
 		}, nil) {
 			ok = false
-			continue
 		}
-		// The server is not configured, so nothing records it again; drop
-		// the entry the reconcile created.
-		baseURL := utils.SanitizeServerURL(server.NormalizedBaseUrl)
+		// Drop the entry this pass created, also after a failure. Otherwise the
+		// next startup retry skips the server as tracked.
 		if entry, found := h.unmatched.lookup(baseURL); found {
 			h.unmatched.removeEntry(baseURL, entry)
 		}
