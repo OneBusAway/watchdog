@@ -1420,3 +1420,63 @@ func TestFlushRemovedServerHistory_RemovedServerRetryPreservesPendingWithOpenEpi
 		}
 	}
 }
+
+func TestReconcileHistoryAtStartup_RemovedServerRetriesOnStaticPublicationAfterFailure(t *testing.T) {
+	pool := dbtest.NewMigratedPool(t)
+	ctx := context.Background()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+
+	removed := models.ObaServer{
+		ObaBaseURL: "https://removed-startup-static.example.org",
+		ServerName: "RemovedStartupStatic",
+		AgencyID:   "a",
+		AgencyName: "Agency A",
+	}
+	kept := models.ObaServer{
+		ObaBaseURL: "https://kept-startup-static.example.org",
+		ServerName: "KeptStartupStatic",
+	}
+
+	response := &metrics.OBAMetrics{CurrentTime: t0.UnixMilli(), Version: 2}
+	response.Data.Entry.AgencyIDs = []string{"a"}
+	response.Data.Entry.StopIDsUnmatched = map[string][]string{"a": {"stop-1"}}
+	history.NewHistoryService(pool, logger, "test", nil).RecordOBAMetrics(ctx, removed, []models.ObaServer{removed}, response, t0)
+
+	servers := []models.ObaServer{kept}
+	cfg := config.NewConfig(4000, "testing", servers)
+	app := New(ctx, cfg, logger, &http.Client{}, "test", nil, pool, nil, nil)
+
+	// Startup pass fails: removed must not stay tracked in memory, and startup
+	// reconciliation remains pending.
+	failedCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	app.ReconcileHistoryAtStartup(failedCtx, servers)
+	if !app.historyStartupPending {
+		t.Fatal("historyStartupPending = false after failed startup pass, want true")
+	}
+	for _, url := range app.HistoryService.TrackedServerURLs() {
+		if url == removed.ObaBaseURL {
+			t.Fatalf("removed server %q left tracked after failed ReconcileRemovedServers", removed.ObaBaseURL)
+		}
+	}
+	if got := dbtest.ID(t, pool, `SELECT count(*) FROM unmatched_stop_episode WHERE closing_response_agency_id IS NULL`); got != 1 {
+		t.Fatalf("open episodes after failed startup pass = %d, want 1", got)
+	}
+
+	// Under --config-file there is no refresh loop calling CloseServer; a static
+	// bundle publication retries startup reconciliation and must close removed.
+	app.GtfsService.VersionObserver(gtfs.StaticVersionPublication{Server: kept})
+
+	if app.historyStartupPending {
+		t.Errorf("historyStartupPending = true after static publication retry, want false")
+	}
+	for _, url := range app.HistoryService.TrackedServerURLs() {
+		if url == removed.ObaBaseURL {
+			t.Errorf("removed server %q still tracked after static publication retry", removed.ObaBaseURL)
+		}
+	}
+	if got := dbtest.ID(t, pool, `SELECT count(*) FROM unmatched_stop_episode WHERE close_reason = 'agency_removed'`); got != 1 {
+		t.Errorf("agency_removed episodes after static publication retry = %d, want 1", got)
+	}
+}
