@@ -5,6 +5,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,9 +98,12 @@ var delistedAgencyGauges = map[string]func(map[string]string) int{
 	"oba_unmatched_stop_unresolved":      func(l map[string]string) int { return len(seriesMatching(ObaUnmatchedStopUnresolved, l)) },
 }
 
-// TestFetchObaAPIMetricsRetiresDelistedAgencySeries covers agency mode: the
-// response parses but no longer lists the configured agency, so the series it
-// wrote while listed must go rather than sit frozen at their last values.
+// TestFetchObaAPIMetricsRetiresDelistedAgencySeries covers agency mode end to
+// end: a listed response makes fetchObaAPIMetrics write the series itself, then
+// a response that no longer lists the agency must retire them rather than leave
+// them frozen at their last values. Absence is checked by agency_id alone, so
+// the test also fails if the producer and the retirement ever disagree on one of
+// the other labels.
 func TestFetchObaAPIMetricsRetiresDelistedAgencySeries(t *testing.T) {
 	const (
 		agencyID   = "delisted-agency"
@@ -106,33 +111,67 @@ func TestFetchObaAPIMetricsRetiresDelistedAgencySeries(t *testing.T) {
 		serverName = "test-server"
 	)
 
-	response := `{"code":200,"data":{"entry":{"agencyIDs":["some-other-agency"]}}}`
-	server := setupObaServer(t, response, http.StatusOK)
+	listed := `{"code":200,"data":{"entry":{
+		"agencyIDs":["delisted-agency"],
+		"realtimeRecordsTotal":{"delisted-agency":10},
+		"realtimeTripCountsMatched":{"delisted-agency":4},
+		"realtimeTripCountsUnmatched":{"delisted-agency":6},
+		"scheduledTripsCount":{"delisted-agency":20},
+		"stopIDsMatchedCount":{"delisted-agency":3},
+		"stopIDsUnmatchedCount":{"delisted-agency":7},
+		"timeSinceLastRealtimeUpdate":{"delisted-agency":30}
+	}}}`
+	delisted := `{"code":200,"data":{"entry":{"agencyIDs":["some-other-agency"]}}}`
+
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body := delisted
+		if calls.Add(1) == 1 {
+			body = listed
+		}
+		// #nosec G104
+		_, _ = w.Write([]byte(body))
+	}))
 	defer server.Close()
 
-	serverURL := utils.SanitizeServerURL(server.URL)
-	labels := map[string]string{
-		"agency_id": agencyID, "agency_name": agencyName,
-		"server_name": serverName, "server_url": serverURL,
+	fetch := func() {
+		t.Helper()
+		_, _, err := fetchObaAPIMetrics(
+			context.Background(), agencyID, agencyName, serverName, server.URL, "key",
+			&http.Client{Timeout: 10 * time.Second}, gtfs.NewStaticStore(),
+			slog.New(slog.NewTextHandler(io.Discard, nil)), NewUnmatchedStopTracker(), nil, time.Time{}, false,
+		)
+		if err != nil {
+			t.Fatalf("fetch: %v", err)
+		}
 	}
-	seedDelistedAgencyGauges(labels)
+	byAgency := map[string]string{"agency_id": agencyID}
 
-	_, _, err := fetchObaAPIMetrics(
-		context.Background(), agencyID, agencyName, serverName, server.URL, "key",
-		&http.Client{Timeout: 10 * time.Second}, gtfs.NewStaticStore(),
-		slog.New(slog.NewTextHandler(io.Discard, nil)), NewUnmatchedStopTracker(), nil, time.Time{}, false,
-	)
-	if err != nil {
-		t.Fatalf("fetch: %v", err)
-	}
-
+	fetch()
 	for name, count := range delistedAgencyGauges {
-		if got := count(labels); got != 0 {
+		if got := count(byAgency); got != 1 {
+			t.Fatalf("%s: listed response should have written one series, found %d", name, got)
+		}
+	}
+	lastFetch := seriesMatching(ObaMetricsLastSuccessfulFetch, byAgency)
+	if len(lastFetch) != 1 {
+		t.Fatalf("listed response should have written the last successful fetch timestamp, found %d", len(lastFetch))
+	}
+	wantLastFetch := lastFetch[0].GetGauge().GetValue()
+
+	fetch()
+	for name, count := range delistedAgencyGauges {
+		if got := count(byAgency); got != 0 {
 			t.Errorf("%s: expected the series to be retired, still found %d", name, got)
 		}
 	}
-
-	assertKeptSeries(t, labels)
+	// Kept, and not refreshed: its age growing is how an operator sees that
+	// the agency stopped being reported.
+	lastFetch = seriesMatching(ObaMetricsLastSuccessfulFetch, byAgency)
+	if len(lastFetch) != 1 || lastFetch[0].GetGauge().GetValue() != wantLastFetch {
+		t.Errorf("oba_metrics_last_successful_fetch_timestamp_seconds: expected the series to keep %v, got %v", wantLastFetch, lastFetch)
+	}
 }
 
 // TestFetchObaAPIMetricsKeepsSeriesWhenRequestFails guards the other half of
