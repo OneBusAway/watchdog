@@ -223,6 +223,16 @@ func TestTextParams_NotServerErrors(t *testing.T) {
 			})
 		}
 	}
+
+	// base_url is decoded a second time when it is normalized.
+	for _, target := range []string{
+		"/v1/servers?base_url=https://h/%2500",
+		"/v1/servers?base_url=https://h/%25FF",
+	} {
+		t.Run(target, func(t *testing.T) {
+			wantInvalidParam(t, doGet(t, router, target, auth), "base_url")
+		})
+	}
 }
 
 func TestPathID_Malformed(t *testing.T) {

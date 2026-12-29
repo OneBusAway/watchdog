@@ -79,6 +79,11 @@ func paramBaseURL(values url.Values, name string, bad *invalidParams) *string {
 		bad.add(name, "must be a URL with a host, for example https://api.pugetsound.onebusaway.org")
 		return nil
 	}
+	// Normalizing decodes the path, so %2500 in the query becomes NUL only here.
+	if !validText(normalized) {
+		bad.add(name, "must be valid UTF-8 with no NUL character")
+		return nil
+	}
 	return &normalized
 }
 
