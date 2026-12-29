@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 	// The binary embeds tzdata in main; tests embed it too so legacy links
@@ -361,6 +362,24 @@ func TestCompileSchedulesRejectsUnsafeParserFallbacks(t *testing.T) {
 				t.Fatal("expected schedule compilation to fail")
 			}
 		})
+	}
+}
+
+// Shin Joban Kotsu's feed starts each file with a byte order mark and quotes
+// the header names. The GTFS library reads it, so the schedule must compile.
+func TestCompileSchedulesAcceptsBOMBeforeQuotedHeader(t *testing.T) {
+	files := basicScheduleFiles("UTC", "08:00:00", "09:00:00")
+	for name, content := range files {
+		header, rows, _ := strings.Cut(content, "\n")
+		files[name] = "\ufeff\"" + strings.ReplaceAll(header, ",", "\",\"") + "\"\n" + rows
+	}
+	server := scheduleServer("A", "https://bom.zip")
+	snapshots, err := compileSchedules(server, downloadedStaticFeed{url: server.GtfsStaticFeeds[0], data: makeScheduleZip(t, files)})
+	if err != nil {
+		t.Fatalf("compile feed with a BOM and quoted headers: %v", err)
+	}
+	if snapshot := snapshots[server.ServerKey()]; snapshot == nil || len(snapshot.services) != 1 {
+		t.Fatalf("expected one service, got %+v", snapshot)
 	}
 }
 
