@@ -227,6 +227,7 @@ type VehicleAnomalyEpisode struct {
 	OpeningResponseID       int64
 	ClosingResponseID       *int64
 	CloseReason             *string
+	LastReportedAt          time.Time
 }
 
 type VehicleAnomalyEpisodeEvidence struct {

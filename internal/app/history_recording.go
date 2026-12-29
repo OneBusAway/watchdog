@@ -419,8 +419,8 @@ func (app *Application) onStaticPublicationReconcileHistory(server models.ObaSer
 }
 
 // FlushHistory waits for an in-flight collection cycle to finish, then saves
-// the last-reported times of every open unmatched-stop and unmatched-trip
-// episode. main calls it on clean shutdown, after the collection context is
+// the last-reported times of every open unmatched-stop, unmatched-trip and
+// vehicle-anomaly episode. main calls it on clean shutdown, after the collection context is
 // canceled. With investigation storage disabled there is nothing to save, so
 // it returns without waiting for the cycle.
 func (app *Application) FlushHistory() {

@@ -1423,14 +1423,21 @@ func disappearanceClosingResponse(ctx context.Context, q *dbgen.Queries, serverI
 	return closingID, nil
 }
 
-// Flush saves the last_reported_at of every open episode. main calls it on
-// clean shutdown, after collection has stopped.
+// Flush saves the last_reported_at of every open episode, unmatched and
+// vehicle. main calls it on clean shutdown, after collection has stopped.
 func (h *HistoryService) Flush(ctx context.Context) {
-	if h == nil || h.pool == nil || h.unmatched == nil {
+	if h == nil || h.pool == nil {
 		return
 	}
-	for _, entry := range h.unmatched.all() {
-		h.flushEntry(ctx, entry)
+	if h.unmatched != nil {
+		for _, entry := range h.unmatched.all() {
+			h.flushEntry(ctx, entry)
+		}
+	}
+	if h.vehicles != nil {
+		for _, entry := range h.vehicles.all() {
+			h.flushVehicleEntry(ctx, entry)
+		}
 	}
 }
 

@@ -251,6 +251,49 @@ func TestMigrateDownMapsDisappearanceCloseReasons(t *testing.T) {
 	}
 }
 
+// Migration 00009 fills last_reported_at for the episodes it finds: with the
+// newest evidence's time, or the opening response's without evidence.
+func TestMigrateFillsVehicleLastReported(t *testing.T) {
+	v := newVehicleFixture(t)
+	ctx := context.Background()
+	provider, err := db.NewProvider(v.pool)
+	if err != nil {
+		t.Fatalf("NewProvider: %v", err)
+	}
+	defer provider.Close()
+	if _, err := provider.DownTo(ctx, 8); err != nil {
+		t.Fatalf("migrate down: %v", err)
+	}
+
+	openedAt := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	episode := func(vehicleID string) int64 {
+		vehicle := v.id("INSERT INTO vehicle_entity (endpoint_id, external_vehicle_id) VALUES ($1, $2) RETURNING vehicle_entity_id", v.endpointA, vehicleID)
+		return v.id(`INSERT INTO vehicle_anomaly_episode (vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id)
+			VALUES ($1, $2, $3, $4) RETURNING vehicle_anomaly_episode_id`, vehicle, v.anomalyType, v.rule, v.response(v.endpointA, openedAt))
+	}
+	withoutEvidence := episode("no-evidence")
+	withEvidence := episode("evidence")
+	for hours, role := range map[int]string{0: "opening", 5: "meaningful_change", 2: "meaningful_change"} {
+		evidence := v.id(`INSERT INTO vehicle_position_evidence (vehicle_position_response_id, position_valid)
+			VALUES ($1, true) RETURNING vehicle_position_evidence_id`, v.response(v.endpointA, openedAt.Add(time.Duration(hours)*time.Hour)))
+		expectOK(t, v.exec(`INSERT INTO vehicle_anomaly_episode_evidence
+			(vehicle_anomaly_episode_id, vehicle_position_evidence_id, evidence_role) VALUES ($1, $2, $3)`, withEvidence, evidence, role))
+	}
+
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("migrate up: %v", err)
+	}
+	for id, want := range map[int64]time.Time{withoutEvidence: openedAt, withEvidence: openedAt.Add(5 * time.Hour)} {
+		var got time.Time
+		if err := v.pool.QueryRow(ctx, "SELECT last_reported_at FROM vehicle_anomaly_episode WHERE vehicle_anomaly_episode_id = $1", id).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if !got.Equal(want) {
+			t.Errorf("episode %d last_reported_at = %v, want %v", id, got, want)
+		}
+	}
+}
+
 // expectedAPIIndexes are the list-endpoint indexes migration 00002 adds.
 var expectedAPIIndexes = []string{
 	"unmatched_stop_episode_agency_id_desc",
@@ -465,8 +508,9 @@ func (v vehicleFixture) response(endpoint int64, observedAt time.Time) int64 {
 }
 
 const insertVehicleEpisode = `INSERT INTO vehicle_anomaly_episode
-	(vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id, closing_response_id, close_reason)
-	VALUES ($1, $2, $3, $4, $5, $6)`
+	(vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id, closing_response_id, close_reason, last_reported_at)
+	VALUES ($1, $2, $3, $4, $5, $6,
+		(SELECT observed_at FROM vehicle_position_response WHERE vehicle_position_response_id = $4))`
 
 func TestVehicleEpisodeResponsesMustBeFromVehicleEndpoint(t *testing.T) {
 	v := newVehicleFixture(t)

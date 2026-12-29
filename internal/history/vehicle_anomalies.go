@@ -123,6 +123,18 @@ type openVehicleEpisode struct {
 	endpointID    int64
 	tripID        string
 	tripStartDate string
+	// lastReportedAt is the time of the last response that still showed the
+	// anomaly. It is saved at most every lastReportedSaveInterval, and
+	// exactly when the episode closes.
+	lastReportedAt time.Time
+}
+
+// reportedAt moves lastReportedAt forward to at. Responses can be recorded
+// out of order, so an older time is ignored.
+func (e *openVehicleEpisode) reportedAt(at time.Time) {
+	if at.After(e.lastReportedAt) {
+		e.lastReportedAt = at
+	}
 }
 
 // vehicleSightingKey identifies a vehicle on a feed source.
@@ -176,9 +188,12 @@ type vehicleEpisodePlan struct {
 	opens   []vehicleEpisodeOpen
 	changes []vehicleEpisodeChange
 	closes  []vehicleEpisodeClose
+	// still are the open episodes whose anomaly the tick still shows. They
+	// only move lastReportedAt, in memory.
+	still []vehicleEpisodeKey
 }
 
-// empty reports whether the tick changes nothing, so it needs no database call.
+// empty reports whether the tick opens, changes and closes nothing.
 func (p vehicleEpisodePlan) empty() bool {
 	return len(p.opens) == 0 && len(p.changes) == 0 && len(p.closes) == 0
 }
@@ -296,6 +311,11 @@ func closesOnAbsence(feed vehicleFeed, sighting vehicleSighting, vehicleID strin
 
 // planPresentVehicle adds what one rule's outcome means for one vehicle.
 func planPresentVehicle(plan *vehicleEpisodePlan, key vehicleEpisodeKey, episode *openVehicleEpisode, obs vehicleObservation, outcome ruleOutcome) {
+	// A close-only vehicle counts too: its own entry may not read this source,
+	// and then no other entry can say the episode is still being reported.
+	if episode != nil && outcome.anomalous {
+		plan.still = append(plan.still, key)
+	}
 	if obs.closeOnly && outcome.closeReason == "" {
 		return
 	}

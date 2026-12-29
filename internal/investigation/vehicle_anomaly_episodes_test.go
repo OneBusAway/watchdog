@@ -663,8 +663,8 @@ func (vc vehicleContext) episodeWithEvidence(
 
 	epID = dbtest.ID(t, vc.pool,
 		`INSERT INTO vehicle_anomaly_episode
-		 (vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id, closing_response_id, close_reason)
-		 VALUES ($1, $2, $3, $4, $5, $6) RETURNING vehicle_anomaly_episode_id`,
+		 (vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id, closing_response_id, close_reason, last_reported_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, (SELECT observed_at FROM vehicle_position_response WHERE vehicle_position_response_id = $4)) RETURNING vehicle_anomaly_episode_id`,
 		vc.vehicleEntity, typeID, rID, openRespID, closingResponseID, closeReason)
 
 	if opts != nil {

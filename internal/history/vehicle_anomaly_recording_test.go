@@ -1074,9 +1074,9 @@ func seedLegacyVehicleEpisode(t *testing.T, pool *pgxpool.Pool) {
 	var episodeID int64
 	if err := pool.QueryRow(ctx, `
 		INSERT INTO vehicle_anomaly_episode
-			(vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id)
-		VALUES ($1, $2, $3, $4) RETURNING vehicle_anomaly_episode_id`,
-		vehicleEntityID, typeID, ruleID, responseID).Scan(&episodeID); err != nil {
+			(vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id, last_reported_at)
+		VALUES ($1, $2, $3, $4, $5) RETURNING vehicle_anomaly_episode_id`,
+		vehicleEntityID, typeID, ruleID, responseID, vehicleT0).Scan(&episodeID); err != nil {
 		t.Fatalf("insert episode: %v", err)
 	}
 	var evidenceID int64

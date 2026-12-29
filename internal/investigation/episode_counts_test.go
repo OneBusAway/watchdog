@@ -171,8 +171,8 @@ func (vc vehicleContext) episode(
 
 	epID := dbtest.ID(t, vc.pool,
 		`INSERT INTO vehicle_anomaly_episode
-		 (vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id, closing_response_id, close_reason)
-		 VALUES ($1, $2, $3, $4, $5, $6) RETURNING vehicle_anomaly_episode_id`,
+		 (vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id, closing_response_id, close_reason, last_reported_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, (SELECT observed_at FROM vehicle_position_response WHERE vehicle_position_response_id = $4)) RETURNING vehicle_anomaly_episode_id`,
 		vc.vehicleEntity, typeID, ruleVersionID, openingResponseID, closingResponseID, closeReason)
 
 	if agencyID != nil {
@@ -987,8 +987,8 @@ func TestGetEpisodeCounts_Dimensions(t *testing.T) {
 		typeID)
 	vehEp := dbtest.ID(t, pool,
 		`INSERT INTO vehicle_anomaly_episode
-		 (vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id, closing_response_id, close_reason)
-		 VALUES ($1, $2, $3, $4, NULL, NULL) RETURNING vehicle_anomaly_episode_id`,
+		 (vehicle_entity_id, anomaly_type_id, rule_version_id, opening_response_id, closing_response_id, close_reason, last_reported_at)
+		 VALUES ($1, $2, $3, $4, NULL, NULL, (SELECT observed_at FROM vehicle_position_response WHERE vehicle_position_response_id = $4)) RETURNING vehicle_anomaly_episode_id`,
 		vc.vehicleEntity, typeID, ruleID, respID)
 	dbtest.Exec(pool,
 		`INSERT INTO vehicle_anomaly_episode_evidence (vehicle_anomaly_episode_id, vehicle_position_evidence_id, evidence_role)
