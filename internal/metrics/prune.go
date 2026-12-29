@@ -96,6 +96,64 @@ func DeleteSeriesForServerScope(serverURL string) int {
 	return deleted
 }
 
+// obaAPIMetricsVectors are the series fetchObaAPIMetrics writes from a single
+// /api/where/metrics.json response. They are listed explicitly rather than
+// pruned by label match because the agency keeps being monitored: a match on
+// agency_id would also take the vehicle gauges and the bundle metrics, which
+// other code paths still write and which stay true.
+func obaAPIMetricsVectors() []vectorDeleter {
+	return []vectorDeleter{
+		ObaRealtimeRecords,
+		ObaRealtimeTripsMatched,
+		ObaRealtimeTripsUnmatched,
+		ObaScheduledTrips,
+		ObaStopsMatched,
+		ObaStopsUnmatched,
+		TripMatchRatio,
+		StopMatchRatio,
+		BusesInServicePercent,
+		ObaTimeSinceUpdate,
+		ObaUnmatchedStopUnresolved,
+	}
+}
+
+// RetireDelistedAgencyAPIMetrics retires the metrics.json series for an agency
+// the OBA server has stopped listing in its response's agencyIDs.
+//
+// Without this the gauges sit on /metrics at whatever value they held on the
+// last tick the agency was still listed, for as long as Watchdog runs: nothing
+// writes them again, and nothing deletes them. That is not merely untidy.
+// LowTripMatchRatio and LowStopMatchRatio alert on a value below 0.8, so a
+// final bad ratio keeps paging for an agency the server no longer serves, and
+// FeedStale needs oba_time_since_last_update_seconds above 900, which a frozen
+// gauge can never reach — so a delisted agency's feed reads as permanently
+// healthy.
+//
+// oba_metrics_last_successful_fetch_timestamp_seconds is deliberately kept:
+// its age growing is the signal that the agency is no longer being reported.
+// oba_unmatched_stop_info and oba_unmatched_stop_cluster_count are left to the
+// UnmatchedStopTracker's 24h TTL, which already retires them and is what their
+// "unmatched at some point in the last day" meaning depends on. The vehicle
+// gauges are left to RetireInactiveVehicleAgency, and the bundle metrics stay
+// true regardless of what metrics.json lists.
+//
+// Call this only when the response parsed and genuinely omits the agency. A
+// failed request means "unknown", not "delisted", and must leave the series
+// alone so a transient outage does not blank the dashboard. Returns the number
+// of series deleted.
+func RetireDelistedAgencyAPIMetrics(serverName, serverURL, agencyID string) int {
+	labels := prometheus.Labels{
+		"server_name": serverName,
+		"server_url":  serverURL,
+		"agency_id":   agencyID,
+	}
+	deleted := 0
+	for _, vec := range obaAPIMetricsVectors() {
+		deleted += vec.DeletePartialMatch(labels)
+	}
+	return deleted
+}
+
 func deleteMatching(labels prometheus.Labels) int {
 	deleted := 0
 	for _, vec := range trackedVectors {
