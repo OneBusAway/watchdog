@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/julienschmidt/httprouter"
 )
@@ -135,7 +136,9 @@ func paramTime(values url.Values, name string, bad *invalidParams) *time.Time {
 }
 
 // present returns the parameter's value when it was given. An empty value
-// (?agency_id=) is reported as a problem rather than treated as absent.
+// (?agency_id=) is reported as a problem rather than treated as absent. So is
+// a value PostgreSQL cannot store as text, which would otherwise fail the
+// query and return 500.
 func present(values url.Values, name string, bad *invalidParams) (string, bool) {
 	if !values.Has(name) {
 		return "", false
@@ -145,7 +148,17 @@ func present(values url.Values, name string, bad *invalidParams) (string, bool) 
 		bad.add(name, "must not be empty")
 		return "", false
 	}
+	if !validText(raw) {
+		bad.add(name, "must be valid UTF-8 with no NUL character")
+		return "", false
+	}
 	return raw, true
+}
+
+// validText reports whether PostgreSQL can store s as text: it must be valid
+// UTF-8 and must not contain NUL.
+func validText(s string) bool {
+	return utf8.ValidString(s) && !strings.ContainsRune(s, 0)
 }
 
 // notFuture adds a problem when t is after now. "What was open at tomorrow
@@ -162,6 +175,14 @@ func notFuture(name string, t *time.Time, now time.Time, bad *invalidParams) {
 // resource.
 func pathID(ps httprouter.Params, name string) (id int64, ok bool) {
 	return parseID(ps.ByName(name))
+}
+
+// pathText reads a text segment from the path, such as an anomaly code. ok is
+// false when PostgreSQL cannot store it as text; the handler then returns 404,
+// because no resource has that name.
+func pathText(ps httprouter.Params, name string) (text string, ok bool) {
+	text = ps.ByName(name)
+	return text, validText(text)
 }
 
 // parseID accepts only the canonical form of a positive integer: no sign, no
