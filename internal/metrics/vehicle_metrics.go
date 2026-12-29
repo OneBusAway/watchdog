@@ -506,68 +506,11 @@ func isFiniteFloat(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
-type nonFiniteSemanticVehicle struct {
-	Vehicle           remoteGtfs.Vehicle `json:"vehicle"`
-	NonFinitePosition map[string]string  `json:"non_finite_position,omitempty"`
-}
-
 func semanticVehicleHash(vehicle remoteGtfs.Vehicle) string {
 	vehicle.Timestamp = nil
-	data, err := json.Marshal(vehicle)
-	if err != nil {
-		// json.Marshal rejects NaN/Inf floats; preserve the rest of the vehicle
-		// and distinguish non-finite values instead of hashing empty bytes.
-		data = marshalNonFiniteSemanticVehicle(vehicle)
-	}
+	data, _ := json.Marshal(vehicle)
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
-}
-
-func marshalNonFiniteSemanticVehicle(vehicle remoteGtfs.Vehicle) []byte {
-	markers := make(map[string]string)
-	if vehicle.Position != nil {
-		pos := *vehicle.Position
-		extractNonFiniteFloat(&pos.Latitude, markers, "latitude")
-		extractNonFiniteFloat(&pos.Longitude, markers, "longitude")
-		extractNonFiniteFloat(&pos.Bearing, markers, "bearing")
-		extractNonFiniteFloat(&pos.Odometer, markers, "odometer")
-		extractNonFiniteFloat(&pos.Speed, markers, "speed")
-		vehicle.Position = &pos
-	}
-	if vehicle.Trip != nil && vehicle.Trip.Vehicle != nil {
-		// go-gtfs populates Trip.Vehicle as a cyclic backreference on
-		// reference-only TripUpdate entries; drop it on a shallow copy so JSON
-		// encoding stays semantic and pointer-independent.
-		trip := *vehicle.Trip
-		trip.Vehicle = nil
-		vehicle.Trip = &trip
-	}
-	data, err := json.Marshal(nonFiniteSemanticVehicle{
-		Vehicle:           vehicle,
-		NonFinitePosition: markers,
-	})
-	if err != nil {
-		return nil
-	}
-	return data
-}
-
-func extractNonFiniteFloat[T ~float32 | ~float64](ptr **T, markers map[string]string, field string) {
-	if *ptr == nil {
-		return
-	}
-	v := float64(**ptr)
-	switch {
-	case math.IsNaN(v):
-		markers[field] = "NaN"
-		*ptr = nil
-	case math.IsInf(v, 1):
-		markers[field] = "+Inf"
-		*ptr = nil
-	case math.IsInf(v, -1):
-		markers[field] = "-Inf"
-		*ptr = nil
-	}
 }
 
 func cleanupFullDatasetVehicles(server models.ObaServer, agencies []models.ObaServer, store *VehicleLastSeen, data *models.RealtimeData, seen map[string]map[string]bool) {
