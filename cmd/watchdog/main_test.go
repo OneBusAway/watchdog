@@ -67,6 +67,38 @@ func TestStartupValidationRejectsNonPositiveFetchInterval(t *testing.T) {
 	}
 }
 
+func TestStartupValidationRejectsInvalidHistoryRetentionDays(t *testing.T) {
+	tests := []struct {
+		name     string
+		value    string
+		exitCode int
+		wantMsg  string
+	}{
+		{name: "zero", value: "0", exitCode: 1, wantMsg: "--history-retention-days must be greater than zero"},
+		{name: "negative", value: "-1", exitCode: 1, wantMsg: "--history-retention-days must be greater than zero"},
+		{name: "overflow", value: "106752", exitCode: 1, wantMsg: "--history-retention-days must be at most 106751"},
+		{name: "non-integer", value: "abc", exitCode: 2, wantMsg: `invalid value "abc" for flag -history-retention-days`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := exec.Command(os.Args[0], "-test.run=TestStartupValidationSubprocess", "--", "--history-retention-days="+tt.value, "--config-file=config.json")
+			cmd.Env = append(os.Environ(), "GO_WANT_HELPER_PROCESS=1")
+			output, err := cmd.CombinedOutput()
+			var exitErr *exec.ExitError
+			if !errors.As(err, &exitErr) || exitErr.ExitCode() != tt.exitCode {
+				t.Errorf("history-retention-days=%s: expected exit code %d, got error %v, output:\n%s", tt.value, tt.exitCode, err, string(output))
+			}
+			if !strings.Contains(string(output), tt.wantMsg) {
+				t.Errorf("history-retention-days=%s: output missing %q:\n%s", tt.value, tt.wantMsg, string(output))
+			}
+			if strings.Contains(string(output), "panic:") {
+				t.Errorf("history-retention-days=%s: output contains panic:\n%s", tt.value, string(output))
+			}
+		})
+	}
+}
+
 func TestStartupValidationSubprocess(t *testing.T) {
 	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
 		return
