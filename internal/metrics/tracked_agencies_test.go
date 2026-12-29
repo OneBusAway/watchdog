@@ -124,69 +124,79 @@ func TestReportTrackedAgenciesUpdatesAfterStaticSnapshotChanges(t *testing.T) {
 	}
 }
 
-func TestReportTrackedAgenciesPreservesCanonicalServerNameAcrossSharedURLPublications(t *testing.T) {
+func TestReportTrackedAgenciesTracksEachServerNameAcrossSharedURL(t *testing.T) {
 	resetTrackedAgenciesMetrics()
 	const baseURL = "https://shared-names.example"
 
-	// Put agency "b" first in config so StaticStore.SetConfiguredServers sorting
-	// by ServerKey ("...a" < "...b") differs from config order.
-	first := models.ObaServer{ServerName: "Primary Server", AgencyID: "b", AgencyName: "Agency B", ObaBaseURL: baseURL}
-	second := models.ObaServer{ServerName: "Secondary Server", AgencyID: "a", AgencyName: "Agency A", ObaBaseURL: baseURL}
+	metro := models.ObaServer{ServerName: "Metro", AgencyID: "a", AgencyName: "Agency A", ObaBaseURL: baseURL}
+	cityBus := models.ObaServer{ServerName: "City Bus", AgencyID: "b", AgencyName: "Agency B", ObaBaseURL: baseURL}
 
 	store := gtfs.NewStaticStore()
-	store.SetConfiguredServers([]models.ObaServer{first, second})
+	store.SetConfiguredServers([]models.ObaServer{metro, cityBus})
 	bundleA := &models.StaticData{Agencies: []remoteGtfs.Agency{{Id: "a", Name: "Agency A"}}}
 	bundleB := &models.StaticData{Agencies: []remoteGtfs.Agency{{Id: "b", Name: "Agency B"}}}
-	store.Set(first.ServerKey(), bundleB)
-	store.Set(second.ServerKey(), bundleA)
+
+	// Initially only Metro has a static snapshot; City Bus must report 0 so
+	// `oba_tracked_agencies_count < 1` still fires when its bundle is missing.
+	store.Set(metro.ServerKey(), bundleA)
 
 	ms := &MetricsService{StaticStore: store}
-	ms.ReportTrackedAgencies([]models.ObaServer{first, second})
-
-	// Secondary entry publishes its static snapshot: oba_tracked_agencies_*
-	// must stay under first.ServerName instead of flipping to second.ServerName.
-	observer := ms.StaticBundleObserver()
-	observer(second, second.AgencyID, second.AgencyName, bundleA)
+	ms.ReportTrackedAgencies([]models.ObaServer{metro, cityBus})
 
 	countSeries := seriesMatching(AgenciesTrackedCount, map[string]string{"server_url": baseURL})
-	if len(countSeries) != 1 {
-		t.Fatalf("tracked count series count = %d, want 1", len(countSeries))
+	if len(countSeries) != 2 {
+		t.Fatalf("tracked count series count = %d, want 2", len(countSeries))
 	}
-	if got := labelsOf(countSeries[0])["server_name"]; got != first.ServerName {
-		t.Fatalf("tracked count server_name = %q, want %q", got, first.ServerName)
+	if got := trackedCountValue(t, metro); got != 1 {
+		t.Fatalf("Metro tracked count = %v, want 1", got)
 	}
-	if got := countSeries[0].GetGauge().GetValue(); got != 2 {
-		t.Fatalf("tracked count = %v, want 2", got)
+	if got := trackedCountValue(t, cityBus); got != 0 {
+		t.Fatalf("City Bus tracked count while static bundle missing = %v, want 0", got)
 	}
 
 	infoSeries := seriesMatching(AgenciesTrackedInfo, map[string]string{"server_url": baseURL})
+	if len(infoSeries) != 1 {
+		t.Fatalf("tracked info series count before City Bus snapshot = %d, want 1", len(infoSeries))
+	}
+	if lbls := labelsOf(infoSeries[0]); lbls["server_name"] != metro.ServerName || lbls["agency_id"] != "a" {
+		t.Fatalf("unexpected initial tracked info labels: %+v", lbls)
+	}
+
+	// City Bus finishes downloading its static bundle and publishes via observer:
+	// both Metro and City Bus must report count 1 with their own info series.
+	store.Set(cityBus.ServerKey(), bundleB)
+	observer := ms.StaticBundleObserver()
+	observer(cityBus, cityBus.AgencyID, cityBus.AgencyName, bundleB)
+
+	countSeries = seriesMatching(AgenciesTrackedCount, map[string]string{"server_url": baseURL})
+	if len(countSeries) != 2 {
+		t.Fatalf("after City Bus publication, tracked count series count = %d, want 2", len(countSeries))
+	}
+	if got := trackedCountValue(t, metro); got != 1 {
+		t.Fatalf("after City Bus publication, Metro tracked count = %v, want 1", got)
+	}
+	if got := trackedCountValue(t, cityBus); got != 1 {
+		t.Fatalf("after City Bus publication, City Bus tracked count = %v, want 1", got)
+	}
+
+	infoSeries = seriesMatching(AgenciesTrackedInfo, map[string]string{"server_url": baseURL})
 	if len(infoSeries) != 2 {
-		t.Fatalf("tracked info series count = %d, want 2", len(infoSeries))
+		t.Fatalf("after City Bus publication, tracked info series count = %d, want 2", len(infoSeries))
 	}
-	for _, pb := range infoSeries {
-		if got := labelsOf(pb)["server_name"]; got != first.ServerName {
-			t.Fatalf("tracked info server_name for agency %q = %q, want %q", labelsOf(pb)["agency_id"], got, first.ServerName)
-		}
+	if _, ok := findTrackedAgency(trackedAgencySeries(t), "a", "Agency A", baseURL); !ok {
+		t.Fatalf("missing tracked info for Metro agency A: %+v", infoSeries)
 	}
-
-	// Config update promoting the second entry to first must update the canonical name.
-	ms.ReportTrackedAgencies([]models.ObaServer{second})
-	observer(second, second.AgencyID, second.AgencyName, bundleA)
-	countSeries = seriesMatching(AgenciesTrackedCount, map[string]string{"server_url": baseURL})
-	if len(countSeries) != 1 || labelsOf(countSeries[0])["server_name"] != second.ServerName {
-		t.Fatalf("after config update, tracked count series = %+v, want server_name %q", countSeries, second.ServerName)
+	if lbls, ok := findTrackedAgency(trackedAgencySeries(t), "b", "Agency B", baseURL); !ok || lbls["server_name"] != cityBus.ServerName {
+		t.Fatalf("expected tracked info for City Bus agency B under %q, got %+v", cityBus.ServerName, infoSeries)
 	}
 
-	// Fallback without a prior ReportTrackedAgencies call still picks one
-	// deterministic canonical name from StaticStore.ConfiguredServers.
-	resetTrackedAgenciesMetrics()
-	store.SetConfiguredServers([]models.ObaServer{second, first})
-	standaloneObserver := (&MetricsService{StaticStore: store}).StaticBundleObserver()
-	standaloneObserver(first, first.AgencyID, first.AgencyName, bundleB)
-	standaloneObserver(second, second.AgencyID, second.AgencyName, bundleA)
+	// Config update removing Metro must retire Metro's series and keep City Bus.
+	store.SetConfiguredServers([]models.ObaServer{cityBus})
+	ms.ReportTrackedAgencies([]models.ObaServer{cityBus})
+	observer(cityBus, cityBus.AgencyID, cityBus.AgencyName, bundleB)
 	countSeries = seriesMatching(AgenciesTrackedCount, map[string]string{"server_url": baseURL})
-	if len(countSeries) != 1 || labelsOf(countSeries[0])["server_name"] != second.ServerName {
-		t.Fatalf("standalone observer flipped server_name = %+v, want %q", countSeries, second.ServerName)
+	if len(countSeries) != 1 || labelsOf(countSeries[0])["server_name"] != cityBus.ServerName || countSeries[0].GetGauge().GetValue() != 1 {
+		t.Fatalf("after config update removing Metro, tracked count series = %+v, want only %q=1", countSeries, cityBus.ServerName)
 	}
 }
 
