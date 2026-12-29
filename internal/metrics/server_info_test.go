@@ -12,12 +12,14 @@ func TestReportServerInfo(t *testing.T) {
 	const serverURL = "https://identity-metrics.example"
 
 	server := models.ObaServer{
+		ServerName:   "Metro Transit",
 		ObaBaseURL:   serverURL,
 		ServiceSlug:  "metro-transit-api",
 		Environment:  "production",
 		Organization: "Metro Transit",
 	}
 	labels := map[string]string{
+		"server_name":  "Metro Transit",
 		"server_url":   serverURL,
 		"service_slug": "metro-transit-api",
 		"environment":  "production",
@@ -86,10 +88,18 @@ func TestReportServerInfoSharedBaseURL(t *testing.T) {
 	}
 
 	wantPrimary := map[string]string{
+		"server_name":  "Shared Transit A",
 		"server_url":   sharedURL,
 		"service_slug": "shared-transit-api",
 		"environment":  "production",
 		"organization": "Shared Transit",
+	}
+	wantSecondary := map[string]string{
+		"server_name":  "Shared Transit C",
+		"server_url":   sharedURL,
+		"service_slug": "shared-transit-alt",
+		"environment":  "staging",
+		"organization": "Other Org",
 	}
 
 	// An incomplete sibling later in the slice must not wipe out the earlier
@@ -111,14 +121,17 @@ func TestReportServerInfoSharedBaseURL(t *testing.T) {
 		t.Fatal("expected primary identity series when incomplete sibling precedes it")
 	}
 
-	// When multiple entries on the same URL carry complete metadata, keep the
-	// first complete entry deterministically rather than emitting duplicates.
+	// When multiple entries on the same URL carry complete metadata, emit one
+	// series for each entry under its own server_name and server_url.
 	service.ReportServerInfo([]models.ObaServer{completePrimary, completeSecondary})
-	if got := seriesMatching(WatchdogServerInfo, map[string]string{"server_url": sharedURL}); len(got) != 1 {
-		t.Fatalf("got %d series when two complete entries share URL, want 1", len(got))
+	if got := seriesMatching(WatchdogServerInfo, map[string]string{"server_url": sharedURL}); len(got) != 2 {
+		t.Fatalf("got %d series when two complete entries share URL, want 2", len(got))
 	}
 	if !seriesExists(WatchdogServerInfo, prometheus.Labels(wantPrimary)) {
-		t.Fatal("expected first complete entry to win across shared server_url")
+		t.Fatal("expected primary identity series when two complete entries share server_url")
+	}
+	if !seriesExists(WatchdogServerInfo, prometheus.Labels(wantSecondary)) {
+		t.Fatal("expected secondary identity series when two complete entries share server_url")
 	}
 
 	// If all entries for the URL later drop their identity fields, retire it.

@@ -23,12 +23,12 @@ var (
 )
 
 // WatchdogServerInfo exposes optional configuration-source identity for each
-// monitored server. server_url is the stable join key shared by Watchdog's
-// server metrics; the remaining labels are supplied as opaque metadata.
+// monitored server entry. Both server_name and server_url match oba_api_status;
+// the remaining labels are supplied as opaque metadata.
 var WatchdogServerInfo = tracked(promauto.NewGaugeVec(prometheus.GaugeOpts{
 	Name: "watchdog_server_info",
 	Help: "Configuration-source identity for a monitored server (always 1)",
-}, []string{"server_url", "service_slug", "environment", "organization"}))
+}, []string{"server_name", "server_url", "service_slug", "environment", "organization"}))
 
 var GtfsRtFeedDuplicateID = tracked(promauto.NewGaugeVec(prometheus.GaugeOpts{
 	Name: "gtfs_rt_feed_duplicate_id",
