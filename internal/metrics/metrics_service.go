@@ -315,7 +315,6 @@ func (ms *MetricsService) StaticBundleObserver() func(server models.ObaServer, a
 	return func(server models.ObaServer, agencyID, agencyName string, bundle *models.StaticData) {
 		serverURL := utils.SanitizeServerURL(server.ObaBaseURL)
 		if bundle == nil {
-			DeleteSeriesForAgency(serverURL, agencyID)
 			agencyKey := models.ServerKey(server.ObaBaseURL, agencyID)
 			if ms.VehicleLastSeen != nil {
 				ms.VehicleLastSeen.RemoveAgency(agencyKey)
@@ -323,6 +322,7 @@ func (ms *MetricsService) StaticBundleObserver() func(server models.ObaServer, a
 			if ms.UnmatchedStopTracker != nil {
 				ms.UnmatchedStopTracker.RemoveAgency(agencyKey)
 			}
+			DeleteSeriesForAgency(serverURL, agencyID)
 			reportTrackedAgenciesForServer(server, ms.StaticStore)
 			return
 		}
