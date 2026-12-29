@@ -441,15 +441,24 @@ func trackVehicleTelemetry(server models.ObaServer, agencies []models.ObaServer,
 			case timeDelta > 0:
 				distance := geo.HaversineDistance(prev.Lat, prev.Lon, lat, lon)
 				computedSpeed := distance / timeDelta.Seconds()
-				VehicleSpeedGauge.WithLabelValues(labels...).Set(computedSpeed)
+				if isFiniteFloat(computedSpeed) {
+					VehicleSpeedGauge.WithLabelValues(labels...).Set(computedSpeed)
+					next.ComputedSpeedMps = &computedSpeed
+				} else {
+					VehicleSpeedGauge.DeleteLabelValues(labels...)
+					next.ComputedSpeedMps = nil
+				}
 				VehicleSpeedDiscrepancyRatioGauge.DeleteLabelValues(labels...)
-				next.ComputedSpeedMps = &computedSpeed
 				next.SpeedDiscrepancyRatio = nil
-				if vehicle.Position.Speed != nil && *vehicle.Position.Speed > 0 {
+				if isFiniteFloat(computedSpeed) && vehicle.Position.Speed != nil {
 					reportedSpeed := float64(*vehicle.Position.Speed)
-					ratio := math.Abs(computedSpeed-reportedSpeed) / reportedSpeed
-					VehicleSpeedDiscrepancyRatioGauge.WithLabelValues(labels...).Set(ratio)
-					next.SpeedDiscrepancyRatio = &ratio
+					if isFiniteFloat(reportedSpeed) && reportedSpeed > 0 {
+						ratio := math.Abs(computedSpeed-reportedSpeed) / reportedSpeed
+						if isFiniteFloat(ratio) {
+							VehicleSpeedDiscrepancyRatioGauge.WithLabelValues(labels...).Set(ratio)
+							next.SpeedDiscrepancyRatio = &ratio
+						}
+					}
 				}
 				next.SourceInterval = timeDelta
 				next.SpeedLastComputed = observedAt
@@ -491,6 +500,10 @@ func deleteVehicleSpeedSeries(labels []string) {
 	VehicleSpeedGauge.DeleteLabelValues(labels...)
 	VehicleSpeedDiscrepancyRatioGauge.DeleteLabelValues(labels...)
 	GtfsRtVehicleSpeedLastComputedTimestamp.DeleteLabelValues(labels...)
+}
+
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
 func semanticVehicleHash(vehicle remoteGtfs.Vehicle) string {
