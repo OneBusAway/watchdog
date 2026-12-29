@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	gtfscsv "github.com/OneBusAway/go-gtfs/csv"
+
 	"watchdog.onebusaway.org/internal/models"
 	"watchdog.onebusaway.org/internal/utils"
 )
@@ -834,7 +836,7 @@ func readCSVTable(file *zip.File, name string, materialize bool) (csvTable, erro
 }
 
 func newScheduleCSVReader(body io.Reader) *csv.Reader {
-	reader := csv.NewReader(body)
+	reader := gtfscsv.BOMAwareCSVReader(body)
 	// Rows shorter than the header read as blank cells (see cell), rather
 	// than rejecting the whole feed.
 	reader.FieldsPerRecord = -1
