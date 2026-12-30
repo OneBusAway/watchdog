@@ -8,8 +8,7 @@ import (
 	"testing"
 	"time"
 
-	onebusaway "github.com/OneBusAway/go-sdk"
-	"github.com/OneBusAway/go-sdk/option"
+	"watchdog.onebusaway.org/internal/app"
 )
 
 // TestOBAConnection verifies that the OBA API is reachable and responds with valid
@@ -29,10 +28,7 @@ func TestOBAConnection(t *testing.T) {
 				t.Skipf("Skipping agency %s: missing API key or BaseURL", srv.AgencyID)
 			}
 
-			client := onebusaway.NewClient(
-				option.WithAPIKey(srv.ObaApiKey),
-				option.WithBaseURL(srv.ObaBaseURL),
-			)
+			client := app.NewObaSDKClientCache(nil).For(srv)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
