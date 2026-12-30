@@ -28,9 +28,10 @@ groups:
             (time() - watchdog_collection_last_completed_timestamp_seconds)
             < on() group_left watchdog:collection_freshness_window_seconds
           )
-        for: 5m
+          unless on (server_name, server_url) (oba_api_status == 0)
+        for: 2m
         labels:
-          severity: warning
+          severity: critical
         annotations:
           summary: "No current OBA metrics.json data for {{ $labels.agency_name }} ({{ $labels.agency_id }})"
           description: >-

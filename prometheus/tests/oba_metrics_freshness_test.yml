@@ -62,9 +62,10 @@ tests:
         eval_time: 11m
         exp_alerts: []
 
-  # metrics.json stopped succeeding at 0s while collection keeps completing.
-  # The last values stay on /metrics, but the alerts that read them go quiet
-  # and ObaMetricsStale fires instead.
+  # metrics.json stopped succeeding at 0s while collection keeps completing
+  # and the API ping works. The last values stay on /metrics, but the alerts
+  # that read them go quiet and ObaMetricsStale fires instead: the timestamp
+  # is outside the window from 2m, and the alert fires 2m later.
   - interval: 1m
     input_series:
       - series: 'oba_realtime_trip_match_ratio{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
@@ -75,6 +76,8 @@ tests:
         values: '1000+0x30'
       - series: 'oba_metrics_last_successful_fetch_timestamp_seconds{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
         values: '0+0x30'
+      - series: 'oba_api_status{server_name="s1",server_url="http://s1"}'
+        values: '1+0x30'
       - series: 'watchdog_collection_interval_seconds'
         values: '30+0x30'
       - series: 'watchdog_collection_last_completed_timestamp_seconds'
@@ -90,13 +93,13 @@ tests:
         eval_time: 20m
         exp_alerts: []
       - alertname: ObaMetricsStale
-        eval_time: 5m
+        eval_time: 3m
         exp_alerts: []
       - alertname: ObaMetricsStale
         eval_time: 20m
         exp_alerts:
           - exp_labels:
-              severity: warning
+              severity: critical
               agency_id: A
               agency_name: Agency A
               server_name: s1
@@ -115,6 +118,23 @@ tests:
         values: '30+0x30'
       - series: 'watchdog_collection_last_completed_timestamp_seconds'
         values: '0+0x30'
+    alert_rule_test:
+      - alertname: ObaMetricsStale
+        eval_time: 20m
+        exp_alerts: []
+
+  # The API ping fails, so Watchdog does not request metrics.json. ObaAPIDown
+  # covers that, so ObaMetricsStale stays quiet.
+  - interval: 1m
+    input_series:
+      - series: 'oba_metrics_last_successful_fetch_timestamp_seconds{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0+0x30'
+      - series: 'oba_api_status{server_name="s1",server_url="http://s1"}'
+        values: '0+0x30'
+      - series: 'watchdog_collection_interval_seconds'
+        values: '30+0x30'
+      - series: 'watchdog_collection_last_completed_timestamp_seconds'
+        values: '0+60x30'
     alert_rule_test:
       - alertname: ObaMetricsStale
         eval_time: 20m
