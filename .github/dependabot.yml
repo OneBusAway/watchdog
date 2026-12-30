@@ -1,0 +1,46 @@
+version: 2
+
+updates:
+  # Go module dependencies
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      go-minor-and-patch:
+        update-types:
+          - minor
+          - patch
+
+  # Dockerfiles
+  - package-ecosystem: docker
+    directories:
+      - /
+      - /tools/feedsim
+    schedule:
+      interval: weekly
+    ignore:
+      # Must match go-version in ci.yml, so it is updated by hand.
+      - dependency-name: golang
+        update-types:
+          - version-update:semver-major
+          - version-update:semver-minor
+
+  # Docker Compose images
+  - package-ecosystem: docker-compose
+    directories:
+      - /
+      - /test/e2e
+    schedule:
+      interval: weekly
+    ignore:
+      # A new major can't start on the old version's data volume.
+      - dependency-name: postgres
+        update-types:
+          - version-update:semver-major
+
+  # GitHub Actions
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
