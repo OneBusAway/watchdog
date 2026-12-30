@@ -2,6 +2,7 @@ package app
 
 import (
 	"net/http"
+	"strings"
 	"sync"
 
 	onebusaway "github.com/OneBusAway/go-sdk"
@@ -66,7 +67,7 @@ func (c *ObaSDKClientCache) For(server models.ObaServer) *onebusaway.Client {
 
 	opts := []option.RequestOption{
 		option.WithAPIKey(server.ObaApiKey),
-		option.WithBaseURL(server.ObaBaseURL),
+		option.WithBaseURL(sdkBaseURL(server.ObaBaseURL)),
 		option.WithMaxRetries(0),
 	}
 	if c.client != nil {
@@ -76,4 +77,19 @@ func (c *ObaSDKClientCache) For(server models.ObaServer) *onebusaway.Client {
 	client := onebusaway.NewClient(opts...)
 	c.clients[key] = client
 	return client
+}
+
+// sdkBaseURL returns base with its path ending in a slash. The SDK resolves
+// request paths as relative links, which would otherwise drop the last segment
+// of the base path. Only the SDK gets this form: the configured value is part of
+// the server key and the server_url label.
+func sdkBaseURL(base string) string {
+	end := strings.IndexAny(base, "?#")
+	if end == -1 {
+		end = len(base)
+	}
+	if strings.HasSuffix(base[:end], "/") {
+		return base
+	}
+	return base[:end] + "/" + base[end:]
 }
