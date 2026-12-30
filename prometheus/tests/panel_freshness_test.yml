@@ -903,3 +903,229 @@ tests:
       - expr: *invalid_timestamps
         eval_time: 110s
         exp_samples: []
+
+  # -------------------------------------------------------------------------
+  # Scenario 10: OBA metrics.json panels (4.1-4.3), fresh fetch
+  # A fresh value shows, including a fresh zero.
+  # -------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'oba_realtime_records_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '40+0x10'
+      - series: 'oba_realtime_trips_matched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0+0x10'
+      - series: 'oba_realtime_trips_unmatched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '40+0x10'
+      - series: 'oba_realtime_trip_match_ratio{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0+0x10'
+      - series: 'oba_stops_matched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '90+0x10'
+      - series: 'oba_stops_unmatched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '10+0x10'
+      - series: 'oba_stop_match_ratio{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0.9+0x10'
+      - series: 'oba_scheduled_trips_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '120+0x10'
+      - series: 'gtfs_static_agency_reported_by_oba{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '1+0x10'
+      - series: 'gtfs_static_agency_reported_by_oba{agency_id="B",agency_name="Agency B",server_name="s1",server_url="http://s1"}'
+        values: '0+0x10'
+      - series: 'oba_metrics_last_successful_fetch_timestamp_seconds{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '100+0x10'
+      - series: 'watchdog_collection_interval_seconds'
+        values: '30+0x10'
+      - series: 'watchdog_collection_last_completed_timestamp_seconds'
+        values: '100+0x10'
+    promql_expr_test:
+      - expr: &oba_records '(oba_realtime_records_count{agency_id=~".*",server_url=~".*"} and on (agency_id, agency_name, server_name, server_url) ((time() - oba_metrics_last_successful_fetch_timestamp_seconds{agency_id=~".*",server_url=~".*"}) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))) and on() ((time() - watchdog_collection_last_completed_timestamp_seconds) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))'
+        eval_time: 110s
+        exp_samples:
+          - labels: 'oba_realtime_records_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+            value: 40
+      - expr: &oba_trips_matched '(oba_realtime_trips_matched_count{agency_id=~".*",server_url=~".*"} and on (agency_id, agency_name, server_name, server_url) ((time() - oba_metrics_last_successful_fetch_timestamp_seconds{agency_id=~".*",server_url=~".*"}) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))) and on() ((time() - watchdog_collection_last_completed_timestamp_seconds) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))'
+        eval_time: 110s
+        exp_samples:
+          - labels: 'oba_realtime_trips_matched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+            value: 0
+      - expr: &oba_trips_unmatched '(oba_realtime_trips_unmatched_count{agency_id=~".*",server_url=~".*"} and on (agency_id, agency_name, server_name, server_url) ((time() - oba_metrics_last_successful_fetch_timestamp_seconds{agency_id=~".*",server_url=~".*"}) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))) and on() ((time() - watchdog_collection_last_completed_timestamp_seconds) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))'
+        eval_time: 110s
+        exp_samples:
+          - labels: 'oba_realtime_trips_unmatched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+            value: 40
+      - expr: &oba_trip_match_ratio '(oba_realtime_trip_match_ratio{agency_id=~".*",server_url=~".*"} and on (agency_id, agency_name, server_name, server_url) ((time() - oba_metrics_last_successful_fetch_timestamp_seconds{agency_id=~".*",server_url=~".*"}) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))) and on() ((time() - watchdog_collection_last_completed_timestamp_seconds) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))'
+        eval_time: 110s
+        exp_samples:
+          - labels: 'oba_realtime_trip_match_ratio{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+            value: 0
+      - expr: &oba_stops_matched '(oba_stops_matched_count{agency_id=~".*",server_url=~".*"} and on (agency_id, agency_name, server_name, server_url) ((time() - oba_metrics_last_successful_fetch_timestamp_seconds{agency_id=~".*",server_url=~".*"}) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))) and on() ((time() - watchdog_collection_last_completed_timestamp_seconds) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))'
+        eval_time: 110s
+        exp_samples:
+          - labels: 'oba_stops_matched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+            value: 90
+      - expr: &oba_stops_unmatched '(oba_stops_unmatched_count{agency_id=~".*",server_url=~".*"} and on (agency_id, agency_name, server_name, server_url) ((time() - oba_metrics_last_successful_fetch_timestamp_seconds{agency_id=~".*",server_url=~".*"}) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))) and on() ((time() - watchdog_collection_last_completed_timestamp_seconds) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))'
+        eval_time: 110s
+        exp_samples:
+          - labels: 'oba_stops_unmatched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+            value: 10
+      - expr: &oba_stop_match_ratio '(oba_stop_match_ratio{agency_id=~".*",server_url=~".*"} and on (agency_id, agency_name, server_name, server_url) ((time() - oba_metrics_last_successful_fetch_timestamp_seconds{agency_id=~".*",server_url=~".*"}) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))) and on() ((time() - watchdog_collection_last_completed_timestamp_seconds) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))'
+        eval_time: 110s
+        exp_samples:
+          - labels: 'oba_stop_match_ratio{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+            value: 0.9
+      - expr: &oba_scheduled_trips 'sum(oba_scheduled_trips_count{agency_id=~".*",server_url=~".*"} and on (agency_id, agency_name, server_name, server_url) ((time() - oba_metrics_last_successful_fetch_timestamp_seconds{agency_id=~".*",server_url=~".*"}) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))) and on() ((time() - watchdog_collection_last_completed_timestamp_seconds) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))'
+        eval_time: 110s
+        exp_samples:
+          - labels: '{}'
+            value: 120
+      - expr: &agencies_reported_by_oba 'sum(gtfs_static_agency_reported_by_oba{agency_id=~".*",server_url=~".*"} and on (server_name, server_url) ((time() - max by (server_name, server_url) (oba_metrics_last_successful_fetch_timestamp_seconds{server_url=~".*"})) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))) and on() ((time() - watchdog_collection_last_completed_timestamp_seconds) < on() group_left clamp_max(clamp_min(watchdog_collection_interval_seconds * 3, 60), 300))'
+        eval_time: 110s
+        exp_samples:
+          - labels: '{}'
+            value: 1
+
+  # -------------------------------------------------------------------------
+  # Scenario 10b: Agencies reported by OBA (4.3 B), agency OBA does not list
+  # Only agency B is selected, as with the dashboard filtered to B. B has no
+  # fetch timestamp of its own, so the panel follows the server's newest fetch
+  # and shows B's 0.
+  # -------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'gtfs_static_agency_reported_by_oba{agency_id="B",agency_name="Agency B",server_name="s1",server_url="http://s1"}'
+        values: '0+0x10'
+      - series: 'oba_metrics_last_successful_fetch_timestamp_seconds{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '100+0x10'
+      - series: 'watchdog_collection_interval_seconds'
+        values: '30+0x10'
+      - series: 'watchdog_collection_last_completed_timestamp_seconds'
+        values: '100+0x10'
+    promql_expr_test:
+      - expr: *agencies_reported_by_oba
+        eval_time: 110s
+        exp_samples:
+          - labels: '{}'
+            value: 0
+
+  # -------------------------------------------------------------------------
+  # Scenario 10c: OBA metrics.json panels, stale fetch
+  # metrics.json last succeeded at 100s while collection keeps completing, so
+  # every value is hidden.
+  # -------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'oba_realtime_records_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '40+0x10'
+      - series: 'oba_realtime_trips_matched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0+0x10'
+      - series: 'oba_realtime_trips_unmatched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '40+0x10'
+      - series: 'oba_realtime_trip_match_ratio{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0+0x10'
+      - series: 'oba_stops_matched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '90+0x10'
+      - series: 'oba_stops_unmatched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '10+0x10'
+      - series: 'oba_stop_match_ratio{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0.9+0x10'
+      - series: 'oba_scheduled_trips_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '120+0x10'
+      - series: 'gtfs_static_agency_reported_by_oba{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '1+0x10'
+      - series: 'gtfs_static_agency_reported_by_oba{agency_id="B",agency_name="Agency B",server_name="s1",server_url="http://s1"}'
+        values: '0+0x10'
+      - series: 'oba_metrics_last_successful_fetch_timestamp_seconds{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '100+0x10'
+      - series: 'watchdog_collection_interval_seconds'
+        values: '30+0x10'
+      - series: 'watchdog_collection_last_completed_timestamp_seconds'
+        values: '0+60x10'
+    promql_expr_test:
+      - expr: *oba_records
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_trips_matched
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_trips_unmatched
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_trip_match_ratio
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_stops_matched
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_stops_unmatched
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_stop_match_ratio
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_scheduled_trips
+        eval_time: 240s
+        exp_samples: []
+      - expr: *agencies_reported_by_oba
+        eval_time: 240s
+        exp_samples: []
+
+  # -------------------------------------------------------------------------
+  # Scenario 10d: OBA metrics.json panels, stale collection heartbeat
+  # metrics.json is fresh but collection last completed at 100s, so every
+  # value is hidden.
+  # -------------------------------------------------------------------------
+  - interval: 1m
+    input_series:
+      - series: 'oba_realtime_records_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '40+0x10'
+      - series: 'oba_realtime_trips_matched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0+0x10'
+      - series: 'oba_realtime_trips_unmatched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '40+0x10'
+      - series: 'oba_realtime_trip_match_ratio{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0+0x10'
+      - series: 'oba_stops_matched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '90+0x10'
+      - series: 'oba_stops_unmatched_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '10+0x10'
+      - series: 'oba_stop_match_ratio{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0.9+0x10'
+      - series: 'oba_scheduled_trips_count{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '120+0x10'
+      - series: 'gtfs_static_agency_reported_by_oba{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '1+0x10'
+      - series: 'gtfs_static_agency_reported_by_oba{agency_id="B",agency_name="Agency B",server_name="s1",server_url="http://s1"}'
+        values: '0+0x10'
+      - series: 'oba_metrics_last_successful_fetch_timestamp_seconds{agency_id="A",agency_name="Agency A",server_name="s1",server_url="http://s1"}'
+        values: '0+60x10'
+      - series: 'watchdog_collection_interval_seconds'
+        values: '30+0x10'
+      - series: 'watchdog_collection_last_completed_timestamp_seconds'
+        values: '100+0x10'
+    promql_expr_test:
+      - expr: *oba_records
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_trips_matched
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_trips_unmatched
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_trip_match_ratio
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_stops_matched
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_stops_unmatched
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_stop_match_ratio
+        eval_time: 240s
+        exp_samples: []
+      - expr: *oba_scheduled_trips
+        eval_time: 240s
+        exp_samples: []
+      - expr: *agencies_reported_by_oba
+        eval_time: 240s
+        exp_samples: []
