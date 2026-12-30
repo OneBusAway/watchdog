@@ -772,6 +772,89 @@ func TestFetchAndStoreGTFSRTFeedRedirectsDoNotLeakCredentials(t *testing.T) {
 			t.Fatal("expected an invalid redirect destination to fail the fetch")
 		}
 	})
+
+	t.Run("redirect strips query credentials from Referer", func(t *testing.T) {
+		const querySecret = "RTQUERYSECRET"
+		for _, withHeader := range []bool{false, true} {
+			name := "without_header"
+			hName, hVal := "", ""
+			if withHeader {
+				name = "with_header"
+				hName, hVal = header, secret
+			}
+			t.Run(name, func(t *testing.T) {
+				var gotReferer, gotRawQuery string
+				destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotReferer = r.Referer()
+					gotRawQuery = r.URL.RawQuery
+					_, _ = w.Write(payload)
+				}))
+				defer destination.Close()
+
+				var sourceSawKey bool
+				source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					sourceSawKey = r.URL.Query().Get("api_key") == querySecret
+					http.Redirect(w, r, destination.URL+"/feed.pb", http.StatusFound)
+				}))
+				defer source.Close()
+
+				data, err := fetchFeedThroughRedirect(t, source.URL+"/vehicles.pb?api_key="+querySecret, hName, hVal, source.Client())
+				if err != nil {
+					t.Fatalf("fetch: %v", err)
+				}
+				if data == nil {
+					t.Fatal("redirected fetch published no snapshot")
+				}
+				if !sourceSawKey {
+					t.Fatal("first request did not receive the query secret")
+				}
+				if strings.Contains(gotReferer, querySecret) || strings.Contains(gotReferer, "api_key=") {
+					t.Fatalf("cross-origin Referer %q leaked query credentials", gotReferer)
+				}
+				if strings.Contains(gotRawQuery, querySecret) {
+					t.Fatalf("cross-origin query %q leaked query credentials", gotRawQuery)
+				}
+			})
+		}
+	})
+}
+
+func TestFetchGTFSBundleDataRedirectsDoNotLeakQueryCredentialsInReferer(t *testing.T) {
+	const querySecret = "STATICQUERYSECRET"
+	zipBytes := smallStaticFeed(t)
+
+	var gotReferer, gotRawQuery string
+	destination := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotReferer = r.Referer()
+		gotRawQuery = r.URL.RawQuery
+		w.Header().Set("Content-Type", "application/zip")
+		_, _ = w.Write(zipBytes)
+	}))
+	defer destination.Close()
+
+	var sourceSawKey bool
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sourceSawKey = r.URL.Query().Get("api_key") == querySecret
+		http.Redirect(w, r, destination.URL+"/static.zip", http.StatusFound)
+	}))
+	defer source.Close()
+
+	got, err := fetchGTFSBundleData(context.Background(), source.Client(), source.URL+"/gtfs.zip?api_key="+querySecret, "agency-redirect", 0)
+	if err != nil {
+		t.Fatalf("fetchGTFSBundleData: %v", err)
+	}
+	if len(got) == 0 {
+		t.Fatal("expected static bundle bytes")
+	}
+	if !sourceSawKey {
+		t.Fatal("first request did not receive the query secret")
+	}
+	if strings.Contains(gotReferer, querySecret) || strings.Contains(gotReferer, "api_key=") {
+		t.Fatalf("cross-origin Referer %q leaked query credentials", gotReferer)
+	}
+	if strings.Contains(gotRawQuery, querySecret) {
+		t.Fatalf("cross-origin query %q leaked query credentials", gotRawQuery)
+	}
 }
 
 func TestFetchAndStoreGTFSRTFeedKeepsAgenciesIsolated(t *testing.T) {

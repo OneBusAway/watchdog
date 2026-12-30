@@ -137,7 +137,9 @@ WITH input AS (
 ),
 inserted AS (
     INSERT INTO reported_trip (agency_id, oba_trip_id)
-    SELECT agency_id, oba_trip_id FROM input
+    SELECT agency_id, oba_trip_id
+    FROM input
+    ORDER BY agency_id, oba_trip_id
     ON CONFLICT (agency_id, oba_trip_id) DO NOTHING
     RETURNING reported_trip_id, agency_id, oba_trip_id
 )

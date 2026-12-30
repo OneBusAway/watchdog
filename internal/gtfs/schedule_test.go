@@ -130,6 +130,155 @@ func TestCompileSchedulesAcceptsSingleDigitHourTimes(t *testing.T) {
 	}
 }
 
+func TestCompileSchedulesExactFrequencyKeepsTemplateLeadAndTail(t *testing.T) {
+	files := basicScheduleFiles("UTC", "00:00:00", "00:10:00")
+	files["stop_times.txt"] = "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT,05:50:00,06:00:00,S1,1\nT,06:10:00,06:10:00,S2,2\n"
+	files["frequencies.txt"] = "trip_id,start_time,end_time,headway_secs,exact_times\nT,06:00:00,06:59:59,1800,1\n"
+	server := scheduleServer("A", "https://exact-frequency-lead-tail.zip")
+	snapshots, err := compileSchedules(server, downloadedStaticFeed{url: server.GtfsStaticFeeds[0], data: makeScheduleZip(t, files)})
+	if err != nil {
+		t.Fatalf("compile exact frequency feed: %v", err)
+	}
+	store := NewScheduleStore()
+	store.Replace(server, snapshots)
+	day := func(hour, minute int) time.Time { return time.Date(2026, 9, 7, hour, minute, 0, 0, time.UTC) }
+	for _, tc := range []struct {
+		at     time.Time
+		active bool
+	}{
+		{day(5, 49), false},
+		{day(5, 50), true},
+		{day(6, 5), true},
+		{day(6, 10), true},
+		{day(6, 15), false},
+		{day(6, 20), true},
+		{day(6, 35), true},
+		{day(6, 40), true},
+		{day(6, 45), false},
+		{day(6, 55), false},
+		{day(7, 0), false},
+	} {
+		available, active := store.Evaluate(server.ServerKey(), tc.at)
+		if !available || active != tc.active {
+			t.Errorf("at %s: available=%t active=%t, want active=%t", tc.at, available, active, tc.active)
+		}
+	}
+}
+
+func TestCompileSchedulesExactFrequencyCrossMidnightLeadIn(t *testing.T) {
+	files := basicScheduleFiles("UTC", "00:00:00", "00:10:00")
+	// Tuesday-only service: 2026-09-08 is a Tuesday.
+	files["calendar.txt"] = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\nTUE,0,1,0,0,0,0,0,20260901,20260930\n"
+	files["trips.txt"] = "route_id,service_id,trip_id\nR,TUE,T\n"
+	files["stop_times.txt"] = "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT,05:50:00,06:00:00,S1,1\nT,06:10:00,06:10:00,S2,2\n"
+	files["frequencies.txt"] = "trip_id,start_time,end_time,headway_secs,exact_times\nT,00:05:00,01:00:00,1800,1\n"
+	server := scheduleServer("A", "https://exact-frequency-cross-midnight.zip")
+	snapshots, err := compileSchedules(server, downloadedStaticFeed{url: server.GtfsStaticFeeds[0], data: makeScheduleZip(t, files)})
+	if err != nil {
+		t.Fatalf("compile cross-midnight exact frequency feed: %v", err)
+	}
+	store := NewScheduleStore()
+	store.Replace(server, snapshots)
+	at := func(day, hour, minute, second int) time.Time {
+		return time.Date(2026, 9, day, hour, minute, second, 0, time.UTC)
+	}
+	for _, tc := range []struct {
+		at     time.Time
+		active bool
+	}{
+		{at(6, 23, 58, 0), false}, // Sunday night; Monday does not run.
+		{at(7, 23, 54, 59), false},
+		{at(7, 23, 55, 0), true},  // Monday night lead-in for Tuesday 00:05 departure.
+		{at(7, 23, 59, 59), true}, // Still inside Monday night lead-in.
+		{at(8, 0, 5, 0), true},
+		{at(8, 0, 15, 0), true},
+		{at(8, 0, 15, 1), false}, // Gap between 00:05+10m and 00:35-10m.
+		{at(8, 0, 25, 0), true},  // Lead-in for 00:35 departure.
+		{at(8, 0, 45, 0), true},
+		{at(8, 0, 45, 1), false},
+	} {
+		available, active := store.Evaluate(server.ServerKey(), tc.at)
+		if !available || active != tc.active {
+			t.Errorf("at %s: available=%t active=%t, want active=%t", tc.at, available, active, tc.active)
+		}
+	}
+}
+
+func TestCompileSchedulesExactFrequencyEdgeCases(t *testing.T) {
+	day := func(hour, minute int) time.Time { return time.Date(2026, 9, 7, hour, minute, 0, 0, time.UTC) }
+	for _, tc := range []struct {
+		name      string
+		stopTimes string
+		freq      string
+		checks    []struct {
+			at     time.Time
+			active bool
+		}
+	}{
+		{
+			name:      "overlapping lead and tail stay active continuously",
+			stopTimes: "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT,05:45:00,06:00:00,S1,1\nT,06:20:00,06:20:00,S2,2\n",
+			freq:      "trip_id,start_time,end_time,headway_secs,exact_times\nT,06:00:00,06:59:59,1800,1\n",
+			checks: []struct {
+				at     time.Time
+				active bool
+			}{
+				{day(5, 44), false},
+				{day(5, 45), true},
+				{day(6, 17), true},
+				{day(6, 50), true},
+				{day(6, 51), false},
+			},
+		},
+		{
+			name:      "single departure window ends after first trip arrival",
+			stopTimes: "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT,05:50:00,06:00:00,S1,1\nT,06:10:00,06:10:00,S2,2\n",
+			freq:      "trip_id,start_time,end_time,headway_secs,exact_times\nT,06:00:00,06:20:00,1800,1\n",
+			checks: []struct {
+				at     time.Time
+				active bool
+			}{
+				{day(5, 49), false},
+				{day(5, 50), true},
+				{day(6, 10), true},
+				{day(6, 11), false},
+				{day(6, 25), false},
+			},
+		},
+		{
+			name:      "approximate frequency with lead remains conservatively active",
+			stopTimes: "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT,05:50:00,06:00:00,S1,1\nT,06:10:00,06:10:00,S2,2\n",
+			freq:      "trip_id,start_time,end_time,headway_secs,exact_times\nT,06:00:00,06:59:59,1800,0\n",
+			checks: []struct {
+				at     time.Time
+				active bool
+			}{
+				{day(6, 15), true},
+				{day(6, 45), true},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := basicScheduleFiles("UTC", "00:00:00", "00:10:00")
+			files["stop_times.txt"] = tc.stopTimes
+			files["frequencies.txt"] = tc.freq
+			server := scheduleServer("A", "https://exact-frequency-edge.zip")
+			snapshots, err := compileSchedules(server, downloadedStaticFeed{url: server.GtfsStaticFeeds[0], data: makeScheduleZip(t, files)})
+			if err != nil {
+				t.Fatalf("compile feed: %v", err)
+			}
+			store := NewScheduleStore()
+			store.Replace(server, snapshots)
+			for _, check := range tc.checks {
+				available, active := store.Evaluate(server.ServerKey(), check.at)
+				if !available || active != check.active {
+					t.Errorf("at %s: available=%t active=%t, want active=%t", check.at, available, active, check.active)
+				}
+			}
+		})
+	}
+}
+
 func TestCompileSchedulesApproximateFrequencyIsConservativelyActive(t *testing.T) {
 	files := basicScheduleFiles("UTC", "00:00:00", "00:10:00")
 	files["frequencies.txt"] = "trip_id,start_time,end_time,headway_secs,exact_times\nT,06:00:00,07:00:00,1800,0\n"

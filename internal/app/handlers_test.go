@@ -57,7 +57,7 @@ func TestHealthcheckHandler(t *testing.T) {
 		}
 	})
 
-	t.Run("returns 500 when no servers configured", func(t *testing.T) {
+	t.Run("returns 503 and unavailable when no servers configured", func(t *testing.T) {
 		cfg := config.NewConfig(
 			4000,
 			"testing",
@@ -79,9 +79,9 @@ func TestHealthcheckHandler(t *testing.T) {
 
 		app.healthcheckHandler(rr, request)
 
-		if status := rr.Code; status != http.StatusInternalServerError {
+		if status := rr.Code; status != http.StatusServiceUnavailable {
 			t.Errorf("handler returned wrong status code: got %v want %v",
-				status, http.StatusInternalServerError)
+				status, http.StatusServiceUnavailable)
 		}
 
 		var resp struct {
@@ -102,8 +102,8 @@ func TestHealthcheckHandler(t *testing.T) {
 		if resp.Servers != 0 {
 			t.Errorf("expected servers 0, got %d", resp.Servers)
 		}
-		if resp.Status != "available" {
-			t.Errorf("expected status 'available', got %q", resp.Status)
+		if resp.Status != "unavailable" {
+			t.Errorf("expected status 'unavailable', got %q", resp.Status)
 		}
 		if resp.Environment != "testing" {
 			t.Errorf("expected environment 'testing', got %q", resp.Environment)

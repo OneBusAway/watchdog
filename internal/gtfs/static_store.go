@@ -190,6 +190,21 @@ func (s *StaticStore) ConfiguredServers() []models.ObaServer {
 	return servers
 }
 
+// ConfiguredServer returns the configured entry for serverKey when configuration
+// has been loaded.
+func (s *StaticStore) ConfiguredServer(serverKey string) (models.ObaServer, bool) {
+	if s == nil {
+		return models.ObaServer{}, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if !s.configurationSet {
+		return models.ObaServer{}, false
+	}
+	server, ok := s.configured[serverKey]
+	return server, ok
+}
+
 // ReplaceServerSnapshot publishes one complete static snapshot and retires
 // server-scoped agencies that disappeared from it.
 func (s *StaticStore) ReplaceServerSnapshot(server models.ObaServer, snapshots map[string]*models.StaticData, fetchedAt time.Time) []string {

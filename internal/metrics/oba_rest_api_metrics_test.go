@@ -478,6 +478,53 @@ func TestFetchObaAPIMetrics_LabelsWithConfiguredAgencyID(t *testing.T) {
 	}
 }
 
+func TestFetchObaAPIMetricsRejectsIncompleteAgencyCoverage(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantErr string
+	}{
+		{
+			name:    "missing agencyIDs",
+			body:    `{"code":200,"data":{"entry":{}}}`,
+			wantErr: "missing data.entry.agencyIDs",
+		},
+		{
+			name:    "null agencyIDs",
+			body:    `{"code":200,"data":{"entry":{"agencyIDs":null}}}`,
+			wantErr: "missing data.entry.agencyIDs",
+		},
+		{
+			name:    "non-success application code",
+			body:    `{"code":500,"data":{"entry":{"agencyIDs":[]}}}`,
+			wantErr: "unexpected OBA metrics response code: 500",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := setupObaServer(t, tt.body, http.StatusOK)
+			defer server.Close()
+
+			response, receivedAt, err := fetchObaAPIMetrics(
+				context.Background(), "agency-a", "Agency A", "test-server", server.URL, "key",
+				&http.Client{Timeout: 10 * time.Second}, gtfs.NewStaticStore(),
+				slog.New(slog.NewTextHandler(io.Discard, nil)), NewUnmatchedStopTracker(),
+				nil, time.Time{}, false,
+			)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("fetchObaAPIMetrics() error = %v, want error containing %q", err, tt.wantErr)
+			}
+			if response != nil {
+				t.Fatalf("incomplete response was returned for history recording: %#v", response)
+			}
+			if !receivedAt.IsZero() {
+				t.Fatalf("incomplete response receivedAt = %v, want zero", receivedAt)
+			}
+		})
+	}
+}
+
 func TestFetchObaAPIMetrics_AgencyNotListedInResponse(t *testing.T) {
 	// The server reports per-agency stats keyed by the requested agency, but that
 	// agency is absent from the agencyIDs metadata. fetchObaAPIMetrics must report
@@ -917,5 +964,38 @@ func TestFetchObaAPIMetrics_RedirectDoesNotForwardAPIKey(t *testing.T) {
 	}
 	if strings.Contains(gotRawQuery, apiKey) || strings.Contains(gotRawQuery, "key=") {
 		t.Fatalf("cross-origin URL query %q contains the API key", gotRawQuery)
+	}
+}
+
+func TestFetchObaAPIMetrics_TrimsTrailingSlashFromBaseURL(t *testing.T) {
+	for _, suffix := range []string{"/", "/oba/"} {
+		t.Run(suffix, func(t *testing.T) {
+			var gotPath string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				gotPath = r.URL.Path
+				if strings.Contains(gotPath, "//") {
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				// #nosec G104
+				w.Write([]byte(`{"code":200,"text":"OK","version":2,"currentTime":123,"data":{"entry":{"agencyIDs":["42"]}}}`))
+			}))
+			defer server.Close()
+
+			baseURL := server.URL + suffix
+			logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+			resp, _, err := fetchObaAPIMetrics(context.Background(), "42", "Slash Agency", "test-server", baseURL, "k", server.Client(), gtfs.NewStaticStore(), logger, NewUnmatchedStopTracker(), nil, time.Time{}, false)
+			if err != nil {
+				t.Fatalf("fetch with baseURL %q failed (requested path %q): %v", baseURL, gotPath, err)
+			}
+			if resp == nil {
+				t.Fatalf("expected non-nil response for path %q", gotPath)
+			}
+			wantPath := strings.TrimRight(suffix, "/") + "/api/where/metrics.json"
+			if gotPath != wantPath {
+				t.Fatalf("request path = %q, want %q", gotPath, wantPath)
+			}
+		})
 	}
 }
