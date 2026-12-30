@@ -139,3 +139,53 @@ func TestObaSDKClientCache_RedirectDoesNotForwardAPIKey(t *testing.T) {
 		t.Fatalf("cross-origin URL query %q contains the API key", gotRawQuery)
 	}
 }
+
+// TestObaSDKClientCacheKeepsBaseURLPath checks the path the OBA server receives
+// for both SDK calls Watchdog makes. The SDK resolves request paths as relative
+// links, so a base path without a final slash would lose its last segment.
+func TestObaSDKClientCacheKeepsBaseURLPath(t *testing.T) {
+	var gotPath string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.EscapedPath()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":200,"text":"OK","version":2,"currentTime":123,"data":{"list":[]}}`))
+	}))
+	defer ts.Close()
+
+	tests := []struct {
+		name       string
+		baseSuffix string
+		wantPrefix string
+	}{
+		{"no path", "", ""},
+		{"no path with a slash", "/", ""},
+		{"path without a slash", "/s/baseline", "/s/baseline"},
+		{"path with a slash", "/s/baseline/", "/s/baseline"},
+		{"path without a slash and a query", "/s/baseline?next=/a/", "/s/baseline"},
+		{"escaped path without a slash", "/s/base%2Fline", "/s/base%2Fline"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cache := NewObaSDKClientCache(&http.Client{Timeout: 5 * time.Second})
+			client := cache.For(models.ObaServer{
+				AgencyID:   "42",
+				ObaBaseURL: ts.URL + tt.baseSuffix,
+				ObaApiKey:  "test-key",
+			})
+
+			if _, err := client.CurrentTime.Get(context.Background()); err != nil {
+				t.Fatalf("CurrentTime.Get: %v", err)
+			}
+			if want := tt.wantPrefix + "/api/where/current-time.json"; gotPath != want {
+				t.Errorf("CurrentTime.Get path = %q, want %q", gotPath, want)
+			}
+
+			if _, err := client.VehiclesForAgency.List(context.Background(), "42", onebusaway.VehiclesForAgencyListParams{}); err != nil {
+				t.Fatalf("VehiclesForAgency.List: %v", err)
+			}
+			if want := tt.wantPrefix + "/api/where/vehicles-for-agency/42.json"; gotPath != want {
+				t.Errorf("VehiclesForAgency.List path = %q, want %q", gotPath, want)
+			}
+		})
+	}
+}
