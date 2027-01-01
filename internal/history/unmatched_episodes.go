@@ -556,12 +556,12 @@ func (h *HistoryService) loadOpenEpisodes(ctx context.Context, server models.Oba
 	q := dbgen.New(h.pool)
 	stopRows, err := q.ListOpenUnmatchedStopEpisodesForServer(loadCtx, baseURL)
 	if err != nil {
-		reportWriteFailure(h.logger, unmatchedLoadStep, publicationTags(server), fmt.Errorf("load open unmatched-stop episodes: %w", err))
+		reportWriteFailureUnlessCanceled(ctx, h.logger, unmatchedLoadStep, publicationTags(server), fmt.Errorf("load open unmatched-stop episodes: %w", err))
 		return false
 	}
 	tripRows, err := q.ListOpenUnmatchedTripEpisodesForServer(loadCtx, baseURL)
 	if err != nil {
-		reportWriteFailure(h.logger, unmatchedLoadStep, publicationTags(server), fmt.Errorf("load open unmatched-trip episodes: %w", err))
+		reportWriteFailureUnlessCanceled(ctx, h.logger, unmatchedLoadStep, publicationTags(server), fmt.Errorf("load open unmatched-trip episodes: %w", err))
 		return false
 	}
 	// Replace memory, not merge into it: after a failed write it may hold an
@@ -1574,7 +1574,9 @@ func (h *HistoryService) recordMetadataWithTimeout(ctx context.Context, db txBeg
 			return
 		}
 		end := min(start+unmatchedMetadataBatchSize, len(pending))
-		if !h.writeMetadataBatch(batchCtx, db, server, versionID, pending[start:end]) {
+		if err := h.writeMetadataBatch(batchCtx, db, server, versionID, pending[start:end]); err != nil {
+			// ctx, not batchCtx: running out of overallTimeout is a failure.
+			reportWriteFailureUnlessCanceled(ctx, h.logger, unmatchedMetadataStep, publicationTags(server), err)
 			return
 		}
 	}
@@ -1611,11 +1613,11 @@ func (h *HistoryService) prepareMetadataForVersion(server models.ObaServer, vers
 	return pending
 }
 
-func (h *HistoryService) writeMetadataBatch(ctx context.Context, db txBeginner, server models.ObaServer, versionID int64, batch []pendingMetadata) bool {
+func (h *HistoryService) writeMetadataBatch(ctx context.Context, db txBeginner, server models.ObaServer, versionID int64, batch []pendingMetadata) error {
 	batchCtx, cancel := context.WithTimeout(ctx, writeTimeout)
 	defer cancel()
 
-	return write(batchCtx, db, h.logger, unmatchedMetadataStep, publicationTags(server), func(q *dbgen.Queries) error {
+	return runInTx(batchCtx, db, func(q *dbgen.Queries) error {
 		schemeEnsured := false
 		for _, item := range batch {
 			var err error
