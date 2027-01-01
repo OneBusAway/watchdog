@@ -31,7 +31,7 @@ The investigation API is meant to let an observer reconstruct an incident in a f
 | `1–3` | One request per distinct target, usually one to three. For example, 600 episodes opened by two polls need two requests, one per poll |
 | `pages` | The pages needed to read a whole list. Lists return at most 200 items per page, so 600 episodes take 3 pages |
 | `pages + 2` | A whole list plus two more requests |
-| `one per identifier` | Grows with the number of stops, trips, vehicles, endpoints or agencies. This fails [B2](#b2-no-question-costs-one-request-per-item) |
+| `one per identifier` | Grows with the number of stops, trips, vehicles, vehicle-position URLs or agencies. This fails [B2](#b2-no-question-costs-one-request-per-item) |
 | `not possible` | No request answers it today |
 
 ---
@@ -138,7 +138,7 @@ Within budget.
 
 | Question | Request today | Cost | Gap |
 |---|---|---|---|
-| Which vehicles were stale? | [`GET /v1/vehicle-anomaly-episodes`](#vehicle-anomaly-episode-list) with `anomaly_type=stale_source_timestamp`, `endpoint_id` | pages | |
+| Which vehicles were stale? | [`GET /v1/vehicle-anomaly-episodes`](#vehicle-anomaly-episode-list) with `anomaly_type=stale_source_timestamp`, `vehicle_position_url_id` | pages | |
 | Did they all go stale at the same poll (the feed froze)? | Page through everything and group `opening_response` on the client | pages | [K2](#k2-counts-and-splits-without-paging) |
 | Full snapshot or differential? | Follow `opening_response` per distinct response (not includable on [`GET /v1/vehicle-anomaly-episodes`](#vehicle-anomaly-episode-list)) | 1–3 | [K1](#k1-related-records-in-the-same-response) |
 | A few vehicles or the whole fleet? | Fleet size is not stored; only anomalies are | not possible | [K5](#k5-data-that-is-not-stored) |
@@ -163,8 +163,8 @@ Within budget.
 
 | Question | Request today | Cost | Gap |
 |---|---|---|---|
-| URLs the server has used | [`GET /v1/servers/{server_id}/vehicle-position-endpoints`](#feed-urls-a-server-has-used) | 1 | |
-| Episodes per URL | [`GET /v1/vehicle-anomaly-episodes`](#vehicle-anomaly-episode-list) once per endpoint | one per endpoint | [K2](#k2-counts-and-splits-without-paging) |
+| URLs the server has used | [`GET /v1/servers/{server_id}/vehicle-position-urls`](#feed-urls-a-server-has-used) | 1 | |
+| Episodes per URL | [`GET /v1/vehicle-anomaly-episodes`](#vehicle-anomaly-episode-list) once per URL | one per URL | [K2](#k2-counts-and-splits-without-paging) |
 
 ### UC-12: How a vehicle anomaly ended
 
@@ -316,14 +316,14 @@ Keying by URL rather than by type and ID (as JSON:API does) keeps the existing r
 
 Replaces the hand-written per-endpoint include lists in Section 4.
 
-- **Every to-one link can be included**, on single resources and on collections. Examples: `reported_stop`, `agency`, `server`, `opening_response`, `closing_response`, `vehicle`, `endpoint`, `rule_version`, `gtfs_static_version`, `bounding_box_version`, `episode`.
+- **Every to-one link can be included**, on single resources and on collections. Examples: `reported_stop`, `agency`, `server`, `opening_response`, `closing_response`, `vehicle`, `vehicle_position_url`, `rule_version`, `gtfs_static_version`, `bounding_box_version`, `episode`.
 - **A to-many link can be included when its target collection is unpaginated.** Those collections are bounded by one parent ([D22](investigation-api.md#6-implementation-decisions)): `static_contexts` ([`GET /v1/unmatched-stop-episodes/{episode_id}/static-contexts`](#static-context-for-a-stop-episode), [`GET /v1/unmatched-trip-episodes/{episode_id}/static-contexts`](#static-context-for-a-trip-episode)) and `evidence` ([`GET /v1/vehicle-anomaly-episodes/{episode_id}/evidence`](#evidence-for-a-vehicle-episode)). This holds on collections as well.
 - `self` and `next` can never be included.
 - Includes stay one level deep. A name that is not an includable link of the resource returns `400`, as today.
 
 A new link becomes includable when it is added, so no allow-list needs editing for a new use case.
 
-Two things follow automatically. [`GET /v1/unmatched-stop-episodes/{episode_id}/static-contexts`](#static-context-for-a-stop-episode) and [`GET /v1/unmatched-trip-episodes/{episode_id}/static-contexts`](#static-context-for-a-trip-episode) items can include `gtfs_static_version`, which fixes [UC-04](#uc-04-static-gtfs-status-of-an-unmatched-identifier). [`GET /v1/unmatched-stop-episodes`](#unmatched-stop-episode-list), [`GET /v1/unmatched-trip-episodes`](#unmatched-trip-episode-list) and [`GET /v1/vehicle-anomaly-episodes`](#vehicle-anomaly-episode-list) can include `opening_response`, `closing_response` and `endpoint`, which fixes [UC-01](#uc-01-unmatched-trips-during-degraded-trip-matching), [UC-02](#uc-02-reconstruct-unmatched-stops-after-an-alert-cleared) and [UC-08](#uc-08-feed-wide-freshness-degradation).
+Two things follow automatically. [`GET /v1/unmatched-stop-episodes/{episode_id}/static-contexts`](#static-context-for-a-stop-episode) and [`GET /v1/unmatched-trip-episodes/{episode_id}/static-contexts`](#static-context-for-a-trip-episode) items can include `gtfs_static_version`, which fixes [UC-04](#uc-04-static-gtfs-status-of-an-unmatched-identifier). [`GET /v1/unmatched-stop-episodes`](#unmatched-stop-episode-list), [`GET /v1/unmatched-trip-episodes`](#unmatched-trip-episode-list) and [`GET /v1/vehicle-anomaly-episodes`](#vehicle-anomaly-episode-list) can include `opening_response`, `closing_response` and `vehicle_position_url`, which fixes [UC-01](#uc-01-unmatched-trips-during-degraded-trip-matching), [UC-02](#uc-02-reconstruct-unmatched-stops-after-an-alert-cleared) and [UC-08](#uc-08-feed-wide-freshness-degradation).
 
 ### R3. Grouped counts on `GET /v1/episode-counts`
 
@@ -337,7 +337,7 @@ Each group has the same counts as today (`opened`, `closed` by reason, `open_at_
 | Dimension | Episode types | Value comes from |
 |---|---|---|
 | `agency` | all | The episode's agency. For vehicle episodes, the opening evidence's agency, with a `null` group for unattributed vehicles |
-| `endpoint` | vehicle | The vehicle's feed URL |
+| `vehicle_position_url` | vehicle | The vehicle's feed URL |
 | `opening_response` | all | The poll that opened the episode (for unmatched episodes, the server-wide `response_id`, not the per-agency row) |
 | `closing_response` | all | The poll that closed it |
 | `static_found` | unmatched | The episode's latest static context |
@@ -457,10 +457,10 @@ Request counts in the typical case, excluding resolving the server and agency on
 | [UC-05](#uc-05-geographic-concentrations-of-unmatched-stops) | not possible | 2 | [`GET /v1/unmatched-stop-clusters`](#unmatched-stop-clusters), then a cluster's `links.episodes` | |
 | [UC-06](#uc-06-vehicle-with-an-outdated-position-or-not-shown) | 3 | 3 | Unchanged | |
 | [UC-07](#uc-07-implausible-vehicle-positions) | pages + pages + 2 | 1 + pages + 2 | `group_by=position_validation_reason`, list, [`GET /v1/bounding-box-versions/{bounding_box_version_id}`](#one-bounding-box-version) | |
-| [UC-08](#uc-08-feed-wide-freshness-degradation) | pages + pages + 3 | 2 + pages | `group_by=opening_response`, list with `include=endpoint,opening_response` | Fleet size (Prometheus) |
+| [UC-08](#uc-08-feed-wide-freshness-degradation) | pages + pages + 3 | 2 + pages | `group_by=opening_response`, list with `include=vehicle_position_url,opening_response` | Fleet size (Prometheus) |
 | [UC-09](#uc-09-effect-of-a-detection-rule-change) | 3 | 2 | [`GET /v1/vehicle-anomaly-types/{anomaly_code}/rule-versions`](#rule-history-for-an-anomaly-type), `group_by=rule_version` | |
 | [UC-10](#uc-10-periodic-data-quality-review) | 1 + one per identifier | 2 | [`GET /v1/episode-counts`](#episode-counts), `group_by=entity` | |
-| [UC-11](#uc-11-incidents-across-a-feed-url-change) | 1 + one per endpoint | 1 | `group_by=endpoint` | |
+| [UC-11](#uc-11-incidents-across-a-feed-url-change) | 1 + one per URL | 1 | `group_by=vehicle_position_url` | |
 | [UC-12](#uc-12-how-a-vehicle-anomaly-ended) | 1 | 1 | Unchanged | |
 | [UC-13](#uc-13-effect-of-a-corrective-action) | 3 + one per identifier | 3 | [`GET /v1/gtfs-static-versions`](#static-gtfs-version-list), open list, list with `opened_from` and `recurrence=has_previous_episode` | Proof that the fix caused the closures (as today) |
 | [UC-14](#uc-14-incident-timeline) | 7 + many | 6 | Three lists, [`GET /v1/gtfs-static-versions`](#static-gtfs-version-list), [`GET /v1/vehicle-anomaly-types/{anomaly_code}/rule-versions`](#rule-history-for-an-anomaly-type) per type, `group_by=opened_hour` | |
@@ -510,7 +510,7 @@ Every request named in this review, in API order. The last column opens the endp
 
 ### Feed URLs a server has used
 
-`GET /v1/servers/{server_id}/vehicle-position-endpoints`: Feed URLs a server has used. [API design §4.2](investigation-api.md#42-servers-agencies-and-feeds).
+`GET /v1/servers/{server_id}/vehicle-position-urls`: Feed URLs a server has used. [API design §4.2](investigation-api.md#42-servers-agencies-and-feeds).
 
 ### Reported stop lookup
 

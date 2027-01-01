@@ -117,10 +117,10 @@ func serverRepresentation(row dbgen.OnebusawayServer, configured map[string]bool
 		CreatedAt:         newAPITime(row.CreatedAt),
 		Configured:        configured[row.NormalizedBaseUrl],
 		Links: links{
-			"self":                       self,
-			"agencies":                   self + "/agencies",
-			"vehicle_position_endpoints": self + "/vehicle-position-endpoints",
-			"gtfs_static_versions":       linkWithQuery("/v1/gtfs-static-versions", url.Values{"server_id": {id}}),
+			"self":                  self,
+			"agencies":              self + "/agencies",
+			"vehicle_position_urls": self + "/vehicle-position-urls",
+			"gtfs_static_versions":  linkWithQuery("/v1/gtfs-static-versions", url.Values{"server_id": {id}}),
 		},
 	}
 }

@@ -84,23 +84,23 @@ steps:
           body:
             - {path: vehicle_id, equals: V1}
         save:
-          endpoint: links.endpoint
+          position_url: links.vehicle_position_url
       - name: vehicle lookup by server
         get: /v1/vehicles?vehicle_id=V1&server_id={server_id}
         expect:
           body:
             - {path: items, count: 1}
-      - name: the server's vehicle-position endpoint
-        get: /v1/servers/{server_id}/vehicle-position-endpoints
+      - name: the server's vehicle-position URL
+        get: /v1/servers/{server_id}/vehicle-position-urls
         expect:
           body:
             - {path: items, count: 1}
-            - {path: items.0.links.self, equals: "{endpoint}"}
-      - name: vehicle-position endpoint detail
-        get: "{endpoint}"
+            - {path: items.0.links.self, equals: "{position_url}"}
+      - name: vehicle-position URL detail
+        get: "{position_url}"
         expect:
           body:
-            - {path: links.self, equals: "{endpoint}"}
+            - {path: links.self, equals: "{position_url}"}
       - name: the vehicle's episodes
         get: "{vehicle}/anomaly-episodes"
         expect:
@@ -177,3 +177,14 @@ steps:
             - {path: "items[episode_type=stopped_out_of_bounds].open_at_to", equals: 0}
             - {path: "items[episode_type=invalid_timestamp].opened", equals: 1}
             - {path: "items[episode_type=invalid_timestamp].closed.timestamp_valid_again", equals: 1}
+      - name: episode counts grouped by vehicle-position URL
+        get: /v1/episode-counts?server_id={server_id}&from={case_start}&to={hour_ahead}&episode_type=invalid_coordinate&group_by=vehicle_position_url
+        expect:
+          body:
+            - {path: items, count: 1}
+            - {path: items.0.value, not_null: true}
+            - {path: items.0.links.vehicle_position_url, equals: "{position_url}"}
+      - name: the old parameter name is rejected
+        get: /v1/vehicle-anomaly-episodes?endpoint_id=1
+        expect:
+          status: 400

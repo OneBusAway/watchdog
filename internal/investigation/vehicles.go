@@ -14,13 +14,13 @@ import (
 // vehicleIncludable uses the kind whose loader the vehicle-position-endpoint
 // detail endpoint (E07) registers.
 var vehicleIncludable = map[string]resourceKind{
-	"endpoint": kindEndpoint,
+	"vehicle_position_url": kindEndpoint,
 }
 
 // vehicle is the representation of one vehicle identity (E21, E22).
 type vehicle struct {
 	VehicleEntityID int64  `json:"vehicle_entity_id"`
-	EndpointID      int64  `json:"endpoint_id"`
+	EndpointID      int64  `json:"vehicle_position_url_id"`
 	VehicleID       string `json:"vehicle_id"`
 	Links           links  `json:"links"`
 }
@@ -46,10 +46,10 @@ func vehicleLinks(row dbgen.VehicleEntity) itemLinks {
 	self := "/v1/vehicles/" + strconv.FormatInt(row.VehicleEntityID, 10)
 	return itemLinks{
 		"self": {URL: self},
-		"endpoint": {
+		"vehicle_position_url": {
 			Kind: kindEndpoint,
 			ID:   row.EndpointID,
-			URL:  "/v1/vehicle-position-endpoints/" + strconv.FormatInt(row.EndpointID, 10),
+			URL:  "/v1/vehicle-position-urls/" + strconv.FormatInt(row.EndpointID, 10),
 		},
 		"anomaly_episodes": {URL: self + "/anomaly-episodes"},
 	}
@@ -85,9 +85,9 @@ func vehicleItems(rows []dbgen.VehicleEntity) ([]vehicle, []itemLinks) {
 // Not paginated.
 func (s *InvestigationService) listVehicles(w http.ResponseWriter, r *http.Request, _ httprouter.Params) {
 	var bad invalidParams
-	values := parseQuery(r, &bad, "vehicle_id", "endpoint_id", "server_id", "include")
+	values := parseQuery(r, &bad, "vehicle_id", "vehicle_position_url_id", "server_id", "include")
 	params := dbgen.ListVehiclesParams{
-		EndpointID: paramID(values, "endpoint_id", &bad),
+		EndpointID: paramID(values, "vehicle_position_url_id", &bad),
 		ServerID:   paramID(values, "server_id", &bad),
 	}
 	if vehicleID := paramString(values, "vehicle_id", &bad); vehicleID != nil {
@@ -95,9 +95,9 @@ func (s *InvestigationService) listVehicles(w http.ResponseWriter, r *http.Reque
 	} else if !values.Has("vehicle_id") {
 		bad.add("vehicle_id", "is required")
 	}
-	if values.Has("endpoint_id") == values.Has("server_id") {
-		const reason = "exactly one of endpoint_id and server_id is required"
-		bad.add("endpoint_id", reason)
+	if values.Has("vehicle_position_url_id") == values.Has("server_id") {
+		const reason = "exactly one of vehicle_position_url_id and server_id is required"
+		bad.add("vehicle_position_url_id", reason)
 		bad.add("server_id", reason)
 	}
 	inc := s.parseInclude(values, vehicleIncludable, &bad)

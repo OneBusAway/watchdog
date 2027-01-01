@@ -37,7 +37,7 @@ var allowedEpisodeTypes = []string{
 
 var allowedGroupBys = []string{
 	"agency",
-	"endpoint",
+	"vehicle_position_url",
 	"opening_response",
 	"closing_response",
 	"static_found",
@@ -81,8 +81,8 @@ func includableForGroupBy(groupBy *string, episodeType *string) map[string]resou
 	switch *groupBy {
 	case "agency":
 		return map[string]resourceKind{"agency": kindAgency}
-	case "endpoint":
-		return map[string]resourceKind{"endpoint": kindEndpoint}
+	case "vehicle_position_url":
+		return map[string]resourceKind{"vehicle_position_url": kindEndpoint}
 	case "opening_response":
 		if episodeType != nil && (*episodeType == episodeTypeUnmatchedStop || *episodeType == episodeTypeUnmatchedTrip) {
 			return map[string]resourceKind{"opening_response": kindOBAMetricsResponse}
@@ -162,7 +162,7 @@ func isVehicleType(t string) bool {
 // validateDimensionType checks whether groupBy is compatible with episodeType.
 func validateDimensionType(groupBy string, episodeType *string, bad *invalidParams) {
 	switch groupBy {
-	case "endpoint", "rule_version", "attribution_reason", "expected_schedule_state":
+	case "vehicle_position_url", "rule_version", "attribution_reason", "expected_schedule_state":
 		if episodeType == nil {
 			bad.add("group_by", "requires episode_type")
 			return
@@ -348,7 +348,7 @@ func parseGroupKey(dimension string, key *string) (parsedGroupKey, error) {
 	}
 	str := *key
 	switch dimension {
-	case "agency", "endpoint", "opening_response", "closing_response", "gtfs_static_version", "rule_version", "bounding_box_version":
+	case "agency", "vehicle_position_url", "opening_response", "closing_response", "gtfs_static_version", "rule_version", "bounding_box_version":
 		id, err := strconv.ParseInt(str, 10, 64)
 		if err != nil {
 			return parsedGroupKey{}, err
@@ -540,8 +540,8 @@ func buildEpisodesLink(
 		} else {
 			vals.Set("agency_id", strconv.FormatInt(parsed.value.(int64), 10))
 		}
-	case "endpoint":
-		vals.Set("endpoint_id", strconv.FormatInt(parsed.value.(int64), 10))
+	case "vehicle_position_url":
+		vals.Set("vehicle_position_url_id", strconv.FormatInt(parsed.value.(int64), 10))
 	case "opening_response":
 		vals.Set("opening_response_id", strconv.FormatInt(parsed.value.(int64), 10))
 	case "closing_response":
@@ -612,7 +612,7 @@ func buildEpisodesLink(
 			vals.Set("trip_id", *parsed.hasTripID)
 		}
 		if parsed.internalEndpointID != nil {
-			vals.Set("endpoint_id", strconv.FormatInt(*parsed.internalEndpointID, 10))
+			vals.Set("vehicle_position_url_id", strconv.FormatInt(*parsed.internalEndpointID, 10))
 		}
 		if parsed.hasVehicleID != nil {
 			vals.Set("vehicle_id", *parsed.hasVehicleID)
@@ -643,12 +643,12 @@ func buildResourceLink(dimension string, epType string, parsed parsedGroupKey) (
 			ID:   id,
 			URL:  "/v1/agencies/" + strconv.FormatInt(id, 10),
 		}
-	case "endpoint":
+	case "vehicle_position_url":
 		id := parsed.value.(int64)
-		return "endpoint", &related{
+		return "vehicle_position_url", &related{
 			Kind: kindEndpoint,
 			ID:   id,
-			URL:  "/v1/vehicle-position-endpoints/" + strconv.FormatInt(id, 10),
+			URL:  "/v1/vehicle-position-urls/" + strconv.FormatInt(id, 10),
 		}
 	case "opening_response":
 		id := parsed.value.(int64)
@@ -889,7 +889,7 @@ func (s *InvestigationService) getEpisodeCounts(w http.ResponseWriter, r *http.R
 
 		// 1. Unmatched stops
 		if episodeType == nil || *episodeType == episodeTypeUnmatchedStop {
-			if *groupBy != "endpoint" && *groupBy != "rule_version" && *groupBy != "bounding_box_version" &&
+			if *groupBy != "vehicle_position_url" && *groupBy != "rule_version" && *groupBy != "bounding_box_version" &&
 				*groupBy != "position_validation_reason" && *groupBy != "attribution_reason" &&
 				*groupBy != "expected_schedule_state" && *groupBy != "route_id" {
 				rows, err := q.CountUnmatchedStopEpisodesGrouped(ctx, dbgen.CountUnmatchedStopEpisodesGroupedParams{
@@ -916,7 +916,7 @@ func (s *InvestigationService) getEpisodeCounts(w http.ResponseWriter, r *http.R
 
 		// 2. Unmatched trips
 		if episodeType == nil || *episodeType == episodeTypeUnmatchedTrip {
-			if *groupBy != "endpoint" && *groupBy != "rule_version" && *groupBy != "bounding_box_version" &&
+			if *groupBy != "vehicle_position_url" && *groupBy != "rule_version" && *groupBy != "bounding_box_version" &&
 				*groupBy != "position_validation_reason" && *groupBy != "attribution_reason" &&
 				*groupBy != "expected_schedule_state" && *groupBy != "cluster" {
 				rows, err := q.CountUnmatchedTripEpisodesGrouped(ctx, dbgen.CountUnmatchedTripEpisodesGroupedParams{

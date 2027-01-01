@@ -486,7 +486,7 @@ WITH filtered AS (
         e.anomaly_code,
         CASE $1::text
             WHEN 'agency' THEN e.agency_id::text
-            WHEN 'endpoint' THEN e.endpoint_id::text
+            WHEN 'vehicle_position_url' THEN e.endpoint_id::text
             WHEN 'opening_response' THEN e.opening_response_id::text
             WHEN 'closing_response' THEN e.closing_response_id::text
             WHEN 'gtfs_static_version' THEN e.gtfs_static_version_id::text
