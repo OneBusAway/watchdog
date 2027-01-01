@@ -131,6 +131,10 @@ Static primary-ID collisions use `stage="parse"` and `reason="duplicate_id"`. Th
   oba_tracked_agencies_count < 1
 ```
 
+**Grafana view for agency consistency.** Use an instant table filtered by `server_url`, with one row per `server_name` and `agency_id` from `oba_tracked_agencies_info`. Show the agency name for identification. Keep the agency filter off this panel so a missing agency cannot disappear from the comparison.
+
+For a complete comparison, join the static and agencies-with-coverage inventories by server and agency ID using a full outer join. Label rows as present in both, static only, or coverage only. A stat showing two equal totals would hide a replacement of agency A with agency B. Until coverage membership is available as a series, label the table **Static inventory** and compare it manually with the coverage response. Show unavailable sources as unknown and check refresh health before investigating differences.
+
 ---
 ## 4. Vehicle & GTFS-RT Data Quality
 
