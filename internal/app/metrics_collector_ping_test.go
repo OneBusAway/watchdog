@@ -106,6 +106,39 @@ func TestServerScopePingsOncePerCycle(t *testing.T) {
 	}
 }
 
+// The ping needs no static data, so a server whose static feed never loaded
+// still reports whether its API is up. Everything else waits for the feed.
+func TestServerScopePingsWithoutStaticAgencies(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pingStatus int32
+		want       float64
+	}{
+		"API up":   {http.StatusOK, 1},
+		"API down": {http.StatusServiceUnavailable, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stub := newPingCountingStub(t)
+			stub.pingStatus.Store(tc.pingStatus)
+			app := newTestApplication(t)
+			server, scope := serverScopeFixture(t, app, stub.URL)
+			scope.StaticAgencies = nil
+
+			app.collectForServerScope(context.Background(), context.Background(), server, scope)
+
+			labels := map[string]string{"server_name": server.ServerName, "server_url": stub.URL}
+			if got, ok := gatherSeries(t, "oba_api_status", labels); !ok || got != tc.want {
+				t.Errorf("oba_api_status = %v (present: %v), want %v", got, ok, tc.want)
+			}
+			if got := stub.pings.Load(); got != 1 {
+				t.Errorf("pings = %d, want 1", got)
+			}
+			if got := stub.vehicles.Load() + stub.rtFetches.Load(); got != 0 {
+				t.Errorf("vehicle and RT requests = %d, want 0", got)
+			}
+		})
+	}
+}
+
 // A backoff left under one agency's key must not skip that agency: server mode
 // is gated only by the agency-less key.
 func TestServerScopeIgnoresAgencyKeyBackoff(t *testing.T) {

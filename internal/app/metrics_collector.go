@@ -296,11 +296,6 @@ func (app *Application) collectForServerScope(ctx, campaignCtx context.Context, 
 	// series of an agency that another entry now collects.
 	retireSeparateAgencySeries(server, scope.SeparateAgencies)
 
-	if len(scope.StaticAgencies) == 0 {
-		app.Logger.Info("Server-scope entry has no static agencies yet; skipping tick", "server_name", server.ServerName)
-		return
-	}
-
 	// Observe all static agencies before the API availability gate, and use
 	// the same decisions throughout the tick even if metadata changes.
 	now := app.BundleExpiry.now().UTC()
@@ -343,6 +338,13 @@ func (app *Application) collectForServerScope(ctx, campaignCtx context.Context, 
 		return
 	}
 	app.ConfigService.BackoffStore.ResetBackoff(server.ServerKey())
+
+	// Everything below needs the agencies of the static feed. The ping above does
+	// not, so a server whose feed cannot be loaded still reports its API status.
+	if len(scope.StaticAgencies) == 0 {
+		app.Logger.Info("Server-scope entry has no static agencies yet; skipping the rest of the tick", "server_name", server.ServerName)
+		return
+	}
 
 	// Probe /metrics.json for OBA's loaded static agency set.
 	reportedAgencies, prefetchedMetrics, prefetchedAt, err := app.probeReportedAgencies(ctx, server)
