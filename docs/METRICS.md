@@ -233,6 +233,10 @@ Static primary-ID collisions use `stage="parse"` and `reason="duplicate_id"`. Th
 - **Spec reference:**
     - [GTFS-RT VehiclePositions](https://gtfs.org/documentation/realtime/reference/#message-vehicleposition) requires timely updates but does not mandate exact intervals.
     - Position data must use [WGS-84 coordinates](https://gtfs.org/documentation/realtime/reference/#message-position).
+**Grafana view for vehicle counts.** Plot `oba_agency_active_vehicles_count` and `realtime_vehicle_positions_count_gtfs_rt` as two unstacked lines on the same vehicle-count axis. Filter by `server_url` and `agency_id`, and keep different `server_name` values separate. Label each line by source and leave gaps for missing samples. A zero is a reported count.
+
+A time series shows whether one source catches up on the next collection or a gap persists across refreshes. A single match indicator loses both the direction and the duration of a gap. Check collection health and unattributed vehicles before interpreting a sustained difference. Equal totals alone cannot establish that the same vehicles were observed.
+
 ---
 ## 5. OBA REST API Metrics
 
