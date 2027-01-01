@@ -308,11 +308,10 @@ func trackVehicleTelemetry(server models.ObaServer, agencies []models.ObaServer,
 
 	if len(realtimeData.Vehicles) == 0 {
 		cleanupFullDatasetVehicles(server, agencies, vehicleLastSeen, realtimeData, nil)
-		// Nothing is reporting right now. Say so immediately rather than
-		// coasting on last-seen entries, which ClearRoutine will not expire
-		// for another hour; nothing in an empty feed can be unattributed
-		// either, so that gauge zeroes with it.
-		emitTickSummary(server, agencies, vehicleLastSeen, routeAgencyIndex, tickSummary{feedEmpty: true}, serverURL)
+		// Empty differential updates leave previously tracked vehicles in
+		// place. Full feeds were reconciled above. Without feed metadata,
+		// preserve the legacy empty-snapshot behavior.
+		emitTickSummary(server, agencies, vehicleLastSeen, routeAgencyIndex, tickSummary{feedEmpty: len(realtimeData.Feeds) == 0}, serverURL)
 		return nil
 	}
 

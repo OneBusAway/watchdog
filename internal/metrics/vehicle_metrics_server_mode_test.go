@@ -302,6 +302,48 @@ func TestTrackVehicleTelemetryAgencyModeUsesFilteredSnapshot(t *testing.T) {
 	}
 }
 
+func TestTrackedVehiclesAfterEmptyUpdate(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		feeds []models.RealtimeFeed
+		want  float64
+	}{
+		{"differential", []models.RealtimeFeed{{FeedID: "0"}}, 1},
+		{"full", []models.RealtimeFeed{{FeedID: "0", FullDataset: true}}, 0},
+		{"other feed full", []models.RealtimeFeed{{FeedID: "0"}, {FeedID: "1", FullDataset: true}}, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const baseURL = "https://emptydelta.example.com"
+			server, agencies, store, index := serverModeFixture(t, baseURL)
+			lastSeen := NewVehicleLastSeen()
+
+			if err := trackVehicleTelemetry(server, agencies, lastSeen, store, index); err != nil {
+				t.Fatalf("first pass: %v", err)
+			}
+
+			store.Set(server.ServerKey(), &models.RealtimeData{Feeds: tt.feeds})
+			if err := trackVehicleTelemetry(server, agencies, lastSeen, store, index); err != nil {
+				t.Fatalf("second pass: %v", err)
+			}
+
+			for _, agency := range agencies {
+				got, err := getMetricValue(TrackedVehiclesGauge, map[string]string{
+					"agency_id":   agency.AgencyID,
+					"agency_name": agency.AgencyName,
+					"server_name": agency.ServerName,
+					"server_url":  baseURL,
+				})
+				if err != nil {
+					t.Fatalf("read gauge for %s: %v", agency.AgencyID, err)
+				}
+				if got != tt.want {
+					t.Fatalf("expected %s to report %v tracked vehicles, got %v", agency.AgencyID, tt.want, got)
+				}
+			}
+		})
+	}
+}
+
 // TestTrackVehicleTelemetryZeroesTrackedVehiclesOnEmptyFeed pins a sharp
 // signal: when the feed reports nothing at all, the tracked gauge drops to 0
 // immediately rather than coasting on last-seen entries that ClearRoutine will
