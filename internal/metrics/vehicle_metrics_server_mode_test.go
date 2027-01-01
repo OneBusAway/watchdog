@@ -1081,3 +1081,26 @@ func TestRetireServerDataQualityCatchAll(t *testing.T) {
 		t.Errorf("other server's catch-all series was deleted by RetireServerDataQualityCatchAll")
 	}
 }
+
+func TestSemanticVehicleHashTracksChangesBeyondTimestamp(t *testing.T) {
+	now := time.Now().UTC()
+	later := now.Add(time.Minute)
+	lat, lon := float32(47.61), float32(-122.30)
+	report := remoteGtfs.Vehicle{
+		Timestamp: &now,
+		Position:  &remoteGtfs.Position{Latitude: &lat, Longitude: &lon},
+	}
+	original := semanticVehicleHash(report)
+	report.Timestamp = &later
+	if semanticVehicleHash(report) != original {
+		t.Fatal("a timestamp refresh alone should leave the vehicle state unchanged")
+	}
+	if report.Timestamp != &later {
+		t.Fatal("vehicle state comparison discarded the source timestamp")
+	}
+	moved := lat + 0.01
+	report.Position.Latitude = &moved
+	if semanticVehicleHash(report) == original {
+		t.Fatal("vehicle movement should change the vehicle state")
+	}
+}
