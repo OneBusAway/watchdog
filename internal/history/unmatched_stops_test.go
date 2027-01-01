@@ -1551,6 +1551,30 @@ func TestLoadOpenEpisodes_CanceledContextIsNotReported(t *testing.T) {
 	}
 }
 
+func TestLoadOpenEpisodes_ExpiredDeadlineIsReported(t *testing.T) {
+	h, _, _ := newCountedHistory(t)
+	rec := report.CaptureSentry(t)
+	tags := publicationTags(stopServer)
+	before := failureCount(t, unmatchedLoadStep, tags)
+	baseURL := utils.SanitizeServerURL(stopServer.ObaBaseURL)
+	entry := h.unmatched.forServer(baseURL, stopServer)
+	expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancel()
+
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if h.loadOpenEpisodes(expired, stopServer, baseURL, entry, stopT0) {
+		t.Fatal("load succeeded with an expired deadline")
+	}
+
+	if events := rec.Events(); len(events) != 1 {
+		t.Errorf("Sentry events = %d, want 1 for an expired deadline", len(events))
+	}
+	if got := failureCount(t, unmatchedLoadStep, tags) - before; got != 1 {
+		t.Errorf("load failures counted = %v, want 1", got)
+	}
+}
+
 func TestRootStationName_CycleGuard(t *testing.T) {
 	a := remoteGtfs.Stop{Id: "a", Name: "A"}
 	b := remoteGtfs.Stop{Id: "b", Name: "B", Parent: &a}

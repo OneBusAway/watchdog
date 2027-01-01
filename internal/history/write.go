@@ -254,7 +254,7 @@ func reportWriteFailure(logger *slog.Logger, step string, tags writeTags, err er
 // canceling ctx (shutdown) is only logged at debug level. Pass the caller's
 // context, not one bounded by a write timeout, so that timeouts are reported.
 func reportWriteFailureUnlessCanceled(ctx context.Context, logger *slog.Logger, step string, tags writeTags, err error) {
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+	if errors.Is(ctx.Err(), context.Canceled) {
 		logger.Debug("Investigation history work canceled",
 			"step", step,
 			"server_name", tags.serverName,
