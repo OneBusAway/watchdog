@@ -156,7 +156,7 @@ func TestRecordClusterSeenRetiresSeriesOnRename(t *testing.T) {
 	}
 }
 
-func TestReportUnmatchedStopClusters_ParsedPlatformAndBoardingArea(t *testing.T) {
+func TestReportUnmatchedStopClusters_PlatformAndBoardingArea(t *testing.T) {
 	const (
 		agencyID   = "cluster-platform-agency"
 		agencyName = "Platform Agency"
@@ -201,7 +201,7 @@ func TestReportUnmatchedStopClusters_ParsedPlatformAndBoardingArea(t *testing.T)
 		"cluster_id": wantCluster.ID,
 	})
 	if len(series) != 1 {
-		t.Fatalf("got %d cluster series for parsed platform+boarding area, want 1", len(series))
+		t.Fatalf("got %d cluster series for platform and boarding area, want 1", len(series))
 	}
 	if got := series[0].Gauge.GetValue(); got != 2 {
 		t.Fatalf("UnmatchedStopClusterCount = %v, want 2 (platform + boarding area)", got)
