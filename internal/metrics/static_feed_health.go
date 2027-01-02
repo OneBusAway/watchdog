@@ -149,6 +149,8 @@ func (s *StaticFeedHealthStore) Reconcile(servers []models.ObaServer) {
 		return
 	}
 
+	// If Prometheus scrapes between deletion and re-emission, a shared
+	// series can be absent from that scrape even when a sibling survives.
 	for labels := range dirtyLabels {
 		deleteStaticFeedMetricsByKey(labels)
 	}
