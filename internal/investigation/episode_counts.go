@@ -134,10 +134,10 @@ type episodeCountsResponse struct {
 	To              apiTime  `json:"to"`
 	ServerID        *int64   `json:"server_id"`
 	AgencyID        *int64   `json:"agency_id"`
-	EpisodeType     *string  `json:"episode_type,omitempty"`
-	GroupBy         *string  `json:"group_by,omitempty"`
+	EpisodeType     *string  `json:"episode_type"`
+	GroupBy         *string  `json:"group_by"`
 	Items           any      `json:"items"`
-	GroupsTruncated *bool    `json:"groups_truncated,omitempty"`
+	GroupsTruncated bool     `json:"groups_truncated"`
 	Included        included `json:"included,omitzero"`
 	Links           links    `json:"links"`
 }
@@ -1072,7 +1072,7 @@ func (s *InvestigationService) getEpisodeCounts(w http.ResponseWriter, r *http.R
 		EpisodeType:     episodeType,
 		GroupBy:         groupBy,
 		Items:           allGroupItems,
-		GroupsTruncated: &isTruncated,
+		GroupsTruncated: isTruncated,
 		Included:        incRes,
 		Links: links{
 			"self": linkWithQuery(r.URL.Path, values),

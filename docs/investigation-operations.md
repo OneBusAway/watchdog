@@ -50,7 +50,7 @@ Those facts are only meaningful when Watchdog uses the same static GTFS as the O
 
 ## History retention
 
-The investigation history policy keeps closed episodes and their evidence for 90 days after closure. Open episodes for configured servers are kept until they close, or are deleted 90 days after their last observation. When a server or a vehicle-position feed leaves the configuration, Watchdog closes the open vehicle-anomaly episodes with the `feed_removed` close reason, against a response recorded for the removal, so no open episode outlives the feed that produced it; retention then deletes closed episodes 90 days after closure. Automatic cleanup is tracked in [#203](https://github.com/OneBusAway/watchdog/issues/203).
+The investigation history policy keeps closed episodes and their evidence for the configured retention period (`--history-retention-days`, default 90 days) after closure. Open episodes for configured servers are kept until they close, or are deleted after the same period past their last observation. When a server or a vehicle-position feed leaves the configuration, Watchdog closes the open vehicle-anomaly episodes with the `feed_removed` close reason, against a response recorded for the removal, so no open episode outlives the feed that produced it; retention then deletes closed episodes after the configured retention period past closure. Automatic cleanup is tracked in [#203](https://github.com/OneBusAway/watchdog/issues/203).
 
 ## Verify a deploy
 

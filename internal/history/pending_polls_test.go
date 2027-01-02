@@ -453,6 +453,10 @@ func TestTimeoutWriteError(t *testing.T) {
 		want bool
 	}{
 		{"deadline", fmt.Errorf("insert: %w", context.DeadlineExceeded), true},
+		{"statement timeout", fmt.Errorf("insert: %w", &pgconn.PgError{Code: "57014"}), true},
+		{"begin statement timeout", &beginTxError{err: &pgconn.PgError{Code: "57014"}}, true},
+		{"admin shutdown", &pgconn.PgError{Code: "57P01"}, false},
+		{"begin deadline", &beginTxError{err: context.DeadlineExceeded}, false},
 		{"canceled", context.Canceled, false},
 		{"connect error", &pgconn.ConnectError{}, false},
 		{"connection refused", &net.OpError{Op: "dial", Err: errors.New("connection refused")}, false},

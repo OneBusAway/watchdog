@@ -14,12 +14,15 @@ import (
 // monitoring systems, and operators about the application's health and deployability.
 //
 // Fields:
-//   - Status: A high-level indicator of service availability (e.g., "available").
+//   - Status: "available" when Ready is true, "unavailable" otherwise. The two
+//     fields always agree; Status is the human-readable form of Ready.
 //   - Environment: The current environment in which the app is running (e.g., "development", "staging","production").
 //   - Version: The application version string, useful for deployment tracking.
 //   - Servers: The number of OBA (OneBusAway) backend servers currently configured and used.
 //   - Ready: A boolean flag indicating whether the application is ready to serve traffic.
 //     The application is considered "ready" if at least one backend server is configured.
+//     It can be false with --config-url, when the remote config was unreachable, invalid
+//     or empty at startup; Watchdog keeps running and becomes ready once a refresh succeeds.
 //
 // This struct is constructed and serialized to JSON by the `healthcheckHandler`,
 // and it plays a central role in operational observability and readiness checks.
@@ -35,16 +38,21 @@ type HealthStatus struct {
 //
 // The response includes the application's availability status, environment, version,
 // number of configured servers, and readiness (true if at least one server is configured).
-// If no servers are configured (i.e., the application is not ready), the handler responds
-// with HTTP 500 Internal Server Error; otherwise, it responds with HTTP 200 OK.
-
+// When ready, it responds with HTTP 200 OK and "status": "available". If no servers are
+// configured, it responds with HTTP 503 Service Unavailable and "status": "unavailable":
+// having no servers is usually temporary, so clients and orchestrators should retry.
 func (app *Application) healthcheckHandler(w http.ResponseWriter, r *http.Request) {
 	numServers := len(app.ConfigService.Config.GetServers())
 
 	ready := numServers > 0 // Consider ready if at least one server is configured
 
+	availability := "unavailable"
+	if ready {
+		availability = "available"
+	}
+
 	status := HealthStatus{
-		Status:      "available",
+		Status:      availability,
 		Environment: app.ConfigService.Config.Env,
 		Version:     app.Version,
 		Servers:     numServers,
@@ -53,7 +61,7 @@ func (app *Application) healthcheckHandler(w http.ResponseWriter, r *http.Reques
 
 	w.Header().Set("Content-Type", "application/json")
 	if !ready {
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(http.StatusServiceUnavailable)
 	}
 	if err := json.NewEncoder(w).Encode(status); err != nil {
 		app.Logger.Warn("failed to write healthcheck response", "error", err)
